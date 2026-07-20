@@ -4,11 +4,12 @@ import requests
 import threading
 import time
 
-from openpilot.common.api import Api, api_get
+from openpilot.common.api import api_get
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
+from openpilot.system.athena.websocketd import pairing_url
 from openpilot.selfdrive.ui.lib.api_helpers import get_token
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 
@@ -109,11 +110,10 @@ class PrimeState:
   def get_pairing_url(self) -> str:
     try:
       dongle_id = self._params.get("DongleId") or ""
-      token = Api(dongle_id).get_token({'pair': True})
+      return pairing_url(dongle_id)
     except Exception:
       cloudlog.exception("Failed to get pairing token")
-      token = ""
-    return f"https://connect.comma.ai/?pair={token}"
+      return ""
 
   def set_type(self, prime_type: PrimeType) -> None:
     with self._lock:
