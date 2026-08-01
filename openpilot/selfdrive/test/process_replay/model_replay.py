@@ -37,9 +37,9 @@ MODEL_REPLAY_BUCKET="model_replay_master"
 GITHUB = GithubUtils(API_TOKEN, DATA_TOKEN)
 
 EXEC_TIMINGS = [
-  # model, instant max, average max, chestnut average max
-  ("modelV2", 0.05, 0.032, 0.05),
-  ("driverStateV2", 0.05, 0.018, 0.018),
+  # model, instant max, average max
+  ("modelV2", 0.05, 0.032),
+  ("driverStateV2", 0.05, 0.018),
 ]
 
 def get_log_fn(test_route, ref="master"):
@@ -246,6 +246,7 @@ if __name__ == "__main__":
     HARDWARE.initialize_hardware()
     HARDWARE.set_power_save(False)
 
+  timing_only = "--timing-only" in sys.argv
   update = "--update" in sys.argv or (os.getenv("GIT_BRANCH", "") == 'master')
   replay_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -259,7 +260,7 @@ if __name__ == "__main__":
 
   # get diff
   failed = False
-  if not update:
+  if not update and not timing_only:
     log_fn = get_log_fn(TEST_ROUTE)
     try:
       # master's ref is overwritten at the same URL, so it can't come from the download cache
@@ -319,7 +320,7 @@ if __name__ == "__main__":
       failed = True
 
   # upload new refs
-  if update and not PC:
+  if update and not PC and not timing_only:
     print("Uploading new refs")
     log_fn = get_log_fn(TEST_ROUTE)
     save_log(log_fn, log_msgs)
