@@ -18,8 +18,9 @@ from openpilot.common.time_helpers import system_time_valid
 from openpilot.common.markdown import parse_markdown
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
-from openpilot.common.hardware import AGNOS, HARDWARE, VAMOS
-from openpilot.system.updated.vamos_update import activate_vamos_update, prepare_vamos_update, should_skip_noop_vamos_fetch
+from openpilot.common.hardware import AGNOS, HARDWARE
+from openpilot.system.updated.vamos_update import (activate_vamos_update, prepare_vamos_update,
+                                                   should_skip_noop_vamos_fetch, vamos_update_supported)
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -411,7 +412,7 @@ class Updater:
     vamos_update_pending = False
     if AGNOS:
       handle_agnos_update()
-    elif VAMOS:
+    elif vamos_update_supported():
       vamos_update_pending = prepare_vamos_update(OVERLAY_MERGED, HARDWARE.get_os_version(), set_consistent_flag)
 
     # Create the finalized, ready-to-swap update
@@ -491,7 +492,7 @@ def main() -> None:
         last_fetch = params.get("UpdaterLastFetchTime")
         timed_out = last_fetch is None or (datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - last_fetch > datetime.timedelta(days=3))
         user_requested_fetch = wait_helper.user_request == UserRequest.FETCH
-        if should_skip_noop_vamos_fetch(VAMOS, updater.update_available, wait_helper.user_request, UserRequest.FETCH):
+        if should_skip_noop_vamos_fetch(updater.update_available, wait_helper.user_request, UserRequest.FETCH):
           cloudlog.info("skipping fetch, vamOS checkout is already up to date")
         elif params.get_bool("NetworkMetered") and not timed_out and not user_requested_fetch:
           cloudlog.info("skipping fetch, connection metered")
