@@ -15,6 +15,8 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 class PairingDialog(Widget):
   """Dialog for device pairing with QR code."""
 
+  QR_REFRESH_INTERVAL = 300  # 5 minutes in seconds
+
   def __init__(self):
     super().__init__()
     self.qr_texture: rl.Texture | None = None
@@ -33,7 +35,7 @@ class PairingDialog(Widget):
 
   def _check_qr_refresh(self) -> None:
     current_time = time.monotonic()
-    if current_time - self.last_qr_generation >= 300:
+    if current_time - self.last_qr_generation >= self.QR_REFRESH_INTERVAL:
       self._generate_qr_code()
       self.last_qr_generation = current_time
 
