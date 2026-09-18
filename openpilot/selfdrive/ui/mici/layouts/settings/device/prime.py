@@ -122,9 +122,9 @@ class PrimeScroller(NavScroller):
       self._scroller.scroll_indicator_start_after = self._qr
       self._scroller.add_widgets([
         self._qr,
-        GreyBigButton("finish setup", "scan QR code or visit connect.comma.ai",
+        GreyBigButton("finish setup", "scan to pair device\nwith Asius App",
                       gui_app.texture("icons_mici/settings/device/green_settings.png", 64, 64)),
-        GreyBigButton("", "connect lets you review recent driving footage and bookmark events."),
+        GreyBigButton("", "Asius App lets you control your device and review driving footage."),
       ])
 
   def _update_layout_rects(self):
