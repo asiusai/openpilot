@@ -25,6 +25,11 @@ def modeld_pkl_path(chestnut: bool):
   prefix = 'big_' if chestnut else ''
   return MODELS_DIR / f'{prefix}driving_tinygrad.pkl'
 
+def modeld_warp_path(cam_w: int, cam_h: int, chestnut: bool) -> Path:
+  prefix = 'big_driving_asius' if chestnut and ASIUS_HARDWARE else 'big_driving' if chestnut else 'driving'
+  return MODELS_DIR / f'{prefix}_warp_{cam_w}x{cam_h}_tinygrad.pkl'
+
+
 def load_oob(path, chestnut=False):
   from tinygrad import Context
   device = 'USB+AMD:LLVM' if chestnut else 'QCOM' if AGNOS or ASIUS_HARDWARE else 'METAL' if sys.platform == 'darwin' else 'CPU:LLVM'
