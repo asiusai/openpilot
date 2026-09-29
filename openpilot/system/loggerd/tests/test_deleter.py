@@ -19,7 +19,7 @@ class TestDeleter(UploaderTestCase):
     return self.fake_stats
 
   def setup_method(self):
-    self.f_type = "fcamera.hevc"
+    self.f_type = "fcamera.mp4"
     super().openpilot_setup_method()
     self.fake_stats = Stats(f_bavail=0, f_blocks=10, f_frsize=4096)
     self.enterContext(mock.patch.object(deleter.os, "statvfs", self.fake_statvfs))
