@@ -20,15 +20,8 @@ def tensor_from_dma_buf(ptr: int, fd: int | None, size: int, device: str) -> Ten
 
 
 def modeld_pkl_path(chestnut: bool):
-  if chestnut and ASIUS_HARDWARE:
-    return MODELS_DIR / 'big_driving_asius_tinygrad.pkl'
   prefix = 'big_' if chestnut else ''
   return MODELS_DIR / f'{prefix}driving_tinygrad.pkl'
-
-def modeld_warp_path(cam_w: int, cam_h: int, chestnut: bool) -> Path:
-  prefix = 'big_driving_asius' if chestnut and ASIUS_HARDWARE else 'big_driving' if chestnut else 'driving'
-  return MODELS_DIR / f'{prefix}_warp_{cam_w}x{cam_h}_tinygrad.pkl'
-
 
 def load_oob(path, chestnut=False):
   from tinygrad import Context
