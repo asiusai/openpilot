@@ -6,7 +6,6 @@ LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
-TURN_SPEED_MAX = 19 * CV.MPH_TO_MS  # Sunnypilot's default turn-desire limit.
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
 
@@ -28,7 +27,6 @@ class DesireHelper:
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
-    self.desire = log.Desire.none
 
     # only count steering presses that start after engaging
     self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
@@ -38,17 +36,6 @@ class DesireHelper:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
-    elif below_lane_change_speed:
-      # Use sunnypilot's default turn speed, independently of the lane-change threshold.
-      # Keep hazards and a detected vehicle on the requested side from requesting a turn.
-      self.lane_change_state = LaneChangeState.off
-      self.lane_change_direction = LaneChangeDirection.none
-      self.lane_change_timer = 0.0
-      if one_blinker and 0 <= v_ego < TURN_SPEED_MAX:
-        if carstate.leftBlinker and not carstate.leftBlindspot:
-          self.desire = log.Desire.turnLeft
-        elif carstate.rightBlinker and not carstate.rightBlindspot:
-          self.desire = log.Desire.turnRight
     else:
       if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
@@ -89,6 +76,7 @@ class DesireHelper:
 
     self.prev_one_blinker = one_blinker and lateral_active
 
+    self.desire = log.Desire.none
     if self.lane_change_state == LaneChangeState.laneChangeStarting:
       if self.lane_change_direction == LaneChangeDirection.left:
         self.desire = log.Desire.laneChangeLeft
