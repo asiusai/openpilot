@@ -35,7 +35,7 @@ def sync_to_ci_public(route: str) -> bool:
       f"{DEST.BASE_URL}{dongle_id}?{dest_key}",
       "--recursive=true",
       "--overwrite=false",
-      "--exclude-pattern=*/dcamera.mp4",
+      "--exclude-pattern=*/dcamera.hevc",
     ]
 
     try:
