@@ -5,11 +5,20 @@ import subprocess
 
 # NOTE: Do NOT import anything here that needs be built (e.g. params)
 from openpilot.common.basedir import BASEDIR
-from openpilot.common.spinner import Spinner
-from openpilot.common.text_window import TextWindow
-from openpilot.common.hardware import HARDWARE, AGNOS, ASIUS_HARDWARE
+from openpilot.system.manager.build_cache import BuildCache
 
 def build() -> None:
+  cache = BuildCache(BASEDIR) if os.path.isfile('/ASIUS') else None
+  if cache is not None and cache.current():
+    print('Source, dependencies, and build outputs are unchanged.')
+    return
+  initial = cache.prepare() if cache is not None else None
+
+  # Keep the unchanged-build check independent of hardware and UI imports.
+  from openpilot.common.spinner import Spinner
+  from openpilot.common.text_window import TextWindow
+  from openpilot.common.hardware import HARDWARE, AGNOS, ASIUS_HARDWARE
+
   spinner = Spinner()
   spinner.update_progress(0, 100)
 
@@ -72,6 +81,9 @@ def build() -> None:
       with TextWindow("openpilot failed to build\n \n" + error_s) as t:
         t.wait_for_exit()
     sys.exit(1)
+
+  if cache is not None:
+    cache.save(initial)
 
 if __name__ == "__main__":
   build()
