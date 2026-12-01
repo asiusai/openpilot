@@ -92,8 +92,8 @@ def and_(*fns):
 
 procs = [
   DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", always_run, enabled=False),
-  DaemonProcess("manage_relayd", "openpilot.system.asius.manage_relayd", "RelayPid"),
-  DaemonProcess("manage_bluetoothd", "openpilot.system.asius.manage_bluetoothd", "BluetoothdPid", enabled=BLUETOOTH_AVAILABLE),
+  DaemonProcess("manage_relayd", "openpilot.system.asius.manage_relayd", "RelayPid", always_run),
+  DaemonProcess("manage_bluetoothd", "openpilot.system.asius.manage_bluetoothd", "BluetoothdPid", always_run, enabled=BLUETOOTH_AVAILABLE),
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], logging if ASIUS_HARDWARE else only_onroad,
