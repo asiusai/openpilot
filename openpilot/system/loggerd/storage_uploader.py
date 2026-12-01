@@ -296,7 +296,7 @@ class StorageUploader(Uploader):
 
           checksum=checksum,
           source_checksum=b64url(hashlib.sha256(Path(fn).read_bytes()).digest()),
-          **({"replace_checksum": replace_checksum} if replace_checksum else {}),
+          replace_checksum=replace_checksum or None,
         )
         cloudlog.event("storage_upload_cenc", key=key, path=object_path, encrypted_size=media["encryptedLength"], fragments=len(media["fragments"]))
         return response
@@ -319,7 +319,7 @@ class StorageUploader(Uploader):
       encrypted,
       plaintext_length=len(plaintext),
       source_checksum=b64url(hashlib.sha256(plaintext).digest()),
-      **({"replace_checksum": replace_checksum} if replace_checksum else {}),
+      replace_checksum=replace_checksum or None,
     )
     cloudlog.event("storage_upload_encrypted", key=key, path=object_path, encrypted_size=len(encrypted))
     return response

@@ -53,7 +53,7 @@ def check(messages):
 
 
 async def generate(messages):
-  import edge_tts  # ty: ignore[unresolved-import]  # installed by uv from the script header, not by the project
+  import edge_tts  # ty: ignore[import-not-found]  # installed by uv from the script header, not by the project
 
   semaphore = asyncio.Semaphore(3)
   previous = json.loads((ROOT / "generated.json").read_text())["clips"] if (ROOT / "generated.json").exists() else {}
