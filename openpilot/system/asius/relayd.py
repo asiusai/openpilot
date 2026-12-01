@@ -157,7 +157,7 @@ def main(exit_event: threading.Event | None = None):
       if conn_start is None:
         conn_start = time.monotonic()
 
-      ws_uri = relay_url(relay_host) + "/room/v1/" + dongle_id + "/" + dongle_id
+      ws_uri = relay_url(relay_host) + "/v1/room/" + dongle_id + "/" + dongle_id
       cloudlog.event("relayd.main.connecting_ws", ws_uri=ws_uri, retries=conn_retries)
       tls = ssl.create_default_context()
       ws = create_connection(ws_uri,
@@ -172,7 +172,7 @@ def main(exit_event: threading.Event | None = None):
       ws.send(json.dumps({"type": "authenticate", "signature": signature, "key": b64(get_device_private_key().public_key().public_bytes_raw())}))
       if json.loads(ws.recv()).get("type") != "ready":
         raise ValueError("relay authentication failed")
-      cloudlog.event("relayd.main.connected_ws", ws_uri=relay_url(relay_host) + "/room/v1/" + dongle_id + "/" + dongle_id, retries=conn_retries,
+      cloudlog.event("relayd.main.connected_ws", ws_uri=relay_url(relay_host) + "/v1/room/" + dongle_id + "/" + dongle_id, retries=conn_retries,
                      duration=time.monotonic() - conn_start)
       conn_start = None
 
