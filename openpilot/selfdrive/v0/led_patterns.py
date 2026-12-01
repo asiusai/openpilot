@@ -24,7 +24,7 @@ def startup_levels(elapsed: float) -> list[float]:
                for delay in (0., .14, .28)]
   levels = [sum(weight * math.exp(-.5 * ((index - position) / .82) ** 2)
                 for weight, position in zip((1., .35, .12), positions, strict=True)) for index in range(8)]
-  scale = max(1., max(levels))
+  scale = max(1., *levels)
   # Match the 16-bit driver, including truly dark outputs beyond the tail.
   peak = BOOT_BRIGHTNESS * 257
   return [round(level / scale * peak) / peak for level in levels]
