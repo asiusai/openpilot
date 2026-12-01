@@ -175,7 +175,7 @@ class ModelState:
     if not ASIUS_HARDWARE:
       for name, next_name in self.state_pairs.items():
         state = self.input_queues[name]
-        self.outputs[next_name] = input_view(state._buffer(), state.shape, state.dtype, 0)
+        self.outputs[next_name] = input_view(state._buffer(), self.input_shapes[name][0], state.dtype, 0)
     self.copy_outputs = compile_copy(self.outputs['outputs'].to('CPU'))
     self.parser = Parser()
 
