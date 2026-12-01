@@ -88,9 +88,7 @@ function launch {
 
   # start manager
   cd openpilot/system/manager
-  if [ ! -f "$DIR/prebuilt" ]; then
-    ./build.py
-  fi
+  ./build.py
   ./manager.py
 
   # if broken, keep on screen error
