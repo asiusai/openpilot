@@ -31,29 +31,22 @@ def get_release_notes(path: str = BASEDIR) -> str:
 
 
 @cache
-def is_prebuilt(path: str = BASEDIR) -> bool:
-  return os.path.exists(os.path.join(path, 'prebuilt'))
-
-
-@cache
 def is_dirty(cwd: str = BASEDIR) -> bool:
   if not get_origin() or not get_short_branch():
     return True
 
   dirty = False
   try:
-    # Actually check dirty files
-    if not is_prebuilt(cwd):
-      # This is needed otherwise touched files might show up as modified
-      try:
-        subprocess.check_call(["git", "update-index", "--refresh"], cwd=cwd)
-      except subprocess.CalledProcessError:
-        pass
+    # This is needed otherwise touched files might show up as modified
+    try:
+      subprocess.check_call(["git", "update-index", "--refresh"], cwd=cwd)
+    except subprocess.CalledProcessError:
+      pass
 
-      branch = get_branch()
-      if not branch:
-        return True
-      dirty = (subprocess.call(["git", "diff-index", "--quiet", branch, "--"], cwd=cwd)) != 0
+    branch = get_branch()
+    if not branch:
+      return True
+    dirty = (subprocess.call(["git", "diff-index", "--quiet", branch, "--"], cwd=cwd)) != 0
   except subprocess.CalledProcessError:
     cloudlog.exception("git subprocess failed while checking dirty")
     dirty = True
