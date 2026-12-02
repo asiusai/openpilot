@@ -8,8 +8,9 @@ Run on the device, then open the printed address on any computer or phone in the
 The page shows the road, wide and driver cameras and measures, live:
   - focus: sharpness in a 5 x 3 grid, with the best value seen, and the left/right and top/bottom balance (lens tilt)
   - optical centre: where the lens axis meets the sensor, against the frame centre
-      wide and driver (fisheye): the centre of the image circle, from the dark corners. Needs a bright scene.
-      road: the centre of the brightness fall-off. Needs an evenly lit, plain surface that fills the view.
+      any lens that shows its image circle (a lens screwed fully in, or the dark corners of a focused fisheye):
+        the centre of a robust circle fit to the circle's dark edge, steadied over the last frames
+      road lens without a visible circle: the centre of the brightness fall-off. Needs an evenly lit, plain surface.
   - road to wide angle: yaw, pitch and roll between the two views. Needs a scene more than 10 m away.
   - frame sync: start-of-frame offsets between the cameras
 While parked, the tool asks the manager for the camera preview (IsDriverViewEnabled) and removes the request on exit.
@@ -142,52 +143,175 @@ def balance(grid):
 
 
 def fit_circle(points):
-  p = np.array(points, float)
+  """Least-squares circle through points: algebraic start, then geometric refinement.
+
+  Returns the centre, the radius, the radial residuals and the standard error of the centre in pixels."""
+  p = np.asarray(points, float)
   a = np.c_[2*p[:, 0], 2*p[:, 1], np.ones(len(p))]
   sol, *_ = np.linalg.lstsq(a, (p**2).sum(1), rcond=None)
   cx, cy = sol[:2]
-  r = math.sqrt(max(sol[2]+cx*cx+cy*cy, 0.))
-  return cx, cy, r, np.hypot(p[:, 0]-cx, p[:, 1]-cy)-r
+  r = math.sqrt(max(sol[2]+cx*cx+cy*cy, 1.))
+  for _ in range(5):  # Gauss-Newton on the geometric distance; the algebraic fit is biased on short arcs
+    dx, dy = p[:, 0]-cx, p[:, 1]-cy
+    d = np.maximum(np.hypot(dx, dy), 1e-6)
+    jac = np.c_[-dx/d, -dy/d, -np.ones(len(p))]
+    step, *_ = np.linalg.lstsq(jac, -(d-r), rcond=None)
+    cx, cy, r = cx+step[0], cy+step[1], r+step[2]
+    if abs(step).max() < 1e-3:
+      break
+  dx, dy = p[:, 0]-cx, p[:, 1]-cy
+  d = np.maximum(np.hypot(dx, dy), 1e-6)
+  res = d-r
+  jac = np.c_[-dx/d, -dy/d, -np.ones(len(p))]
+  dof = max(len(p)-3, 1)
+  try:
+    cov = np.linalg.inv(jac.T@jac)*float((res**2).sum())/dof
+    err = math.sqrt(max(cov[0, 0]+cov[1, 1], 0.))
+  except np.linalg.LinAlgError:
+    err = math.inf
+  return float(cx), float(cy), float(r), res, err
 
 
-def image_circle(y):
-  """Centre of a fisheye lens's image circle from the edges of the dark corners (top and bottom rows)."""
-  k = 4
-  s = blur3(y[1::k, 1::k].astype(np.float32), 2)   # every fourth pixel; small picture x is full picture x = 4 x + 1
+def circle_edges(y, guess=None, rays=720):
+  """Points (x, y, light level inside, edge width) on the edge of a lens's image circle, on rays from the guessed centre.
+
+  On each ray: the outermost lit sample before a dark border, the steepest point of that last falling slope,
+  then the half-light crossing against the level 70 to 110 px inside. A blurred circle (lens screwed in) has
+  a slope up to about 100 px wide. Under even light every edge definition agrees, and halving against the local
+  level cancels most of a slow brightness change across the picture.
+  Works on any part of the circle inside the frame: the dark corners of a focused fisheye lens,
+  or the whole circle of a lens screwed fully in."""
+  k = 2  # half-size picture; one ray step is one half-size pixel (two full pixels)
+  s = blur3(box_mean(y.astype(np.float32), k), 2)
   h, w = s.shape
-  side = w//5  # the dark corners are inside the outer fifth of the row
-  points = []
-  for row in [*range(1, h//3), *range(h-h//3, h-1)]:
-    line = s[row]
-    for left in (True, False):
-      seg = line[:side+15] if left else line[::-1][:side+15]
-      ref = float(np.median(seg[side:side+15]))
-      if ref < 40:
-        continue
-      below = np.flatnonzero(seg[:side] < .5*ref)
-      if not len(below) or below[-1] >= side-2 or below[-1] < 1:
-        continue
-      x = below[-1]
-      x = x+(.5*ref-seg[x])/max(seg[x+1]-seg[x], 1e-3)
-      x = x if left else (w-1)-x
-      points.append((x*k+1., row*k+1.))
-  # The fit needs all four corners: one side alone does not fix the centre.
-  corners = [sum(1 for x, y in points if (x < W/2) == left and (y < H/2) == top) for left in (True, False) for top in (True, False)]
-  if min(corners) < 4:
-    # A one-sided estimate is not used: dark objects and bright lights near the edge move it by 50 px and more.
-    return {'ok': False, 'msg': 'Dark corners not found in all four corners. Point the camera at a bright, plain scene.',
-            'points': [[round(a), round(b)] for a, b in points[::3]]}
-  cx, cy, r, res = fit_circle(points)
-  keep = np.abs(res) < max(2.5*res.std(), 2.)
-  if keep.sum() >= 12:
-    points = [p for p, good in zip(points, keep, strict=True) if good]
-    cx, cy, r, res = fit_circle(points)
+  black = float(np.percentile(s, .02))  # the dark border can be a small corner of the frame
+  sub = y[:h*k:2, :w*k:2].astype(np.float32)-y[1:h*k:2, 1:w*k:2].astype(np.float32)
+  dark = s < black+4
+  noise = float(sub[dark].std()/math.sqrt(2)/k) if dark.sum() > 50 else 2.  # noise of one blurred half-size sample
+  lit = black+max(5*noise, 5.)
+  gx, gy = ((guess[0]-(k-1)/2)/k, (guess[1]-(k-1)/2)/k) if guess else ((w-1)/2, (h-1)/2)
+  th = np.linspace(0, 2*np.pi, rays, endpoint=False)
+  r = np.arange(10., max(math.hypot(cx, cy) for cx in (gx, w-1-gx) for cy in (gy, h-1-gy))+1)  # up to the farthest corner
+  xs, ys = gx+np.outer(np.cos(th), r), gy+np.outer(np.sin(th), r)
+  inside = (xs >= 0) & (xs <= w-1.001) & (ys >= 0) & (ys <= h-1.001)
+  n = inside.sum(1)  # rays start inside the frame, so the inside samples come first
+  xi, yi = np.clip(xs, 0, w-1.001), np.clip(ys, 0, h-1.001)
+  x0, y0 = xi.astype(np.int32), yi.astype(np.int32)
+  fx, fy = (xi-x0).astype(np.float32), (yi-y0).astype(np.float32)
+  v = s[y0, x0]*(1-fx)*(1-fy)+s[y0, x0+1]*fx*(1-fy)+s[y0+1, x0]*(1-fx)*fy+s[y0+1, x0+1]*fx*fy
+  cols = np.arange(len(r))
+  v = np.where(cols < n[:, None], v, black)
+  pair = (v[:, :-1] > lit) & (v[:, 1:] > lit)
+  has = pair.any(1)
+  i = len(r)-2-np.argmax(pair[:, ::-1], 1)+1  # outermost lit sample; everything outside it is dark
+  use = has & (i <= n-3) & (i >= 60)  # a dark border of at least 4 px inside the frame
+  g = np.full(v.shape, np.inf, np.float32)
+  g[:, 4:-4] = v[:, 8:]-v[:, :-8]  # difference over 16 px
+  win = (cols >= np.maximum(i-120, 5)[:, None]) & (cols <= np.minimum(i, n-6)[:, None])
+  e = np.argmin(np.where(win, g, np.inf), 1)
+  rows = np.arange(rays)
+  use &= e >= 56
+  ec = np.clip(e, 56, len(r)-17)
+  drop = v[rows, ec-16]-v[rows, np.minimum(ec+16, n-1)]
+  use &= drop >= max(10*noise, 6.)
+  level = np.median(v[rows[:, None], ec[:, None]+np.arange(-55, -35)], 1)
+  use &= level-black >= max(10*noise, 8.)
+  half = black+.5*(level-black)
+  over = (v > half[:, None]) & (cols >= (ec-35)[:, None])
+  m = len(r)-1-np.argmax(over[:, ::-1], 1)  # last sample above half light
+  use &= over.any(1) & (m+1 < n)
+  m1 = np.minimum(m+1, len(r)-1)
+  frac = (v[rows, m]-half)/np.maximum(v[rows, m]-v[rows, m1], 1e-3)
+  rr = r[m]+np.clip(frac, 0, 1)
+  width = (level-black)/np.maximum(-g[rows, ec]/16, 1e-3)  # edge width in full pixels
+  px, py = k*(gx+rr*np.cos(th))+(k-1)/2, k*(gy+rr*np.sin(th))+(k-1)/2
+  return np.c_[px, py, level-black, width][use]
+
+
+def image_circle(y, guess=None, focal=F_WIDE, fisheye=True):
+  """Centre of a lens's image circle in one frame, from a robust circle fit to its dark edge."""
+  p = circle_edges(y, guess)
+  def shown(q):
+    return [[round(a), round(b)] for a, b in q[::2, :2]]
+
+  if len(p) < 16:
+    msg = 'No image circle edge found. Screw the lens fully in and hold white paper in front of it, '
+    msg += 'or point a focused fisheye lens at a bright, plain scene.'
+    return {'ok': False, 'msg': msg, 'points': shown(p)}
+  # RANSAC over 400 point triples at once: bright lights and dark objects near the edge give stray points.
+  tri = p[np.random.default_rng(0).integers(0, len(p), (400, 3)), :2]
+  (x1, y1), (x2, y2), (x3, y3) = tri[:, 0].T, tri[:, 1].T, tri[:, 2].T
+  den = 2*(x1*(y2-y3)+x2*(y3-y1)+x3*(y1-y2))
+  ok = np.abs(den) > 1e-6
+  den = np.where(ok, den, 1.)
+  q1, q2, q3 = x1*x1+y1*y1, x2*x2+y2*y2, x3*x3+y3*y3
+  ccx = (q1*(y2-y3)+q2*(y3-y1)+q3*(y1-y2))/den
+  ccy = (q1*(x3-x2)+q2*(x1-x3)+q3*(x2-x1))/den
+  rad = np.hypot(x1-ccx, y1-ccy)
+  ok &= rad > 150
+  score = (np.abs(np.hypot(p[None, :, 0]-ccx[:, None], p[None, :, 1]-ccy[:, None])-rad[:, None]) < 3.)
+  counts = np.where(ok, score.sum(1), -1)
+  best = score[int(np.argmax(counts))] if ok.any() else None
+  if best is None or best.sum() < 16:
+    return {'ok': False, 'msg': 'The edge points do not form a circle. Use even light: white paper in front of the lens.', 'points': shown(p)}
+  q = p[best]
+  cx, cy, r, res, err = fit_circle(q[:, :2])
+  keep = np.abs(res) < max(3*res.std(), 1.5)
+  if keep.sum() >= 16:
+    q = q[keep]
+    cx, cy, r, res, err = fit_circle(q[:, :2])
+  ang = np.sort(np.arctan2(q[:, 1]-cy, q[:, 0]-cx))
+  gap = math.degrees(float(np.max(np.diff(np.r_[ang, ang[0]+2*np.pi]))))
+  # A blurred edge moves outward where the light inside it is brighter, so uneven light shifts the centre.
+  lo, hi = np.percentile(q[:, 2], [10, 90])
+  uneven = float(hi/max(lo, 1.))
+  width = float(np.median(q[:, 3]))
+  allowed = 3. if width < 30 else 1.6  # a sharp edge hardly moves with the light level; a blurred one does
   rms = float(res.std())
-  out = centre_result(cx, cy, F_WIDE, fisheye=True)
-  out.update(ok=rms < 6., circle=[round(float(cx), 1), round(float(cy), 1), round(r, 1)], rms=round(rms, 1),
-             points=[[round(a), round(b)] for a, b in points[::3]],
-             msg='' if rms < 6. else 'The corner edges are uneven. Use a bright, plain scene.')
+  out = centre_result(cx, cy, focal, fisheye)
+  msg = ''
+  if len(q) < 16 or gap >= 200 or err >= 1.5:
+    msg = 'Too little of the circle edge is clear. Use a brighter scene, or screw the lens fully in.'
+  elif uneven > allowed:
+    msg = f'Uneven light: one part of the edge is {uneven:.1f}x brighter. Hold white paper or a diffuser in front of the lens.'
+  inliers = best.sum()/len(p)
+  out.update(ok=not msg, method='circle', circle=[round(cx, 1), round(cy, 1), round(r, 1)], rms=round(rms, 1), err=round(err, 2),
+             edge_points=len(q), inliers=round(float(inliers), 2), uneven=round(uneven, 2), edge_width=round(width),
+             arc_gap=round(gap), points=shown(q), msg=msg)
   return out
+
+
+class CentreTrack:
+  """Steadies the optical centre over frames: median of recent good fits, kept for a few seconds when a frame fails."""
+  KEEP, HOLD, MOVE = 8, 4., 3.
+
+  def __init__(self):
+    self.good = []  # (time, cx, cy, result)
+
+  def update(self, now, result):
+    if result.get('ok'):
+      if len(self.good) >= 3:
+        mx, my = np.median([g[1] for g in self.good]), np.median([g[2] for g in self.good])
+        last = self.good[-1]
+        def far(c):
+          return math.hypot(c[0]-mx, c[1]-my) > self.MOVE
+
+        if far((result['cx'], result['cy'])) and far((last[1], last[2])):
+          self.good = [last]  # the holder moved: two fits in a row away from the median start a new set
+      self.good = (self.good+[(now, result['cx'], result['cy'], result)])[-self.KEEP:]
+    elif self.good and now-self.good[-1][0] > self.HOLD:
+      self.good = []
+    if not self.good:  # nothing reliable: show the reason and the edge points, not a jumping number
+      return {key: value for key, value in result.items() if key not in ('cx', 'cy', 'dx', 'dy', 'offset_px', 'mm', 'deg', 'circle')}
+    cx, cy = float(np.median([g[1] for g in self.good])), float(np.median([g[2] for g in self.good]))
+    latest = self.good[-1][3]
+    out = {**latest, **centre_result(cx, cy, latest['focal'], latest['fisheye']), 'samples': len(self.good),
+           'spread': round(float(np.std([math.hypot(g[1]-cx, g[2]-cy) for g in self.good])), 1) if len(self.good) > 1 else 0.}
+    if not result.get('ok'):
+      out.update(held=round(now-self.good[-1][0], 1), msg='Holding the last result. ' + result.get('msg', ''))
+      if 'points' in result:
+        out['points'] = result['points']
+    return out
 
 
 def falloff_centre(y):
@@ -210,7 +334,7 @@ def falloff_centre(y):
   px, pz = np.linalg.solve(hess, -sol[1:3])*W
   out = centre_result(px+(W-1)/2, pz+(H-1)/2, F_ROAD, fisheye=False)
   ok = resid < .03 and drop > .02 and abs(px) < W/3 and abs(pz) < H/3
-  out.update(ok=bool(ok), flatness=round(100*resid, 1), falloff=round(100*drop, 1),
+  out.update(ok=bool(ok), method='falloff', flatness=round(100*resid, 1), falloff=round(100*drop, 1),
              msg='' if ok else 'The scene is not plain enough. Fill the view with an evenly lit white surface (wall, paper, diffuser).')
   return out
 
@@ -220,7 +344,8 @@ def centre_result(cx, cy, focal, fisheye):
   angle = (lambda d: math.degrees(d/focal)) if fisheye else (lambda d: math.degrees(math.atan(d/focal)))
   cx, cy, dx, dy = float(cx), float(cy), float(dx), float(dy)
   return {'cx': round(cx, 1), 'cy': round(cy, 1), 'dx': round(dx, 1), 'dy': round(dy, 1), 'offset_px': round(math.hypot(dx, dy), 1),
-          'mm': [round(dx*PIXEL_MM, 3), round(dy*PIXEL_MM, 3)], 'deg': [round(angle(dx), 2), round(angle(dy), 2)]}
+          'mm': [round(dx*PIXEL_MM, 3), round(dy*PIXEL_MM, 3)], 'deg': [round(angle(dx), 2), round(angle(dy), 2)],
+          'focal': focal, 'fisheye': fisheye}
 
 
 class PairFit:
@@ -304,6 +429,7 @@ class Camera(threading.Thread):
     self.previous = None
     self.best_width = None
     self.preview_cache = (None, None)
+    self.centre = CentreTrack()
 
   def run(self):
     from msgq.visionipc import VisionIpcClient
@@ -343,9 +469,18 @@ class Camera(threading.Thread):
     m = {'grid': grid, 'focus': round(level, 2), 'peak': round(self.peak, 2), 'balance': balance(grid), 'width': width, 'best_width': self.best_width,
          'mean': round(float(y[::8, ::8].mean()), 1), 'clipped': round(float((y[::8, ::8] > 250).mean())*100, 1)}
     try:
-      m['centre'] = image_circle(y) if self.fisheye else falloff_centre(y)
+      last = self.centre.good[-1] if self.centre.good else None
+      guess = (last[1], last[2]) if last else None
+      if self.fisheye:
+        centre = image_circle(y, guess)
+      else:
+        # A road lens screwed fully in (or a fisheye reference lens) shows an image circle; otherwise use the fall-off.
+        centre = image_circle(y, guess, F_ROAD, fisheye=False)
+        if not centre['ok']:
+          centre = falloff_centre(y)
     except Exception as error:
-      m['centre'] = {'ok': False, 'msg': f'{type(error).__name__}: {error}'}
+      centre = {'ok': False, 'msg': f'{type(error).__name__}: {error}'}
+    m['centre'] = self.centre.update(time.monotonic(), centre)
     self.measure = m
 
   def live(self):
@@ -356,16 +491,24 @@ class Camera(threading.Thread):
       fps = (len(self.times)-1)/(self.times[-1]-self.times[0]) if len(self.times) > 2 else 0.
     return {'title': self.title, 'live': self.live(), 'fps': round(fps, 1), 'frame_id': self.frame_id, 'fisheye': self.fisheye, **self.measure}
 
-  def jpeg(self, zoom=None, quality=78):
-    """Half-size colour view, or a full-resolution grey crop around `zoom` (x, y, factor) for focusing."""
+  def jpeg(self, zoom=None, quality=78, bright=False):
+    """Half-size colour view, or a full-resolution grey crop around `zoom` (x, y, factor) for focusing.
+
+    `bright` shows a grey picture lifted so that everything lit inside the image circle is near white
+    and only the dark border stays dark: it makes the circle edge easy to see."""
     with self.lock:
       y, uv, frame_id = self.y, self.uv, self.frame_id
     if y is None:
       return None
-    key = (frame_id, zoom)
+    key = (frame_id, zoom, bright)
     if self.preview_cache[0] == key:
       return self.preview_cache[1]
     out = io.BytesIO()
+    if bright:
+      sample = y[::4, ::4]
+      black = float(np.percentile(sample, .5))+2.
+      gain = 255./max(float(np.percentile(sample, 40))-black, 4.)  # the darker part of the lit picture reaches white
+      y = ((y.astype(np.float32)-black)*gain).clip(0, 255).astype(np.uint8)
     if zoom is not None:
       factor = int(zoom[2]) if len(zoom) > 2 and int(zoom[2]) in (2, 4, 8) else 2
       cw, ch = y.shape[1]//factor, y.shape[0]//factor
@@ -375,6 +518,8 @@ class Camera(threading.Thread):
       if factor > 2:  # enlarge on the device without smoothing, so single sensor pixels stay visible
         crop = np.repeat(np.repeat(crop, factor//2, axis=0), factor//2, axis=1)
       Image.fromarray(crop).save(out, 'JPEG', quality=92)
+    elif bright:
+      Image.fromarray(np.ascontiguousarray(y[::2, ::2])).save(out, 'JPEG', quality=quality)
     else:
       yy = y[::2, ::2].astype(np.float32)
       u, v = uv[:yy.shape[0], 0::2].astype(np.float32)-128., uv[:yy.shape[0], 1::2].astype(np.float32)-128.
@@ -539,7 +684,8 @@ PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Camera calibration</title>
 <style>
-:root { --bg:#14171a; --panel:#1f2428; --line:#343b42; --text:#e8ecef; --dim:#9aa5ae; --good:#4cc47a; --bad:#ef6a5b; --warn:#e8b64c; --accent:#5aa9e6; }
+/* Light page: the dark edges of the camera picture stand out against it. */
+:root { --bg:#e6eaee; --panel:#ffffff; --line:#c3cbd3; --text:#1b2127; --dim:#5a6672; --good:#1d8f4e; --bad:#c93c3c; --warn:#a86b00; --accent:#2474b5; }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
 header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); }
@@ -566,7 +712,7 @@ button.on { border-color:var(--accent); color:var(--accent); }
 .row b { font-variant-numeric:tabular-nums; font-weight:600; text-align:right; }
 .good { color:var(--good); } .bad { color:var(--bad); } .warn { color:var(--warn); } .dim { color:var(--dim); }
 .note { color:var(--dim); font-size:13px; margin-top:6px; }
-.meter { height:10px; background:#0d0f11; border-radius:5px; overflow:hidden; margin:6px 0 2px; }
+.meter { height:10px; background:#d6dce2; border-radius:5px; overflow:hidden; margin:6px 0 2px; }
 .meter div { height:100%; background:var(--accent); width:0; }
 ol { margin:0; padding-left:18px; color:var(--dim); font-size:13px; }
 </style></head><body>
@@ -578,6 +724,7 @@ ol { margin:0; padding-left:18px; color:var(--dim); font-size:13px; }
   <div class="bar">
     <button id="zoom">Zoom: off</button>
     <button id="grid" class="on">Sharpness grid</button>
+    <button id="bright" title="Lift the picture so that only the dark border outside the image circle stays dark">Brighten</button>
     <button id="reset">Reset best focus</button>
     <button id="save">Save report</button>
     <span class="dim" id="saved"></span>
@@ -585,8 +732,10 @@ ol { margin:0; padding-left:18px; color:var(--dim); font-size:13px; }
   <div class="card"><h2>How to use</h2><ol>
     <li><b>Focus:</b> aim at a target with clear edges at the distance you need (road camera: more than 10 m).
       Turn the lens until the edge width is smallest, then lock it. Check that left/right and top/bottom are balanced on a flat target.</li>
-    <li><b>Optical centre, wide and driver:</b> aim at a bright, plain wall. The circle must be found in all four corners.</li>
-    <li><b>Optical centre, road:</b> fill the view with an evenly lit white surface.
+    <li><b>Optical centre:</b> screw the lens fully in. The picture goes blurred and shows the lens's image circle with a dark edge.
+      Aim at a bright scene or hold white paper in front of the lens. When the offset is inside the limit, screw the lens out to focus.
+      A focused wide or driver lens also works when its dark corners are clear.</li>
+    <li><b>Optical centre, road lens without a visible circle:</b> fill the view with an evenly lit white surface.
       Move the lens holder until the offset is inside the limit, then tighten both screws in small alternate steps.</li>
     <li><b>Road to wide angle:</b> aim both cameras at a detailed scene more than 10 m away.
       At 2 m the cameras' distance from each other adds about 1 degree.</li>
@@ -628,7 +777,7 @@ ol { margin:0; padding-left:18px; color:var(--dim); font-size:13px; }
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let sel = 'road', zoom = null, zf = 0, showGrid = true, state = null, lost = false;
+let sel = 'road', zoom = null, zf = 0, showGrid = true, bright = false, state = null, lost = false;
 const half = () => [672 / zf, 380 / zf];   // half of the zoomed window in sensor pixels
 const clampZoom = (x, y) => [Math.min(Math.max(x, half()[0]), 1344 - half()[0]), Math.min(Math.max(y, half()[1]), 760 - half()[1])];
 function zoomLabel() { $('zoom').textContent = zf ? 'Zoom: ' + zf + 'x (click the picture to move)' : 'Zoom: off'; $('zoom').classList.toggle('on', !!zf); }
@@ -642,8 +791,8 @@ for (const k of names) {
   tabs.appendChild(d);
 }
 function setStream() {
-  const q = zoom ? '?zoom=' + Math.round(zoom[0]) + ',' + Math.round(zoom[1]) + ',' + zf : '';
-  $('main').src = '/stream/' + sel + q;
+  const q = [zoom ? 'zoom=' + Math.round(zoom[0]) + ',' + Math.round(zoom[1]) + ',' + zf : '', bright ? 'bright=1' : ''].filter(Boolean).join('&');
+  $('main').src = '/stream/' + sel + (q ? '?' + q : '');
   for (const k of names) $('tab-' + k).classList.toggle('sel', k === sel);
 }
 $('zoom').onclick = () => {
@@ -652,6 +801,7 @@ $('zoom').onclick = () => {
   zoomLabel(); setStream(); draw();
 };
 $('grid').onclick = () => { showGrid = !showGrid; $('grid').classList.toggle('on', showGrid); draw(); };
+$('bright').onclick = () => { bright = !bright; $('bright').classList.toggle('on', bright); setStream(); };
 $('reset').onclick = () => fetch('/api/reset', {method: 'POST'});
 $('save').onclick = async () => {
   const r = await (await fetch('/api/save', {method: 'POST'})).json();
@@ -738,9 +888,11 @@ function render() {
     show('cdy', ce.dy.toFixed(0) + ' px  ' + ce.mm[1].toFixed(2) + ' mm', c);
     show('cdeg', ce.deg[0].toFixed(1) + '° / ' + ce.deg[1].toFixed(1) + '°');
   } else for (const id of ['coff', 'cdx', 'cdy', 'cdeg']) show(id, '-', 'dim');
-  const fitNote = c => cam.fisheye ? 'Image circle fit, edge scatter ' + c.rms + ' px.'
-    : 'Fall-off fit: ' + c.falloff + '% darker at the edges, unevenness ' + c.flatness + '%.';
-  $('cnote').textContent = ce ? (ce.msg || fitNote(ce)) : '';
+  const steady = c => c.samples ? ' Median of ' + c.samples + ' frames, spread ' + c.spread + ' px.' : '';
+  const fitNote = c => (c.method === 'circle' ? 'Image circle fit: ' + c.edge_points + ' edge points, edge scatter ' + c.rms +
+      ' px, centre uncertainty ' + c.err + ' px, light ' + c.uneven + 'x uneven.'
+    : 'Fall-off fit: ' + c.falloff + '% darker at the edges, unevenness ' + c.flatness + '%.') + steady(c);
+  $('cnote').textContent = ce ? (ce.msg ? ce.msg + steady(ce) : fitNote(ce)) : '';
   const p = s.pair, pl = s.limits.pair_deg;
   if (p.ok) {
     show('yaw', p.yaw.toFixed(2) + '°', Math.abs(p.yaw) <= pl ? 'good' : 'bad');
@@ -797,8 +949,9 @@ def make_handler(bench):
           jpeg = bench.cams[parts[1].removesuffix('.jpg')].jpeg(quality=60)
           self.send(jpeg or b'', 'image/jpeg', 200 if jpeg else 503)
         elif parts[0] == 'stream' and parts[1] in bench.cams:
-          zoom = parse_qs(url.query).get('zoom')
-          self.stream(bench.cams[parts[1]], tuple(float(v) for v in zoom[0].split(',')) if zoom else None)
+          query = parse_qs(url.query)
+          zoom = query.get('zoom')
+          self.stream(bench.cams[parts[1]], tuple(float(v) for v in zoom[0].split(',')) if zoom else None, query.get('bright') == ['1'])
         else:
           self.send(b'not found', 'text/plain', 404)
       except (BrokenPipeError, ConnectionResetError):
@@ -816,7 +969,7 @@ def make_handler(bench):
       else:
         self.send(b'not found', 'text/plain', 404)
 
-    def stream(self, cam, zoom):
+    def stream(self, cam, zoom, bright=False):
       """Motion JPEG: the browser shows each part as it arrives."""
       self.send_response(200)
       self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
@@ -828,7 +981,7 @@ def make_handler(bench):
       while not bench.stop.is_set():
         if cam.frame_id != last and cam.live():
           last = cam.frame_id
-          jpeg = cam.jpeg(zoom)
+          jpeg = cam.jpeg(zoom, bright=bright)
           self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '+str(len(jpeg)).encode()+b'\r\n\r\n'+jpeg+b'\r\n')
         time.sleep(.1)
   return Handler
