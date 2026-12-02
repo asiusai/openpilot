@@ -3,7 +3,10 @@ from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, PC
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.asius.identity import get_device_identity, provision_agnos_identity
-from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
+
+# The value of openpilot.system.athena.registration. That module loads the HTTP and
+# JWT libraries, which this registration does not use: 0.3 s of each manager start.
+UNREGISTERED_DONGLE_ID = "UnregisteredDevice"
 
 
 def register(show_spinner=False) -> str | None:
