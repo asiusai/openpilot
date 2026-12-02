@@ -162,6 +162,8 @@ class ModelState:
 
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.chestnut = chestnut
+    # The Dragon QCOM model needs the old state until its kernels finish. Chestnut uses the upstream state views.
+    self.swap_state = ASIUS_HARDWARE and not chestnut
 
     stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
     self.frame_copy_size = stride * (y_height + uv_height)
@@ -172,7 +174,7 @@ class ModelState:
     self.run_model = jits['run']
     self.run_model.captured._linear = lower_and_compile(self.run_model.captured._linear)
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
-    if not ASIUS_HARDWARE:
+    if not self.swap_state:
       for name, next_name in self.state_pairs.items():
         state = self.input_queues[name]
         self.outputs[next_name] = input_view(state._buffer(), self.input_shapes[name][0], state.dtype, 0)
@@ -227,7 +229,7 @@ class ModelState:
     model_output = self.copy_outputs().numpy()[0]
     if self.chestnut and not np.all(np.isfinite(model_output)):
       raise RuntimeError("model output not finite")
-    if ASIUS_HARDWARE:
+    if self.swap_state:
       # The compiled model needs the old state until all kernels finish. Swap buffers instead of overwriting its inputs.
       for name, next_name in self.state_pairs.items():
         self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
@@ -251,9 +253,8 @@ class ModelState:
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # A cable can be a Chestnut awaiting enumeration, unless a USB host is connected.
-  CHESTNUT = chestnut_compiled() and (chestnut_present(timeout=45.) if ASIUS_HARDWARE else
-                                    (chestnut_present() or (cable_connected() and not usb_host_connected())))
+  # a cable is a chestnut on its way, unless a USB host is on it
+  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
