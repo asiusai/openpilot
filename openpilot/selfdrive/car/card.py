@@ -2,6 +2,7 @@
 import os
 import time
 import threading
+from contextlib import contextmanager
 
 import openpilot.cereal.messaging as messaging
 
@@ -16,7 +17,9 @@ from opendbc.car import DT_CTRL, structs
 from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
 from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
+from opendbc.car import car_helpers
 from opendbc.car.car_helpers import get_car, interfaces
+from opendbc.car.vin import VIN_UNKNOWN
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
@@ -56,6 +59,40 @@ def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket
     sendcan.send(can_list_to_can_capnp(msgs, msgtype='sendcan'))
 
   return can_recv, can_send
+
+
+def fw_set(car_fw) -> set[tuple]:
+  """Firmware identity of a car: the same for capnp readers and opendbc structs."""
+  return {(str(fw.ecu), int(fw.address), int(fw.subAddress), bytes(fw.fwVersion), str(fw.brand), int(fw.bus), bool(fw.logging))
+          for fw in car_fw}
+
+
+@contextmanager
+def vin_query_skipped():
+  """Fingerprint without the VIN query. Some cars never answer it: three tries cost 2.5 s at each start."""
+  original = car_helpers.get_vin
+  car_helpers.get_vin = lambda *args, **kwargs: (-1, -1, VIN_UNKNOWN)
+  try:
+    yield
+  finally:
+    car_helpers.get_vin = original
+
+
+def get_car_known_without_vin(can_callbacks, obd_callback, alpha_long_allowed: bool, is_release: bool, previous) -> CarInterfaceBase | None:
+  """The last car gave no VIN: skip the VIN query and identify the car by its firmware.
+
+  The result counts only when the firmware equals that of the last car. Then the earlier
+  fingerprint also ran without a VIN, from the same firmware. Otherwise return None: the
+  caller runs the full query, VIN included.
+  """
+  if previous is None or previous.brand == "mock" or previous.carVin != VIN_UNKNOWN or len(previous.carFw) == 0:
+    return None
+  with vin_query_skipped():
+    CI = get_car(*can_callbacks, obd_callback, alpha_long_allowed, is_release, None)
+  if CI.CP.carFingerprint != previous.carFingerprint or fw_set(CI.CP.carFw) != fw_set(previous.carFw):
+    cloudlog.warning("firmware differs from the last car: query the VIN")
+    return None
+  return CI
 
 
 class Car:
@@ -98,7 +135,14 @@ class Car:
         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
           cached_params = _cached_params
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+      previous_params = None
+      previous_params_raw = self.params.get("CarParamsPersistent")
+      if cached_params is None and previous_params_raw is not None:
+        with car.CarParams.from_bytes(previous_params_raw) as _previous_params:
+          previous_params = _previous_params
+
+      CI = get_car_known_without_vin(self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, previous_params)
+      self.CI = CI or get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
 
