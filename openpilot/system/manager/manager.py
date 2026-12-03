@@ -22,6 +22,12 @@ from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
 
+def put_changed(params: Params, key: str, value) -> None:
+  """Write a param only when its value changes. Each blocking write waits for an fsync, about 40 ms."""
+  if params.get(key) != value:
+    params.put(key, value, block=True)
+
+
 def manager_init() -> None:
   save_bootlog()
 
@@ -58,14 +64,14 @@ def manager_init() -> None:
 
   # set params
   serial = HARDWARE.get_serial()
-  params.put("Version", build_metadata.openpilot.version, block=True)
-  params.put("GitCommit", build_metadata.openpilot.git_commit, block=True)
-  params.put("GitCommitDate", build_metadata.openpilot.git_commit_date, block=True)
-  params.put("GitBranch", build_metadata.channel, block=True)
-  params.put("GitRemote", build_metadata.openpilot.git_origin, block=True)
-  params.put_bool("IsTestedBranch", build_metadata.tested_channel, block=True)
-  params.put_bool("IsReleaseBranch", build_metadata.release_channel, block=True)
-  params.put("HardwareSerial", serial, block=True)
+  put_changed(params, "Version", build_metadata.openpilot.version)
+  put_changed(params, "GitCommit", build_metadata.openpilot.git_commit)
+  put_changed(params, "GitCommitDate", build_metadata.openpilot.git_commit_date)
+  put_changed(params, "GitBranch", build_metadata.channel)
+  put_changed(params, "GitRemote", build_metadata.openpilot.git_origin)
+  put_changed(params, "IsTestedBranch", bool(build_metadata.tested_channel))
+  put_changed(params, "IsReleaseBranch", bool(build_metadata.release_channel))
+  put_changed(params, "HardwareSerial", serial)
 
   # set dongle id
   reg_res = register(show_spinner=True)
