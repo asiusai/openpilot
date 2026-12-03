@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import io
 import hashlib
 import json
 import os
-from typing import Any
+from typing import Any, BinaryIO
 
 import requests
 from cryptography.hazmat.primitives import hashes
@@ -13,9 +12,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from openpilot.system.loggerd.upload_progress import ProgressReader
-from openpilot.system.asius.relayd import wall_time
-from openpilot.system.asius.session import b64 as b64url, canonical, unb64_lenient
-from openpilot.system.asius.storage_keys import decode_storage_public_key, get_storage_key, storage_public_key_text
+from openpilot.system.asius.relayd import decode_storage_public_key, wall_time
+from openpilot.system.asius.session import b64 as b64url, canonical, unb64
 
 PROTOCOL_VERSION = 2
 GRANT_ALGORITHM = "XWING-HKDF-SHA384-A256GCM"
@@ -46,11 +44,11 @@ def wrap_folder_key(owner: str, key_id: str, recipient: dict[str, str], folder_k
 
 def access_document(private_key: RootIdentity, state: dict[str, Any], readers: list[dict[str, str]]) -> dict[str, Any]:
   owner = private_key.identity()
-  device = {"publicKey": owner, "storagePublicKey": storage_public_key_text(get_storage_key(private_key))}
+  device = {"publicKey": owner, "storagePublicKey": b64url(private_key.storage_key().public_key().public_bytes_raw())}
   recipients = list({reader["publicKey"]: reader for reader in [*readers, device]}.values())
   keys = []
   for entry in state["keys"]:
-    raw_key = unb64_lenient(entry["key"])
+    raw_key = unb64(entry["key"])
     keys.append({
       "id": entry["id"],
       "createdAt": entry["createdAt"],
@@ -76,18 +74,18 @@ def recover_state(private_key: RootIdentity, document: dict[str, Any], readers: 
       or document.get("signingKey") != b64url(private_key.public_key().public_bytes_raw())):
     raise ValueError("access document owner mismatch")
   unsigned = {key: value for key, value in document.items() if key != "signature"}
-  private_key.public_key().verify(unb64_lenient(document["signature"]), canonical(unsigned))
+  private_key.public_key().verify(unb64(document["signature"]), canonical(unsigned))
   recovered = []
   for entry in document["keys"]:
     grant = next(grant for grant in entry["grants"] if grant["to"] == owner)
     if grant.get('v') != PROTOCOL_VERSION or grant.get('alg') != GRANT_ALGORITHM or grant.get('from') != owner or grant.get('keyId') != entry['id']:
       raise ValueError('Invalid recording grant')
-    shared = get_storage_key(private_key).decapsulate(unb64_lenient(grant['kem']))
+    shared = private_key.storage_key().decapsulate(unb64(grant['kem']))
     wrap_key = HKDF(algorithm=hashes.SHA384(), length=32, salt=f"asius-data-access-xwing-v1:{owner}:{entry['id']}".encode(),
                     info=f"{owner}:{owner}".encode()).derive(shared)
     aad = {key: value for key, value in grant.items() if key != 'ciphertext'} | {'owner': owner}
-    iv = unb64_lenient(grant["iv"])
-    ciphertext = unb64_lenient(grant["ciphertext"])
+    iv = unb64(grant["iv"])
+    ciphertext = unb64(grant["ciphertext"])
     folder_key = AESGCM(wrap_key).decrypt(iv, ciphertext, canonical(aad))
     recovered.append({"id": entry["id"], "createdAt": entry["createdAt"], "key": b64url(folder_key)})
   return {"version": document["version"] + 1, "grantAlgorithm": GRANT_ALGORITHM, "activeKey": document["activeKey"], "readers": readers,
@@ -126,7 +124,7 @@ def update_state(state: dict[str, Any], readers: list[dict[str, str]], authorize
 
 def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any]) -> bytes:
   active = next(entry for entry in state["keys"] if entry["id"] == state["activeKey"])
-  folder_key = unb64_lenient(active["key"])
+  folder_key = unb64(active["key"])
   iv = os.urandom(12)
   header = {"v": PROTOCOL_VERSION, "alg": "HKDF-SHA256-A256GCM", "owner": owner, "path": path,
             "keyId": active["id"], "iv": b64url(iv), "plaintextLength": len(plaintext)}
@@ -137,16 +135,15 @@ def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any
 
 
 class StorageApiClient:
-  def __init__(self, base_url: str, private_key: RootIdentity, session: requests.Session | None = None):
+  def __init__(self, base_url: str, private_key: RootIdentity):
     self.base_url = base_url.rstrip("/")
     self.private_key = private_key
     self.owner = private_key.identity()
-    self.session = session or requests.Session()
+    self.session = requests.Session()
     self._config: dict[str, Any] | None = None
 
-  def authorization(self, method: str, path: str, body: Any = None, *, timestamp: int | None = None) -> tuple[bytes, str]:
+  def authorization(self, method: str, path: str, body: Any = None) -> tuple[bytes, str]:
     encoded = b"" if body is None else canonical(body)
-    now = int(wall_time()) if timestamp is None else timestamp
     claims = {
       "v": PROTOCOL_VERSION,
       "identity": self.owner,
@@ -155,7 +152,7 @@ class StorageApiClient:
       "path": path,
       "bodyHash": b64url(hashlib.sha256(encoded).digest()),
       "scope": "asius-storage-request-pq-v1",
-      "timestamp": now,
+      "timestamp": int(wall_time()),
     }
     signature = b64url(self.private_key.sign(canonical(claims)))
     token = b64url(canonical(claims | {"signature": signature}))
@@ -182,8 +179,7 @@ class StorageApiClient:
     return self._config
 
   def register_upload(self, path: str, *, content_type: str, content_length: int, plaintext_length: int,
-                      checksum: str, source_checksum: str | None = None, replace_checksum: str | None = None,
-                      encryption: bool = True) -> dict[str, Any]:
+                      checksum: str, source_checksum: str | None = None, encryption: bool = True) -> dict[str, Any]:
     request_path = f"/v1/{self.owner}/uploads"
     body = {
       "path": path,
@@ -192,7 +188,6 @@ class StorageApiClient:
       "plaintextLength": plaintext_length,
       **({"sourceSha256": source_checksum} if source_checksum else {}),
       "checksumSha256": checksum,
-      **({"replaceChecksumSha256": replace_checksum} if replace_checksum else {}),
       **({} if encryption else {"encryption": NO_ENCRYPTION}),
     }
     return self.request("POST", request_path, body).json()
@@ -200,39 +195,17 @@ class StorageApiClient:
   def complete_upload(self, path: str, checksum: str) -> requests.Response:
     return self.request("POST", f"/v1/{self.owner}/uploads/complete", {"path": path, "checksumSha256": checksum})
 
-  def upload(self, path: str, encrypted: bytes, *, plaintext_length: int, source_checksum: str | None = None,
-             replace_checksum: str | None = None, encryption: bool = True) -> requests.Response:
-    """Upload object bytes. With encryption off, the bytes are the plain device file."""
-    checksum = b64url(hashlib.sha256(encrypted).digest())
-    signed = self.register_upload(path, content_type="application/octet-stream", content_length=len(encrypted),
-                                  plaintext_length=plaintext_length, checksum=checksum, source_checksum=source_checksum, replace_checksum=replace_checksum,
-                                  encryption=encryption)
+  def upload(self, path: str, source: BinaryIO, content_length: int, checksum: str, *, content_type: str = "application/octet-stream",
+             plaintext_length: int, source_checksum: str | None = None, encryption: bool = True) -> requests.Response:
+    """Upload object bytes from source. With encryption off, the bytes are the plain device file."""
+    signed = self.register_upload(path, content_type=content_type, content_length=content_length, plaintext_length=plaintext_length,
+                                  checksum=checksum, source_checksum=source_checksum, encryption=encryption)
     if signed.get("uploaded"):
       response = requests.Response()
       response.status_code = 200
       return response
-    stream = ProgressReader(io.BytesIO(encrypted), path, len(encrypted))
+    stream = ProgressReader(source, path, content_length)
     response = self.session.put(signed["url"], data=stream, headers=signed["headers"], timeout=120)
-    response.raise_for_status()
-    self.complete_upload(path, checksum)
-    stream.complete()
-    return response
-
-  def upload_file(self, path: str, filename: str, *, content_type: str, plaintext_length: int,
-                  checksum: str, source_checksum: str | None = None, replace_checksum: str | None = None,
-                  encryption: bool = True) -> requests.Response:
-    content_length = os.path.getsize(filename)
-    signed = self.register_upload(path, content_type=content_type, content_length=content_length,
-                                  plaintext_length=plaintext_length,
-                                  checksum=checksum, source_checksum=source_checksum, replace_checksum=replace_checksum,
-                                  encryption=encryption)
-    if signed.get("uploaded"):
-      response = requests.Response()
-      response.status_code = 200
-      return response
-    with open(filename, "rb") as source:
-      stream = ProgressReader(source, path, content_length)
-      response = self.session.put(signed["url"], data=stream, headers=signed["headers"], timeout=120)
     response.raise_for_status()
     self.complete_upload(path, checksum)
     stream.complete()

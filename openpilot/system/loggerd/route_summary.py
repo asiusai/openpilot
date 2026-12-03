@@ -8,7 +8,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,6 +16,7 @@ from urllib.parse import urlsplit
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.swaglog import cloudlog
+from openpilot.common.utils import atomic_write
 from openpilot.system.loggerd.storage_upload_queue import ROUTE_SEGMENT_RE, clear_stale_locks
 from openpilot.tools.lib.logreader import LogReader
 
@@ -77,17 +77,10 @@ def init_info(init):
 def save_json(path, value):
   path = Path(path)
   path.parent.mkdir(parents=True, exist_ok=True)
-  temporary = None
-  try:
-    with tempfile.NamedTemporaryFile(mode='w', prefix=path.name + '.', dir=path.parent, delete=False) as stream:
-      temporary = Path(stream.name)
-      json.dump(value, stream, separators=(',', ':'), allow_nan=False)
-      stream.flush()
-      os.fsync(stream.fileno())
-    temporary.replace(path)
-  finally:
-    if temporary is not None:
-      temporary.unlink(missing_ok=True)
+  with atomic_write(str(path), overwrite=True) as stream:
+    json.dump(value, stream, separators=(',', ':'), allow_nan=False)
+    stream.flush()
+    os.fsync(stream.fileno())
 
 
 @contextmanager
@@ -353,7 +346,6 @@ class SummaryCollector:
         parsed = load_parsed(cache_path)
         previous_parsed = dict(parsed)
         unsaved = self.unsaved.setdefault(route, {})
-        parts = []
         active = failed = False
         for segment, folder in segments:
           writing, fingerprint = states[folder]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import hashlib
 import os
@@ -22,7 +23,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import get_upload_stream
 from openpilot.system.asius.identity import get_device_private_key, is_identity
 from openpilot.system.asius.relayd import load_authorized_apps
-from openpilot.system.asius.session import unb64_lenient
+from openpilot.system.asius.session import unb64
 from openpilot.system.loggerd.storage_api import (
   StorageApiClient,
   access_document,
@@ -33,10 +34,10 @@ from openpilot.system.loggerd.storage_api import (
   recover_state,
   update_state,
 )
-from openpilot.system.loggerd.storage_media import derive_cenc_key, package_cenc_mp4, package_plain_mp4, embed_index
+from openpilot.system.loggerd.storage_media import derive_cenc_key, package_mp4, embed_index
 from openpilot.system.loggerd.storage_upload_queue import (
-  AUTO_UPLOAD_FILES, MAX_FILE_BYTES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, UPLOAD_ATTR_NAME, attribute_set,
-  clear_failure, clear_stale_locks, record_failure, upload_failure,
+  AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, UPLOAD_ATTR_NAME, attribute_set,
+  clear_failure, record_failure, upload_failure,
 )
 from openpilot.system.loggerd.route_summary import summary_path, storage_path, save_json, recover_counters
 from openpilot.system.loggerd.uploader import NetworkType, Uploader, allow_sleep, force_wifi
@@ -49,26 +50,23 @@ CENC_FILES = {"qcamera.mp4", "fcamera.mp4", "ecamera.mp4", "dcamera.mp4"}
 
 class StorageUploader(Uploader):
   upload_attr_name = UPLOAD_ATTR_NAME
-  max_file_size = MAX_FILE_BYTES
 
-  def __init__(self, dongle_id: str, root: str, params: Params | None = None, client: StorageApiClient | None = None):
+  def __init__(self, dongle_id: str, root: str):
     self.private_key = get_device_private_key()
     self.owner = self.private_key.identity()
     if dongle_id != self.owner:
       raise ValueError("DongleId does not match the device identity")
 
     super().__init__(dongle_id, root)
-    self.immediate_folders = []
     self.immediate_priority = {"qlog": 0, "qlog.zst": 0, "qcamera.mp4": 1}
-    self.params = params or self.params
-    self.client = client or StorageApiClient(self.params.get("StorageHost", return_default=True), self.private_key)
+    self.client = StorageApiClient(self.params.get("StorageHost", return_default=True), self.private_key)
     self.retry_after: dict[str, float] = {}
     self.counter_conflict = None
     self.policy_retry_after = 0.0
 
-  def defer_storage_policy(self, error: Exception, path: str = "") -> bool:
+  def defer_storage_policy(self, error: Exception, path: str = "") -> None:
     if not isinstance(error, requests.HTTPError) or error.response is None or error.response.status_code not in (403, 507):
-      return False
+      return
     # Keep requests queued. Recheck after a bounded delay so support approval or
     # deleting recordings resumes uploads without marking any file as complete.
     self.policy_retry_after = time.monotonic() + 60
@@ -77,7 +75,6 @@ class StorageUploader(Uploader):
     except (ValueError, AttributeError):
       message = "Storage uploads are paused"
     publish_error(path, message)
-    return True
 
   def list_upload_files(self, metered: bool) -> Iterator[tuple[str, str, str]]:
     # Preview and qlog are automatic on network connections. Viewing a route
@@ -105,8 +102,7 @@ class StorageUploader(Uploader):
       if not isinstance(encrypted, bool):
         raise ValueError("Invalid route encryption state")
       return encrypted
-    # A route uploaded before this state existed is encrypted.
-    encrypted = path.with_suffix('.uploaded').exists() or self.params.get(ENCRYPTION_PARAM, return_default=True) is not False
+    encrypted = self.params.get(ENCRYPTION_PARAM, return_default=True) is not False
     save_json(path, {'encrypted': encrypted})
     return encrypted
 
@@ -166,8 +162,6 @@ class StorageUploader(Uploader):
     return True
 
   def next_file_to_upload(self, metered: bool) -> tuple[str, str, str] | None:
-    if self.policy_retry_after > time.monotonic():
-      return None
     automatic = None
     for item in self.list_upload_files(metered):
       route_id = item[1].split("/", 1)[0].rsplit("--", 1)[0]
@@ -228,8 +222,7 @@ class StorageUploader(Uploader):
       route, segment = folder.rsplit("--", 1)
       self.defer_storage_policy(error, f"routes/{route}/{segment}/{name}")
       if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code == 410:
-        route_id = key.split("/", 1)[0].rsplit("--", 1)[0]
-        summary_path(self.root, route_id).with_suffix(".deleted").touch()
+        summary_path(self.root, route).with_suffix(".deleted").touch()
       record_failure(fn, isinstance(error, ValueError))
       self.retry_after[fn] = time.monotonic() + 60
       raise
@@ -264,7 +257,7 @@ class StorageUploader(Uploader):
           return self.client.complete_upload(object_path, file["checksumSha256"])
       raise
 
-  def _upload_recording(self, key: str, fn: str, *, replace_checksum: str | None = None) -> requests.Response:
+  def _upload_recording(self, key: str, fn: str) -> requests.Response:
     first_component = key.split("/", 1)[0]
     if not ROUTE_SEGMENT_RE.fullmatch(first_component):
       raise ValueError("storage uploader only accepts route segments")
@@ -274,94 +267,32 @@ class StorageUploader(Uploader):
       raise RuntimeError("Route is deleted")
     state = self.sync_access()
     object_path = f"routes/{route_id}/{segment_text}/{os.path.basename(key)}"
-    if not self.route_encrypted(route_id):
-      return self._upload_plain(key, fn, object_path, replace_checksum)
-
+    # Plain routes skip client-side encryption. Storage access checks stay the same.
+    active = next(entry for entry in state["keys"] if entry["id"] == state["activeKey"]) if self.route_encrypted(route_id) else None
+    key_id = active["id"] if active else None
     if os.path.basename(object_path) in CENC_FILES:
-      active = next(entry for entry in state["keys"] if entry["id"] == state["activeKey"])
-      folder_key = unb64_lenient(active["key"])
-      content_key, kid = derive_cenc_key(folder_key, self.owner, active["id"], object_path)
-      temporary_name = ""
-      try:
-        with tempfile.NamedTemporaryFile(prefix=".asius-cenc-", suffix=".mp4", dir=os.path.dirname(os.path.abspath(self.root)), delete=False) as temporary:
-          temporary_name = temporary.name
-        media = package_cenc_mp4(fn, temporary_name, content_key, kid)
-        embed_index(temporary_name, media, self.owner, object_path, active["id"], self.private_key)
-        checksum = b64url(hashlib.sha256(Path(temporary_name).read_bytes()).digest())
-        response = self.client.upload_file(
-          object_path,
-          temporary_name,
-          content_type="video/mp4",
-          plaintext_length=os.path.getsize(fn),
-
-          checksum=checksum,
-          source_checksum=b64url(hashlib.sha256(Path(fn).read_bytes()).digest()),
-          replace_checksum=replace_checksum or None,
-        )
-        cloudlog.event("storage_upload_cenc", key=key, path=object_path, encrypted_size=media["encryptedLength"], fragments=len(media["fragments"]))
-        return response
-      finally:
-        if temporary_name:
-          try:
-            os.unlink(temporary_name)
-          except FileNotFoundError:
-            pass
-
-    stream, _ = get_upload_stream(fn, key.endswith(".zst") and not fn.endswith(".zst"))
-    try:
-      plaintext = stream.read()
-      encrypted = encrypt_object(self.owner, object_path, plaintext, state)
-    finally:
-      stream.close()
-
-    response = self.client.upload(
-      object_path,
-      encrypted,
-      plaintext_length=len(plaintext),
-      source_checksum=b64url(hashlib.sha256(plaintext).digest()),
-      replace_checksum=replace_checksum or None,
-    )
-    cloudlog.event("storage_upload_encrypted", key=key, path=object_path, encrypted_size=len(encrypted))
-    return response
-
-  def _upload_plain(self, key: str, fn: str, object_path: str, replace_checksum: str | None) -> requests.Response:
-    """Upload without client-side encryption. Storage access checks stay the same."""
-    replace = {"replace_checksum": replace_checksum} if replace_checksum else {}
-    if os.path.basename(object_path) in CENC_FILES:
-      temporary_name = ""
-      try:
-        with tempfile.NamedTemporaryFile(prefix=".asius-mp4-", suffix=".mp4", dir=os.path.dirname(os.path.abspath(self.root)), delete=False) as temporary:
-          temporary_name = temporary.name
-        # Keep the signed seek index and fragment hashes. Samples stay unencrypted.
-        media = package_plain_mp4(fn, temporary_name)
-        embed_index(temporary_name, media, self.owner, object_path, None, self.private_key)
-        response = self.client.upload_file(
-          object_path,
-          temporary_name,
-          content_type="video/mp4",
-          plaintext_length=os.path.getsize(fn),
-          checksum=b64url(hashlib.sha256(Path(temporary_name).read_bytes()).digest()),
-          source_checksum=b64url(hashlib.sha256(Path(fn).read_bytes()).digest()),
-          encryption=False,
-          **replace,
-        )
-        cloudlog.event("storage_upload_plain", key=key, path=object_path, size=os.path.getsize(temporary_name), fragments=len(media["fragments"]))
-        return response
-      finally:
-        if temporary_name:
-          try:
-            os.unlink(temporary_name)
-          except FileNotFoundError:
-            pass
+      cenc = derive_cenc_key(unb64(active["key"]), self.owner, active["id"], object_path) if active else None
+      # Plain MP4s keep the signed seek index and fragment hashes. Samples stay unencrypted.
+      with tempfile.NamedTemporaryFile(prefix=".asius-mp4-", suffix=".mp4", dir=os.path.dirname(os.path.abspath(self.root))) as temporary:
+        media = package_mp4(fn, temporary.name, cenc)
+        embed_index(temporary.name, media, self.owner, object_path, key_id, self.private_key)
+        checksum = b64url(hashlib.sha256(Path(temporary.name).read_bytes()).digest())
+        with open(temporary.name, "rb") as source:
+          response = self.client.upload(object_path, source, os.path.getsize(temporary.name), checksum, content_type="video/mp4",
+                                        plaintext_length=os.path.getsize(fn), source_checksum=b64url(hashlib.sha256(Path(fn).read_bytes()).digest()),
+                                        encryption=active is not None)
+      cloudlog.event("storage_upload_cenc" if active else "storage_upload_plain", key=key, path=object_path, fragments=len(media["fragments"]))
+      return response
 
     stream, _ = get_upload_stream(fn, key.endswith(".zst") and not fn.endswith(".zst"))
     try:
       plaintext = stream.read()
     finally:
       stream.close()
-    checksum = b64url(hashlib.sha256(plaintext).digest())
-    response = self.client.upload(object_path, plaintext, plaintext_length=len(plaintext), source_checksum=checksum, encryption=False, **replace)
-    cloudlog.event("storage_upload_plain", key=key, path=object_path, size=len(plaintext))
+    data = encrypt_object(self.owner, object_path, plaintext, state) if active else plaintext
+    response = self.client.upload(object_path, io.BytesIO(data), len(data), b64url(hashlib.sha256(data).digest()), plaintext_length=len(plaintext),
+                                  source_checksum=b64url(hashlib.sha256(plaintext).digest()), encryption=active is not None)
+    cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=object_path, size=len(data))
     return response
 
 
@@ -374,29 +305,16 @@ def main(exit_event: threading.Event | None = None) -> None:
 
   params = Params()
   dongle_id = params.get("DongleId")
-  if dongle_id is None:
-    raise RuntimeError("storage uploader cannot start without DongleId")
 
   sm = messaging.SubMaster(["deviceState"])
   sm.update(1000)
-  uploader = StorageUploader(dongle_id, Paths.log_root(), params=params)
-  locks_cleared = False
+  uploader = StorageUploader(dongle_id, Paths.log_root())
   backoff = 0.1
   while not exit_event.is_set():
     host = params.get("StorageHost", return_default=True)
-    if not params.get("StorageUploadEnabled", return_default=True):
-      exit_event.wait(1)
-      continue
     if host.rstrip("/") != uploader.client.base_url:
-      uploader = StorageUploader(dongle_id, Paths.log_root(), params=params)
+      uploader = StorageUploader(dongle_id, Paths.log_root())
     sm.update(0)
-    if sm["deviceState"].started:
-      locks_cleared = False
-    elif not locks_cleared and sm.valid["deviceState"]:
-      try:
-        locks_cleared = clear_stale_locks(uploader.root)
-      except OSError:
-        cloudlog.exception("failed to clear stale recording locks")
     network_type = sm["deviceState"].networkType.raw if not force_wifi else NetworkType.wifi
     if network_type == NetworkType.none:
       if allow_sleep:
