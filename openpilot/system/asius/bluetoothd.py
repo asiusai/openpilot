@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import secrets
 import signal
@@ -23,14 +24,11 @@ import openpilot.cereal.messaging as messaging
 from openpilot.system.asius import methods
 from openpilot.system.asius.identity import is_identity, get_device_private_key
 from openpilot.system.asius.session import SecureSession, wrap_peer, unwrap_peer
-from openpilot.system.asius.bluetooth_wire import encode_message, decode_message
+from openpilot.system.asius.bluetooth_wire import MAX_BYTES, encode_message, decode_message
 from openpilot.system.asius.pairing_confirmation import Confirmation
 from openpilot.system.asius.terminal import TerminalManager
 from openpilot.system.asius.pairing_mode import disable_pairing_mode, enable_pairing_mode, pairing_mode_active
-from openpilot.system.asius.relayd import (
-  authorize_app,
-  load_authorized_apps,
-)
+from openpilot.system.asius.relayd import authorize_app, load_authorized_apps
 
 BLUEZ_SERVICE = "org.bluez"
 DBUS_PROPERTIES = "org.freedesktop.DBus.Properties"
@@ -70,7 +68,6 @@ FRAME_END = 2
 FRAME_HEADER = struct.Struct(">BBHH")
 INITIAL_FRAME_BYTES = 20
 MAX_FRAME_BYTES = 180
-MAX_MESSAGE_BYTES = 256 * 1024
 ASSEMBLY_TIMEOUT_SECONDS = 10.
 
 DBusStrList = Annotated[list[str], DBusSignature("as")]
@@ -81,20 +78,10 @@ class FrameError(ValueError):
   pass
 
 
-def encode_frames(payload: bytes, frame_bytes: int = MAX_FRAME_BYTES, message_id: int | None = None) -> list[bytes]:
-  if frame_bytes <= FRAME_HEADER.size:
-    raise ValueError("frame size is too small")
-  if len(payload) > MAX_MESSAGE_BYTES:
-    raise ValueError("message is too large")
-
-  message_id = secrets.randbelow(2**16) if message_id is None else message_id
-  if not 0 <= message_id < 2**16:
-    raise ValueError("message ID is out of range")
-
+def encode_frames(payload: bytes, frame_bytes: int) -> list[bytes]:
+  message_id = secrets.randbelow(2**16)
   chunk_bytes = frame_bytes - FRAME_HEADER.size
   chunks = [payload[offset:offset + chunk_bytes] for offset in range(0, len(payload), chunk_bytes)] or [b""]
-  if len(chunks) >= 2**16:
-    raise ValueError("message requires too many frames")
 
   frames = []
   for sequence, chunk in enumerate(chunks):
@@ -112,14 +99,12 @@ class PartialMessage:
 
 
 class FrameAssembler:
-  def __init__(self, max_message_bytes: int = MAX_MESSAGE_BYTES, timeout_seconds: float = ASSEMBLY_TIMEOUT_SECONDS):
-    self.max_message_bytes = max_message_bytes
-    self.timeout_seconds = timeout_seconds
+  def __init__(self):
     self.partial: dict[str, PartialMessage] = {}
 
-  def feed(self, peer: str, frame: bytes, now: float | None = None) -> bytes | None:
-    now = time.monotonic() if now is None else now
-    self.partial = {key: value for key, value in self.partial.items() if now - value.updated_at <= self.timeout_seconds}
+  def feed(self, peer: str, frame: bytes) -> bytes | None:
+    now = time.monotonic()
+    self.partial = {key: value for key, value in self.partial.items() if now - value.updated_at <= ASSEMBLY_TIMEOUT_SECONDS}
 
     if len(frame) < FRAME_HEADER.size:
       raise FrameError("frame is shorter than its header")
@@ -147,7 +132,7 @@ class FrameAssembler:
     partial.payload.extend(frame[FRAME_HEADER.size:])
     partial.next_sequence += 1
     partial.updated_at = now
-    if len(partial.payload) > self.max_message_bytes:
+    if len(partial.payload) > MAX_BYTES:
       self.partial.pop(peer, None)
       raise FrameError("message is too large")
 
@@ -326,18 +311,14 @@ class PairingAgent(ServiceInterface):
     super().__init__(AGENT)
     self.confirmation = confirmation
 
-  @staticmethod
-  def require_pairing_mode() -> None:
-    if not pairing_mode_active():
-      raise DBusError("org.bluez.Error.Rejected", "physical pairing mode is not active")
-
   @dbus_method()
   def Release(self):
     self.confirmation.cancel()
 
   @dbus_method()
   async def RequestConfirmation(self, device: DBusObjectPath, passkey: DBusUInt32):
-    self.require_pairing_mode()
+    if not pairing_mode_active():
+      raise DBusError("org.bluez.Error.Rejected", "physical pairing mode is not active")
     try:
       await self.confirmation.request(device, passkey)
     except (PermissionError, TimeoutError):
@@ -410,13 +391,13 @@ class BlePeerEngine:
     if self.pairing_confirmation:
       self.pairing_confirmation.cancel(device)
 
-  async def send_body(self, recipient: str, body: dict[str, Any], initial: bool = False, expected_sid: str | None = None) -> bool:
+  async def send_body(self, recipient: str, body: dict[str, Any], expected_sid: str | None = None) -> bool:
     session = self.sessions.get(self.peer_devices.get(recipient, ''))
     if session is None or not session.ready(recipient):
       return False
     if expected_sid is not None and (session.session_id(recipient) != expected_sid or recipient not in load_authorized_apps()):
       return False
-    return await self.tx.send_text(wrap_peer(session.encrypt(recipient, json.dumps(body), expected_sid=expected_sid)), initial=initial)
+    return await self.tx.send_text(wrap_peer(session.encrypt(recipient, json.dumps(body), expected_sid=expected_sid)))
 
   async def send_error(self, recipient: str, message: str, request_id: Any = None) -> None:
     await self.send_body(recipient, {"type": "ble-error", "requestId": request_id, "error": message})
@@ -497,25 +478,19 @@ class BlePeerEngine:
                                     "error": {"code": -32000, "message": "Live video requires a network connection"}})
       return
     from openpilot.system.asius.navigation_proxy import PROXY_METHODS
-    if body.get("method") in PROXY_METHODS:
-      # A search RPC may occupy each ordinary slot while waiting for these chunks.
-      response = await asyncio.to_thread(lambda: json.loads(methods.handle(body, methods.dispatcher_for_peer(sender))))
-      await respond(response)
+    # A search RPC may occupy each ordinary slot while waiting for these chunks.
+    limited = body.get("method") not in PROXY_METHODS
+    if limited and self.rpc_active >= 4:
+      await respond({"jsonrpc": "2.0", "id": body.get("id"), "error": {"code": -32000, "message": "Device is busy. Try again."}})
       return
-    if self.rpc_active >= 4:
-      await respond({"jsonrpc": "2.0", "id": body.get("id"),
-                                    "error": {"code": -32000, "message": "Device is busy. Try again."}})
-      return
-    self.rpc_active += 1
+    self.rpc_active += limited
     try:
       response = await asyncio.to_thread(lambda: json.loads(methods.handle(body, methods.dispatcher_for_peer(sender))))
     finally:
-      self.rpc_active -= 1
+      self.rpc_active -= limited
     await respond(response)
 
   async def handle_encrypted(self, payload: bytes, device: str) -> None:
-    if self.dongle_id is None:
-      raise RuntimeError('Device identity is unavailable')
     if device not in self.sessions:
       if len(self.sessions) >= 8:
         raise ValueError('Too many Bluetooth connections')
@@ -578,7 +553,6 @@ class BlePeerEngine:
       except Exception:
         cloudlog.exception("asius.bluetooth.terminal_output_failed")
 
-
   async def process_messages(self, stop: asyncio.Event) -> None:
     pending = set()
     while not stop.is_set():
@@ -604,8 +578,6 @@ class BlePeerEngine:
             task.add_done_callback(pending.discard)
       except TimeoutError:
         pass
-      except PermissionError as error:
-        cloudlog.event("asius.bluetooth.unauthorized", error=str(error))
       except Exception:
         cloudlog.exception("asius.bluetooth.message_failed")
 
@@ -618,8 +590,7 @@ class BlePeerEngine:
     while not stop.is_set():
       started = time.monotonic()
       try:
-        now = started
-        self.active_peers = {peer: seen for peer, seen in self.active_peers.items() if now - seen < ACTIVE_PEER_SECONDS}
+        self.active_peers = {peer: seen for peer, seen in self.active_peers.items() if started - seen < ACTIVE_PEER_SECONDS}
         if self.tx.notifying and self.active_peers:
           snapshot = sampler.sample()
           for peer in list(self.active_peers):
@@ -692,18 +663,11 @@ async def register_bluez(bus: MessageBus, adapter: str) -> None:
 
 
 async def unregister_bluez(bus: MessageBus, adapter: str) -> None:
-  for interface, member, path in (
-    (ADVERTISING_MANAGER, "UnregisterAdvertisement", ADVERTISEMENT_PATH),
-    (GATT_MANAGER, "UnregisterApplication", APPLICATION_PATH),
-  ):
-    try:
-      await checked_call(bus, method_call(adapter, interface, member, "o", [path]))
-    except Exception:
-      pass
-  try:
-    await checked_call(bus, method_call("/org/bluez", AGENT_MANAGER, "UnregisterAgent", "o", [AGENT_PATH]))
-  except Exception:
-    pass
+  for path, interface, member, target in ((adapter, ADVERTISING_MANAGER, "UnregisterAdvertisement", ADVERTISEMENT_PATH),
+                                          (adapter, GATT_MANAGER, "UnregisterApplication", APPLICATION_PATH),
+                                          ("/org/bluez", AGENT_MANAGER, "UnregisterAgent", AGENT_PATH)):
+    with contextlib.suppress(Exception):
+      await checked_call(bus, method_call(path, interface, member, "o", [target]))
 
 
 async def connected_device_count(bus: MessageBus, adapter: str) -> int:
@@ -715,10 +679,8 @@ async def connected_device_count(bus: MessageBus, adapter: str) -> int:
 
 
 async def refresh_advertisement(bus: MessageBus, adapter: str) -> None:
-  try:
+  with contextlib.suppress(Exception):
     await checked_call(bus, method_call(adapter, ADVERTISING_MANAGER, "UnregisterAdvertisement", "o", [ADVERTISEMENT_PATH]))
-  except Exception:
-    pass
   await checked_call(bus, method_call(adapter, ADVERTISING_MANAGER, "RegisterAdvertisement", "oa{sv}", [ADVERTISEMENT_PATH, {}]))
 
 
@@ -748,10 +710,8 @@ async def keep_advertising(bus: MessageBus, adapter: str, stop: asyncio.Event) -
       connected = -1
       retry_seconds = REGISTER_RETRY_SECONDS
       cloudlog.exception("asius.bluetooth.advertisement_refresh_failed")
-    try:
+    with contextlib.suppress(TimeoutError):
       await asyncio.wait_for(stop.wait(), timeout=retry_seconds)
-    except TimeoutError:
-      pass
 
 
 def bluez_registration_lost(message: Message, adapter: str) -> bool:
@@ -837,23 +797,13 @@ async def run_bluez(stop: asyncio.Event) -> None:
         raise RuntimeError("Bluetooth registration was lost; registering the service again")
     except Exception:
       cloudlog.exception("asius.bluetooth.service_failed")
-      try:
+      with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(stop.wait(), timeout=REGISTER_RETRY_SECONDS)
-      except TimeoutError:
-        pass
     finally:
-      for task in waiters:
-        task.cancel()
-      await asyncio.gather(*waiters, return_exceptions=True)
-      if advertising_task is not None:
-        advertising_task.cancel()
-        await asyncio.gather(advertising_task, return_exceptions=True)
-      if button_task is not None:
-        button_task.cancel()
-        await asyncio.gather(button_task, return_exceptions=True)
-      if engine_task is not None:
-        engine_task.cancel()
-        await asyncio.gather(engine_task, return_exceptions=True)
+      for task in (*waiters, advertising_task, button_task, engine_task):
+        if task is not None:
+          task.cancel()
+          await asyncio.gather(task, return_exceptions=True)
       if bus is not None and adapter is not None:
         await unregister_bluez(bus, adapter)
       if bus is not None:

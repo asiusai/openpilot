@@ -30,12 +30,6 @@ def unb64(value):
   return base64.b64decode(value + '=' * (-len(value) % 4), altchars=b'-_', validate=True)
 
 
-def unb64_lenient(value):
-  # Unlike unb64, this also accepts extra padding and data after the padding.
-  # Pair tokens and storage access documents have always been decoded this way.
-  return base64.urlsafe_b64decode(value + '=' * (-len(value) % 4))
-
-
 def unsigned(value):
   return {key: item for key, item in value.items() if key != 'sig'}
 
@@ -50,23 +44,6 @@ def message_nonce(counter):
   return counter.to_bytes(12, 'big')
 
 
-def data_header(message):
-  """The same authenticated envelope protects private calls and status."""
-  return {key: message[key] for key in ('v', 'type', 'from', 'to', 'transport', 'sid', 'n')}
-
-
-def encrypt_data(key, sender, recipient, transport, sid, counter, plaintext):
-  header = {'v': 7, 'type': 'data', 'from': sender, 'to': recipient, 'transport': transport, 'sid': sid, 'n': counter}
-  return {**header, 'ciphertext': b64(AESGCM(key).encrypt(message_nonce(counter), plaintext, canonical(header)))}
-
-
-def decrypt_data(key, message):
-  header = data_header(message)
-  if header['v'] != 7 or header['type'] != 'data':
-    raise ValueError('Invalid encrypted message')
-  return AESGCM(key).decrypt(message_nonce(header['n']), unb64(message['ciphertext']), canonical(header))
-
-
 @dataclass
 class Channel:
   sid: str
@@ -78,10 +55,6 @@ class Channel:
   rx: int = 0
   started: float = -1
   bytes_used: int = 0
-
-
-class SessionChanged(ValueError):
-  pass
 
 
 class SecureSession:
@@ -170,14 +143,15 @@ class SecureSession:
       if channel is None:
         raise ValueError('Session is not ready')
       if expected_sid is not None and channel.sid != expected_sid:
-        raise SessionChanged('Session changed before delivery')
+        raise ValueError('Session changed before delivery')
       size = len(text.encode())
       if not self.usable(channel, size):
         raise ValueError('Session key usage limit reached')
       channel.bytes_used += size
       channel.created = self.now()
       channel.tx += 1
-      return encrypt_data(channel.send, self.public_key, peer, self.transport, channel.sid, channel.tx, text.encode())
+      header = {'v': 7, 'type': 'data', 'from': self.public_key, 'to': peer, 'transport': self.transport, 'sid': channel.sid, 'n': channel.tx}
+      return {**header, 'ciphertext': b64(AESGCM(channel.send).encrypt(message_nonce(channel.tx), text.encode(), canonical(header)))}
 
   def receive(self, message):
     with self.lock:
@@ -196,7 +170,8 @@ class SecureSession:
         message_nonce(counter)
         if channel is None or channel.peer != peer or counter <= channel.rx or not self.usable(channel):
           raise ValueError('Replayed or unknown session')
-        text = decrypt_data(channel.receive, message).decode()
+        header = {key: message[key] for key in ('v', 'type', 'from', 'to', 'transport', 'sid', 'n')}
+        text = AESGCM(channel.receive).decrypt(message_nonce(counter), unb64(message['ciphertext']), canonical(header)).decode()
         if not self.usable(channel, len(text.encode())):
           raise ValueError('Session key usage limit reached')
         channel.bytes_used += len(text.encode())
