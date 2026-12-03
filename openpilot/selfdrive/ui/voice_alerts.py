@@ -11,9 +11,9 @@ from openpilot.common.swaglog import cloudlog
 
 VOICE_DIR = Path(BASEDIR) / "openpilot/selfdrive/assets/sounds/voice"
 MESSAGES = {key: item for key, item in json.loads((VOICE_DIR / "messages.json").read_text()).items() if not key.startswith("pairing_")}
-EVENT_VOICES = {event: key for key, item in MESSAGES.items() for event in item["events"]}
-NO_ENTRY_VOICES = {event: key for key, item in MESSAGES.items() for event in item["no_entry"]}
-OFFROAD_VOICES = {param: key for key, item in MESSAGES.items() for param in item["offroad"]}
+EVENT_VOICES = {event: key for key, item in MESSAGES.items() for event in item.get("events", ())}
+NO_ENTRY_VOICES = {event: key for key, item in MESSAGES.items() for event in item.get("no_entry", ())}
+OFFROAD_VOICES = {param: key for key, item in MESSAGES.items() for param in item.get("offroad", ())}
 PROCESS_VOICES = {"modeld": "model_error", "camerad": "camera_error"}
 SAMPLE_RATE = 48000
 RETRIGGER_SECONDS = 30.
