@@ -68,12 +68,8 @@ def build() -> None:
 
     # ledd has not started yet. Leave a solid fault indication on screenless devices.
     if ASIUS_HARDWARE:
-      from openpilot.selfdrive.v0.ledd import BOOT_BRIGHTNESS, RED, CameraLeds
-      leds = CameraLeds()
-      try:
-        leds.set(RED, force=True, brightness=BOOT_BRIGHTNESS)
-      finally:
-        leds.close()
+      from openpilot.selfdrive.v0.ledd import BOOT_BRIGHTNESS, RED, CameraLeds, uniform_channels
+      CameraLeds().set_channels(uniform_channels(RED, BOOT_BRIGHTNESS), force=True)
 
     # Show TextWindow
     spinner.close()
