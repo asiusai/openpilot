@@ -180,7 +180,6 @@ class Car:
 
     self.can_rcv_cum_timeout_counter = 0
     self.fingerprint_check: SavedFingerprintCheck | None = None
-    self.controls_ready_pending = False
 
     self.CC_prev = car.CarControl.new_message()
     self.CS_prev = car.CarState.new_message()
@@ -292,13 +291,11 @@ class Car:
     if self.fingerprint_check is not None and self.fingerprint_check.add(can_list):
       check, self.fingerprint_check = self.fingerprint_check, None
       if check.params_differ():
-        # The Panda is still in noOutput: no engagement was possible with the saved parameters.
         cloudlog.event("card.saved_fingerprint_outdated", platform=check.platform, error=True)
         save_fingerprint(self.params, check.platform, check.live)
-        self.params.put_bool("OnroadCycleRequested", True)
-      elif self.controls_ready_pending:
-        self.controls_ready_pending = False
-        self.params.put_bool("ControlsReady", True)
+        # Never cycle under engagement: the next start uses the live list.
+        if not self.sm['carControl'].enabled:
+          self.params.put_bool("OnroadCycleRequested", True)
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
@@ -366,12 +363,8 @@ class Car:
       # Initialize CarInterface, once controls are ready
       # TODO: this can make us miss at least a few cycles when doing an ECU knockout
       self.CI.init(self.CP, *self.can_callbacks)
-      # signal pandad to switch to car safety mode. With a saved CAN list, only after the live
-      # check has confirmed the car parameters: until then the Panda stays in noOutput.
-      if self.fingerprint_check is None:
-        self.params.put_bool("ControlsReady", True)
-      else:
-        self.controls_ready_pending = True
+      # signal pandad to switch to car safety mode
+      self.params.put_bool("ControlsReady", True)
 
     if self.sm.all_alive(['carControl']):
       # send car controls over can
