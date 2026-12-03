@@ -70,7 +70,6 @@ SAVE_PARAMS_BLOCKED_KEYS = {
   "AthenadPid",
   "BluetoothdPid",
   "RelayPid",
-  "SoundVolumePreview",
 }
 LIVE_STATE_SERVICES = [
   "deviceState",
@@ -97,7 +96,6 @@ LIVE_STATE_PARAM_KEYS = [
   "LongitudinalPersonality",
   "IsLdwEnabled",
   "VoiceAlertsEnabled",
-  "SoundVolume",
   "RecordFront",
   "RecordAudio",
   "IsMetric",
@@ -253,10 +251,6 @@ def saveParams(params_to_update: dict[str, str | bool | int | float | dict | lis
         results[key] = "error: blocked"
         continue
       check_param_write(key)
-      if key == 'SoundVolume' and value is not None:
-        from openpilot.system.asius.sound import valid_volume
-        if not valid_volume(value):
-          raise ValueError('Volume must be an integer from 10 to 100.')
       if value is None:
         params.remove(key)
         results[key] = "ok: removed"
@@ -267,16 +261,6 @@ def saveParams(params_to_update: dict[str, str | bool | int | float | dict | lis
       results[key] = f"error: {e}"
 
   return results
-
-
-@dispatcher.add_method
-def previewSound() -> dict:
-  require_ignition_off()
-  if HARDWARE.get_device_type() != 'v0':
-    raise RuntimeError('Sound preview requires an Asius device.')
-  from openpilot.system.asius.sound import request_preview
-  request_preview(Params())
-  return {'queued': True}
 
 
 def getDeviceName() -> str:
@@ -479,36 +463,37 @@ def _tethering_ssid() -> str:
   return "weedle" + (f"-{dongle_id[:4]}" if dongle_id else "")
 
 
-def _wifi_connections(saved_only: bool = False) -> dict[str, str]:
-  """Return SSID -> NetworkManager connection name.
-
-  NetworkManager persists a profile before it has successfully associated. A
-  zero timestamp identifies those never-connected profiles; presenting them as
-  saved makes the app retry bad credentials without asking for a password.
-  """
-  connections: dict[str, str] = {}
-  output = _nmcli(["-t", "--escape", "yes", "-f", "NAME,TYPE,TIMESTAMP", "connection", "show"])
-  for line in output.splitlines():
+def _wifi_profiles(saved_only: bool = False) -> list[tuple[str, str]]:
+  """Return (SSID, profile UUID) pairs, most recently connected first."""
+  timestamps: dict[str, int] = {}
+  for line in _nmcli(["-t", "-f", "UUID,TYPE,TIMESTAMP", "connection", "show"]).splitlines():
     fields = _nmcli_fields(line)
-    if len(fields) >= 3 and fields[1] == "802-11-wireless" and (not saved_only or int(fields[2] or 0) > 0):
-      name = fields[0]
-      connections[name.removeprefix("openpilot connection ")] = name
-  return connections
+    if len(fields) == 3 and fields[1] == "802-11-wireless":
+      timestamp = int(fields[2] or 0)
+      # NetworkManager can keep a profile after an unsuccessful first join.
+      if timestamp or not saved_only:
+        timestamps[fields[0]] = timestamp
+  if not timestamps:
+    return []
 
-
-def _saved_wifi_connections() -> set[str]:
-  return set(_wifi_connections(saved_only=True))
-
-
-def _wifi_connection_name(ssid: str) -> str:
-  return _wifi_connections().get(ssid, f"openpilot connection {ssid}")
+  # A profile can be renamed, and several profiles can refer to the same SSID.
+  args = [arg for uuid in timestamps for arg in ("uuid", uuid)]
+  details = _nmcli(["-t", "-m", "multiline", "--escape", "yes", "-f", "connection.uuid,802-11-wireless.ssid", "connection", "show", *args])
+  profiles = []
+  uuid = ""
+  for line in details.splitlines():
+    match _nmcli_fields(line):
+      case ["connection.uuid", value]:
+        uuid = value
+      case ["802-11-wireless.ssid", ssid] if uuid in timestamps and ssid:
+        profiles.append((ssid, uuid))
+  return sorted(profiles, key=lambda profile: timestamps[profile[1]], reverse=True)
 
 
 def _delete_wifi_connections(ssid: str) -> None:
-  names = {name for profile_ssid, name in _wifi_connections().items() if profile_ssid == ssid}
-  for name in names:
-    subprocess.run(["sudo", "-n", "nmcli", "connection", "delete", name], check=False,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+  for profile_ssid, uuid in _wifi_profiles():
+    if profile_ssid == ssid:
+      _nmcli(["connection", "delete", "uuid", uuid])
 
 
 def _vamos_wifi(args: list[str], password: str = "") -> bool:
@@ -603,7 +588,7 @@ def _active_ethernet_interface() -> str:
 
 
 def _nmcli_wifi_networks() -> list[dict[str, str | int | bool]]:
-  saved = _saved_wifi_connections()
+  saved = {ssid for ssid, _ in _wifi_profiles(saved_only=True)}
   operation = _network_operation_snapshot()
   networks_by_ssid: dict[str, dict[str, str | int | bool]] = {}
   output = _nmcli(["-t", "--escape", "yes", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", "wlan0"])
@@ -623,15 +608,15 @@ def _nmcli_wifi_networks() -> list[dict[str, str | int | bool]]:
       "tethering": ssid == _tethering_ssid(),
       "connected": active == "yes",
       "connecting": operation["state"] == "running" and operation["action"] == "connect" and operation["ssid"] == ssid,
-      "passwordRequired": bool(security) and (ssid not in saved or (operation["state"] == "failed" and operation["ssid"] == ssid)),
+      "passwordRequired": bool(security) and ssid not in saved,
     }
     existing = networks_by_ssid.get(ssid)
-    if existing is None or int(network["strength"]) > int(existing["strength"]):
+    if existing is None or (network["connected"], network["strength"]) > (bool(existing["connected"]), int(existing["strength"])):
       networks_by_ssid[ssid] = network
   return sorted(networks_by_ssid.values(), key=lambda n: (not bool(n["connected"]), not bool(n["saved"]), -int(n["strength"]), str(n["ssid"]).lower()))
 
 
-def _nmcli_wifi_state() -> dict[str, str | int | None]:
+def _nmcli_wifi_state(networks: list[dict[str, str | int | bool]]) -> dict[str, str | int | None]:
   output = _nmcli(["-t", "--escape", "yes", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"])
   for line in output.splitlines():
     fields = _nmcli_fields(line)
@@ -641,6 +626,8 @@ def _nmcli_wifi_state() -> dict[str, str | int | None]:
       connection = (fields[3].removeprefix("openpilot connection ") or None) if status else None
       if isinstance(connection, str) and connection.lower() in ("--", "none"):
         connection = None
+      if status == 2:
+        connection = next((str(network["ssid"]) for network in networks if network["connected"]), connection)
       return {"ssid": connection, "status": status}
   return {"ssid": None, "status": 0}
 
@@ -713,7 +700,8 @@ def getNetworkState() -> dict:
   capabilities = _network_capabilities()
   local_ips = [ip for ip in _local_ips() if ip["interface"] != "lo"]
   wifi_ip = next((ip["address"] for ip in local_ips if ip["interface"] == "wlan0"), "")
-  wifi_state = _nmcli_wifi_state()
+  networks = _nmcli_wifi_networks()
+  wifi_state = _nmcli_wifi_state(networks)
   ethernet_interface = _active_ethernet_interface()
   network_type = int(HARDWARE.get_network_type())
   if wifi_state["status"] != 2 and ethernet_interface:
@@ -724,7 +712,7 @@ def getNetworkState() -> dict:
     "networkType": network_type,
     "networkMetered": HARDWARE.get_network_metered(HARDWARE.get_network_type()),
     "wifi": wifi_state,
-    "networks": _nmcli_wifi_networks(),
+    "networks": networks,
     "operation": _network_operation_snapshot(),
     "localIp": local_ip,
     "localIps": local_ips,
@@ -751,9 +739,11 @@ def connectNetwork(ssid: str, password: str = "", hidden: bool = False) -> dict[
     return {"success": 0, "error": "SSID is required"}
 
   def connect() -> None:
-    if ssid in _saved_wifi_connections() and not password and not hidden:
-      _nmcli(["--wait", "45", "connection", "up", _wifi_connection_name(ssid)])
-      return
+    if not password:
+      for profile_ssid, uuid in _wifi_profiles(saved_only=True):
+        if profile_ssid == ssid:
+          _nmcli(["--wait", "45", "connection", "up", "uuid", uuid, "ifname", "wlan0"])
+          return
 
     _activate_new_wifi_connection(ssid, password, hidden)
 
@@ -762,7 +752,7 @@ def connectNetwork(ssid: str, password: str = "", hidden: bool = False) -> dict[
 
 @dispatcher.add_method(ssid=_string)
 def disconnectNetwork(ssid: str = "") -> dict[str, int | str]:
-  active_ssid = str(_nmcli_wifi_state()["ssid"] or "")
+  active_ssid = str(_nmcli_wifi_state(_nmcli_wifi_networks())["ssid"] or "")
   if ssid and active_ssid != ssid:
     return {"success": 0, "error": f"{ssid} is not connected"}
   if not active_ssid:
@@ -1007,11 +997,29 @@ def _saved_calibration(params: Params) -> dict[str, Any] | None:
     return None
 
 
+def _car_identity(params: Params) -> dict[str, str] | None:
+  # Home shows the car brand logo. Read the last car the device identified, also while parked.
+  raw = params.get("CarParamsPersistent")
+  if not raw or len(raw) > 65536:
+    return None
+  try:
+    with car.CarParams.from_bytes(raw) as cp:
+      if cp.notCar:
+        return None
+      return {"brand": str(cp.brand), "fingerprint": str(cp.carFingerprint)}
+  except (KjException, ValueError):
+    return None
+
+
 def _live_version() -> dict[str, str]:
   # The live state must not stop when the commit date is unreadable, so it does not use getVersion().
   build_metadata = get_build_metadata()
+  try:
+    os_version = HARDWARE.get_os_version() or ""
+  except OSError:
+    os_version = ""
   return {"fork": FORK, "version": build_metadata.openpilot.version, "remote": build_metadata.openpilot.git_normalized_origin,
-          "branch": build_metadata.channel, "commit": build_metadata.openpilot.git_commit}
+          "branch": build_metadata.channel, "commit": build_metadata.openpilot.git_commit, "os": os_version}
 
 
 def _live_state_snapshot(sm: messaging.SubMaster, params: Params) -> dict[str, Any]:
@@ -1028,6 +1036,7 @@ def _live_state_snapshot(sm: messaging.SubMaster, params: Params) -> dict[str, A
     "ts": time.time(),  # noqa: TID251
     "deviceName": getDeviceName(),
     "version": _live_version(),
+    "car": _car_identity(params),
     "params": param_values,
     "software": _software_update_state(params),
     "savedCalibration": _saved_calibration(params) if "extrinsicsCalibration" not in services else None,
@@ -1081,8 +1090,7 @@ clock_challenges = ClockChallenges()
 
 
 def dispatcher_for_peer(sender: str):
-  from openpilot.system.asius.live_lighting import methods as lighting_methods
-  return dispatcher | lighting_methods(sender) | NavigationRequests().methods(sender) | {
+  return dispatcher | NavigationRequests().methods(sender) | {
     "factoryReset": lambda: factory_reset(sender),
     "writeParamValue": lambda **kwargs: parameter_editor.write(sender, **kwargs),
     "getTimeChallenge": lambda: clock_challenges.challenge(sender),

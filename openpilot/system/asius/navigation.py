@@ -150,7 +150,10 @@ class RouteStore:
   def state(self):
     destination = self.params.get("NavDestination")
     if not destination:
-      return {"status": "idle"}
+      position = self.position()
+      if position is None:
+        return {"status": "idle"}
+      return {"status": "idle", "origin": {"longitude": position[0], "latitude": position[1]}, "lastKnown": True}
     state = self.read()
     if state.get("destination") != destination:
       return {"status": "loading", "destination": destination}
