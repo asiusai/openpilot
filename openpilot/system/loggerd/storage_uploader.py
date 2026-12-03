@@ -37,11 +37,10 @@ from openpilot.system.loggerd.storage_api import (
 from openpilot.system.loggerd.storage_media import derive_cenc_key, package_mp4, embed_index
 from openpilot.system.loggerd.storage_upload_queue import (
   AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, UPLOAD_ATTR_NAME, attribute_set,
-  clear_failure, record_failure, upload_failure,
+  clear_failure, publish_error, record_failure, upload_failure,
 )
 from openpilot.system.loggerd.route_summary import summary_path, storage_path, save_json, recover_counters
 from openpilot.system.loggerd.uploader import NetworkType, Uploader, allow_sleep, force_wifi
-from openpilot.system.loggerd.upload_progress import publish_error
 
 STATE_PARAM = "StorageUploadState"
 ENCRYPTION_PARAM = "StorageEncryption"
