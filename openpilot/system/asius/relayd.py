@@ -10,15 +10,14 @@ from openpilot.system.asius.pqc import verify_signature
 from websocket import WebSocketException, create_connection
 
 from openpilot.common.params import Params
-from openpilot.system.asius import pairing_invitation
-from openpilot.system.asius.storage_keys import decode_storage_public_key
+from openpilot.system.asius import pairing_invitation, xwing
 from openpilot.system.asius.access_policy import require_ignition_off
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.athena.athenad import backoff
 from openpilot.system.asius.identity import get_device_private_key, is_identity
 from openpilot.system.asius.service_hosts import relay_url
-from openpilot.system.asius.session import b64, unb64_lenient
+from openpilot.system.asius.session import b64, canonical, unb64
 
 
 APP_AUTHORIZED_KEYS_PARAM = "AppAuthorizedKeys"
@@ -26,6 +25,12 @@ PAIR_TOKEN_SECONDS = 300
 
 def wall_time() -> float:
   return time.time()  # noqa: TID251
+
+
+def decode_storage_public_key(value: str) -> xwing.PublicKey:
+  if not isinstance(value, str) or len(value) != 1622:
+    raise ValueError('Invalid recording public key')
+  return xwing.PublicKey(unb64(value))
 
 
 # The relay room checks the authorized apps at each message, up to 100 times a second.
@@ -110,39 +115,30 @@ def forget_app(public_key: str) -> bool:
     return existed
 
 
-def stable_json(value) -> str:
-  return json.dumps(value, sort_keys=True, separators=(",", ":"))
-
-
 def sign_jwt(payload: dict, expiry_seconds: int) -> str:
   now = int(wall_time())
   key = get_device_private_key()
   header = {"alg": "ML-DSA-65", "typ": "JWT", "key": b64(key.public_key().public_bytes_raw())}
   body = {**payload, "iat": now, "nbf": now, "exp": now + expiry_seconds}
-  signed = f"{b64(stable_json(header).encode())}.{b64(stable_json(body).encode())}"
+  signed = f"{b64(canonical(header))}.{b64(canonical(body))}"
   return f"{signed}.{b64(key.sign(signed.encode()))}"
 
 
-def pairing_token(recipient: str, expiry_seconds: int = PAIR_TOKEN_SECONDS) -> str:
-  return sign_jwt({"type": "pair", "to": recipient, "jti": pairing_invitation.issue(recipient, expiry_seconds)}, expiry_seconds)
-
-
 def pairing_url(recipient: str) -> str:
-  return f"https://app.asius.ai/pair#token={pairing_token(recipient)}"
+  token = sign_jwt({"type": "pair", "to": recipient, "jti": pairing_invitation.issue(recipient, PAIR_TOKEN_SECONDS)}, PAIR_TOKEN_SECONDS)
+  return f"https://app.asius.ai/pair#token={token}"
 
 
 def verify_pair_token(token: str | None, recipient: str) -> bool:
   try:
-    if not isinstance(token, str):
-      return False
-    if len(token) > 16384:
+    if not isinstance(token, str) or len(token) > 16384:
       return False
     header, payload, signature = token.split('.')
-    algorithm = json.loads(unb64_lenient(header))
+    algorithm = json.loads(unb64(header))
     if algorithm.get('alg') != 'ML-DSA-65':
       return False
-    verify_signature(recipient, unb64_lenient(algorithm['key']), unb64_lenient(signature), f"{header}.{payload}".encode())
-    verified = json.loads(unb64_lenient(payload))
+    verify_signature(recipient, unb64(algorithm['key']), unb64(signature), f"{header}.{payload}".encode())
+    verified = json.loads(unb64(payload))
     return (verified.get("type") == "pair" and verified.get("to") == recipient and
             pairing_invitation.consume(verified.get("jti"), recipient))
   except Exception:
