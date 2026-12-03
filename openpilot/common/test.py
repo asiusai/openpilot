@@ -83,7 +83,7 @@ class OpenpilotTestCase(unittest.TestCase):
   def setUpClass(cls):
     super().setUpClass()
     if cls.COMMA_HARDWARE_TEST and PC:
-      raise unittest.SkipTest("Skipping hardware test on PC")
+      raise unittest.SkipTest("Skipping comma hardware test on PC")
     cls._class_env = clean_env()
     cls._class_env.__enter__()
     setup_class = getattr(cls, "setup_class", None)
@@ -103,7 +103,7 @@ class OpenpilotTestCase(unittest.TestCase):
   def setUp(self):
     super().setUp()
     if self.COMMA_HARDWARE_TEST and PC:
-      self.skipTest("Skipping hardware test on PC")
+      self.skipTest("Skipping comma hardware test on PC")
 
     if self.COMMA_HARDWARE_TEST:
       HARDWARE.initialize_hardware()

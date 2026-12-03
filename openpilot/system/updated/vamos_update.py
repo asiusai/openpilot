@@ -61,7 +61,3 @@ def prepare_vamos_update(overlay_merged: str, current_version: str,
   cloudlog.info(f"Beginning background installation for vamOS {updated_version}")
   run_vamos_update(["sudo", "/usr/bin/vamos-update", "install", str(manifest_path), "--defer-activation"])
   return True
-
-
-def activate_vamos_update() -> None:
-  subprocess.check_output(["sudo", "/usr/bin/vamos-update", "activate"], stderr=subprocess.STDOUT, encoding="utf8")
