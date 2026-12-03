@@ -3,11 +3,10 @@ from contextlib import contextmanager
 import json
 import os
 import ssl
-import threading
 import time
 
 from openpilot.system.asius.pqc import verify_signature
-from websocket import WebSocketException, create_connection
+from websocket import create_connection
 
 from openpilot.common.params import Params
 from openpilot.system.asius import pairing_invitation, xwing
@@ -145,7 +144,7 @@ def verify_pair_token(token: str | None, recipient: str) -> bool:
     return False
 
 
-def main(exit_event: threading.Event | None = None):
+def main():
   from openpilot.system.asius import methods
 
   try:
@@ -160,13 +159,10 @@ def main(exit_event: threading.Event | None = None):
 
   conn_start = None
   conn_retries = 0
-  while exit_event is None or not exit_event.is_set():
+  while True:
     relay_host = params.get("ApiHost", return_default=True)
     if not params.get("ApiEnabled", return_default=True):
-      if exit_event is not None:
-        exit_event.wait(1)
-      else:
-        time.sleep(1)
+      time.sleep(1)
       continue
     ws = None
     try:
@@ -188,21 +184,15 @@ def main(exit_event: threading.Event | None = None):
       ws.send(json.dumps({"type": "authenticate", "signature": signature, "key": b64(get_device_private_key().public_key().public_bytes_raw())}))
       if json.loads(ws.recv()).get("type") != "ready":
         raise ValueError("relay authentication failed")
-      cloudlog.event("relayd.main.connected_ws", ws_uri=relay_url(relay_host) + "/v1/room/" + dongle_id + "/" + dongle_id, retries=conn_retries,
-                     duration=time.monotonic() - conn_start)
+      cloudlog.event("relayd.main.connected_ws", ws_uri=ws_uri, retries=conn_retries, duration=time.monotonic() - conn_start)
       conn_start = None
 
       conn_retries = 0
-      methods.handle_long_poll(ws, exit_event, relay_host)
+      methods.handle_long_poll(ws, relay_host)
     except (KeyboardInterrupt, SystemExit):
       break
-    except (ConnectionError, TimeoutError, WebSocketException):
-      cloudlog.exception("relayd.main.websocket_exception")
-      conn_retries += 1
-      params.remove("LastAthenaPingTime")
     except Exception:
       cloudlog.exception("relayd.main.exception")
-
       conn_retries += 1
       params.remove("LastAthenaPingTime")
     finally:
