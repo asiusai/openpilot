@@ -1,12 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <fstream>
-#include <ctime>
 #include <map>
 #include <string>
 
 #include "common/hardware/base.h"
-#include "common/hardware/asius/lighting.h"
 #include "common/util.h"
 
 class HardwareAsius : public HardwareNone {
@@ -18,17 +17,16 @@ public:
   }
 
   static void set_ir_power(int percent) {
-    // get_ir_power applies the automatic or manual limit before the safety checks.
+    // get_ir_power applies the automatic limit before the safety checks.
     const int brightness = std::clamp(percent, 0, 100);
     for (int camera : {2, 3}) {
       std::ofstream("/sys/class/leds/asius:cam" + std::to_string(camera) + ":ir/brightness") << brightness << "\n";
     }
   }
 
-  static int get_ir_power(int automatic, bool onroad) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return live_ir_power(automatic, onroad, util::read_file("/dev/shm/asius-live-lighting.json"), now.tv_sec + now.tv_nsec * 1e-9);
+  static int get_ir_power(int automatic) {
+    // Automatic exposure uses at most 100 mA of the controller's 185 mA full scale.
+    return std::clamp(automatic, 0, 100) * 100 / 185;
   }
 
   static std::map<std::string, std::string> get_init_logs(bool = false) {

@@ -8,7 +8,6 @@ import struct
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from openpilot.system.asius.live_lighting import MAX_LED, read_state as live_lighting_state
 
 from openpilot.cereal import log
 from openpilot.common.swaglog import cloudlog
@@ -458,36 +457,13 @@ def openpilot_ready(sm) -> bool:
   return not sm['deviceState'].started or (fresh(sm, 'selfdriveState') and not driving_initializing(sm))
 
 
-def take_over_leds(sm, now: float, pairing: bool, manual: bool) -> bool:
+def take_over_leds(sm, now: float, pairing: bool) -> bool:
   """Openpilot takes the LEDs from the OS boot comet once, and keeps them.
 
-  Pairing, manual Live lighting, and faults take over at once. After the startup grace
+  Pairing and faults take over at once. After the startup grace
   openpilot takes over in all cases, so a missing Panda shows red.
   """
-  return pairing or manual or openpilot_ready(sm) or persistent_error(sm) or now - STARTED_AT >= STARTUP_GRACE
-
-
-def live_led_channels(sm, request: dict, limit: int = MAX_LED) -> dict[int, list[float]] | None:
-  if not request or not sm.seen['pandaStates'] or not sm.alive['pandaStates'] or not sm.valid['pandaStates']:
-    return None
-  pandas = [p for p in sm['pandaStates'] if p.pandaType != log.PandaState.PandaType.unknown]
-  if not pandas or any(p.ignitionLine or p.ignitionCan for p in pandas):
-    return None
-  if persistent_error(sm) or calibration_state(sm) == RED:
-    return None
-  led = request.get('led')
-  if not isinstance(led, dict):
-    return None
-  try:
-    brightness = led['brightness']
-    color = led['color']
-    if type(brightness) is not int or not 0 <= brightness <= MAX_LED or len(color) != 7 or color[0] != '#':
-      return None
-    brightness = min(brightness, limit)
-    rgb: list[float] = [round(int(color[i:i+2], 16) * brightness / 255) for i in (1, 3, 5)]
-    return camera_channels([rgb] * 8)
-  except (KeyError, TypeError, ValueError):
-    return None
+  return pairing or openpilot_ready(sm) or persistent_error(sm) or now - STARTED_AT >= STARTUP_GRACE
 
 
 def main() -> None:
@@ -519,9 +495,8 @@ def main() -> None:
   ], ignore_avg_freq=['managerState'])
   rk = Ratekeeper(RUNTIME_HZ)
   # Settings and pairing state change rarely; Params reads cost most of a 60 Hz loop. Read them at 10 Hz.
-  live_request = {}
   pairing_active, confirmation, setup_complete = False, None, True
-  next_live_read = 0.
+  next_state_read = 0.
   sleep = OffroadLedSleep()
   button = DeviceButtons()
   taken_over = False
@@ -535,24 +510,21 @@ def main() -> None:
       if not send_button(event.action, event.started):
         cloudlog.warning("asius.button.bluetooth_unavailable")
     offroad_asleep = sleep.update(sm, now, any(event.action == 'press' for event in events))
-    if time.monotonic() >= next_live_read:
-      live_request = live_lighting_state()
+    if now >= next_state_read:
       pairing_active = pairing_mode_active()
       confirmation = read_confirmation() if pairing_active else None
       setup_complete = onboarding_status(params)["complete"]
-      next_live_read = time.monotonic() + .1
+      next_state_read = time.monotonic() + .1
     limit = led_brightness_limit(sm)
     brightness = min(limit, camera_led_brightness(sm))
     pairing_channels = pairing_led_channels(brightness, pairing_active, confirmation)
     if not taken_over:
-      manual = live_led_channels(sm, live_request, limit) is not None
-      taken_over = take_over_leds(sm, now, pairing_channels is not None, manual)
+      taken_over = take_over_leds(sm, now, pairing_channels is not None)
       if not taken_over:
         # The kernel trigger animates the LEDs. Any write here would stop it.
         rk.keep_time()
         continue
-    manual_channels = live_led_channels(sm, live_request, limit)
-    led.set_channels(pairing_channels or manual_channels or automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep))
+    led.set_channels(pairing_channels or automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep))
     rk.keep_time()
 
   button.close()
