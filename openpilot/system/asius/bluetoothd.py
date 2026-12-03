@@ -24,9 +24,9 @@ from openpilot.system.asius import methods
 from openpilot.system.asius.identity import is_identity, get_device_private_key
 from openpilot.system.asius.session import SecureSession, wrap_peer, unwrap_peer
 from openpilot.system.asius.bluetooth_wire import encode_message, decode_message
-from openpilot.system.asius.pairing_confirmation import Confirmation, announce
+from openpilot.system.asius.pairing_confirmation import Confirmation
 from openpilot.system.asius.terminal import TerminalManager
-from openpilot.system.asius.access_policy import ignition_state, require_ignition_off
+from openpilot.system.asius.pairing_mode import disable_pairing_mode, enable_pairing_mode, pairing_mode_active
 from openpilot.system.asius.relayd import (
   authorize_app,
   load_authorized_apps,
@@ -54,12 +54,10 @@ ADVERTISEMENT_PATH = "/ai/asius/advertisement0"
 AGENT_PATH = "/ai/asius/agent0"
 
 ACTIVE_PEER_SECONDS = 45.
-PAIRING_MODE_SECONDS = 120
 TERMINAL_OUTPUT_QUEUE_SIZE = 64
 NOTIFICATION_FRAME_DELAY_SECONDS = 0.004
 REGISTER_RETRY_SECONDS = 3.
 DEVICE_TYPE = "asius-v0" if ASIUS_HARDWARE else HARDWARE.get_device_type()
-BLUETOOTH_PAIRING_UNTIL_PARAM = "BluetoothPairingUntil"
 
 BLE_SERVICE_UUID = "84a48ccf-5c26-56f7-91b8-5c39abd40cb9"
 BLE_PAIRING_UUID = "49898f6f-f19b-51a5-bbf6-9e41be3161a9"
@@ -162,36 +160,6 @@ class FrameAssembler:
 
 def variant_value(value: Any) -> Any:
   return value.value if isinstance(value, Variant) else value
-
-
-def enable_pairing_mode(duration_seconds: int = PAIRING_MODE_SECONDS) -> int:
-  try:
-    require_ignition_off()
-  except PermissionError:
-    if ignition_state() is True:
-      announce('ignition_on')
-    raise
-  pairing_until = int(time.monotonic()) + duration_seconds
-  Params().put(BLUETOOTH_PAIRING_UNTIL_PARAM, pairing_until, block=True)
-  announce('started')
-  return pairing_until
-
-
-def disable_pairing_mode(completed: bool = False) -> None:
-  if Params().get(BLUETOOTH_PAIRING_UNTIL_PARAM) is not None:
-    announce('success' if completed else 'failed')
-  Params().remove(BLUETOOTH_PAIRING_UNTIL_PARAM)
-
-
-def pairing_mode_active() -> bool:
-  if ignition_state() is not False:
-    disable_pairing_mode()
-    return False
-  pairing_until = Params().get(BLUETOOTH_PAIRING_UNTIL_PARAM)
-  active = isinstance(pairing_until, int) and pairing_until > time.monotonic()
-  if not active and pairing_until is not None:
-    disable_pairing_mode()
-  return active
 
 
 class GattService(ServiceInterface):
