@@ -10,7 +10,6 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.hardware import ASIUS_HARDWARE
-from openpilot.selfdrive.navigation.helpers import latest_gps_source
 
 
 def set_time(new_time, sample_mono=None):
@@ -56,19 +55,16 @@ def main() -> NoReturn:
     msg.clocks.wallTimeNanos = time.time_ns()
     pm.send('clocks', msg)
 
-    if latest_gps_source(sm, [gps_location_service]) is None:
-      continue
     gps = sm[gps_location_service]
-    sample_mono = sm.logMonoTime[gps_location_service] / 1e9
-    if not sm.updated[gps_location_service] or not 0 <= time.monotonic() - sample_mono <= 2.0:
+    gps_time = datetime.datetime.fromtimestamp(gps.unixTimestampMillis / 1000., datetime.UTC).replace(tzinfo=None)
+    if not sm.updated[gps_location_service] or (time.monotonic() - sm.logMonoTime[gps_location_service] / 1e9) > 2.0:
       continue
     if not gps.hasFix:
       continue
-    gps_time = datetime.datetime.fromtimestamp(gps.unixTimestampMillis / 1000., datetime.UTC).replace(tzinfo=None)
     if gps_time < min_date() or gps_time > MAX_DATE:
       continue
 
-    set_time(gps_time, sample_mono)
+    set_time(gps_time, sm.logMonoTime[gps_location_service] / 1e9)
     time.sleep(10)
 
 if __name__ == "__main__":
