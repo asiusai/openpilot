@@ -6,11 +6,10 @@ import base64
 import json
 import math
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 from collections.abc import Callable
 
 import requests
@@ -20,7 +19,6 @@ from websocket import ABNF, WebSocket, WebSocketTimeoutException
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from openpilot.system.asius.clock import ClockChallenges
-from openpilot.system.asius.fork import FORK
 from openpilot.system.asius.access_policy import check_param_write, ignition_state, require_ignition_off
 from openpilot.system.asius.identity import get_device_private_key
 from openpilot.system.asius.relay_room import RelayRoom
@@ -42,20 +40,16 @@ from openpilot.system.asius.relayd import (
   forget_app,
   verify_pair_token,
 )
-from openpilot.system.asius.onboarding import Onboarding, onboarding_status
-from openpilot.system.asius.navigation_route import getNavigationRoute, getNavigationState
-from openpilot.system.asius.navigation import getRecentNavDestinations, setNavDestination, searchNavigation, retrieveNavigationLocation
-from openpilot.system.asius.navigation_preview import previewNavigation, getNavigationPreview
+from openpilot.system.asius.onboarding import Onboarding
+from openpilot.system.asius.navigation import (getNavigationPreview, getNavigationRoute, getNavigationState, getRecentNavDestinations,
+                                               previewNavigation, retrieveNavigationLocation, searchNavigation, setNavDestination)
 from openpilot.system.asius.navigation_proxy import NavigationRequests, BLOCKING_METHODS
-
-
-class ParamsReader(Protocol):
-  def get(self, key: str) -> Any: ...
 
 
 LIVE_STATE_INTERVAL_S = 0.2
 VAMOS_UPDATE_STATE_FILE = Path("/data/vamos-update/state.json")
 VAMOS_WIFI_COMMAND = Path("/usr/bin/vamos-wifi")
+FORK = "openpilot"  # Stable software identity for app controls.
 SAVE_PARAMS_BLOCKED_KEYS = {
   "AccessToken",
   "AppAuthorizedKeys",
@@ -93,16 +87,8 @@ LIVE_STATE_SERVICES = [
 ]
 parameter_editor = ParameterEditor(SAVE_PARAMS_BLOCKED_KEYS)
 LIVE_STATE_PARAM_KEYS = [
-  "DongleId",
   "NavigationEnabled",
-  "NavDestination",
-  "ApiHost",
-  "StorageHost",
-  "StorageUploadEnabled",
-  "StorageEncryption",
   "ShareDrivingData",
-  "HardwareSerial",
-  "LastAthenaPingTime",
   "OpenpilotEnabledToggle",
   "DisengageOnAccelerator",
   "AlwaysOnDM",
@@ -136,6 +122,7 @@ LIVE_STATE_FIELDS = {
   "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC", "gpuTempC", "memoryTempC",
                   "freeSpacePercent",
                   "memoryUsagePercent", "somPowerDrawW", "powerDrawW", "chestnutPresent", "usbState", "uptime"),
+  "carState": ("vEgo", "vEgoCluster", "vCruiseCluster", "gearShifter", "canValid"),
   "peripheralState": ("pandaType", "voltage", "current"),
   "extrinsicsCalibration": ("calStatus", "calPerc", "rpyCalib", "height"),
   "gpsLocation": ("connected", "hasFix", "latitude", "longitude", "horizontalAccuracy", "source", "unixTimestampMillis",
@@ -180,7 +167,7 @@ for method in (
 relay_room = None
 
 
-def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None, relay_host: str) -> None:
+def handle_long_poll(ws: WebSocket, relay_host: str) -> None:
   from openpilot.system.asius import storage_home
   global relay_room
   params = Params()
@@ -201,8 +188,7 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None, relay_ho
     thread.start()
   try:
     while not end_event.wait(0.1):
-      if ((exit_event is not None and exit_event.is_set()) or not params.get("ApiEnabled", return_default=True)
-          or params.get("ApiHost", return_default=True) != relay_host):
+      if not params.get("ApiEnabled", return_default=True) or params.get("ApiHost", return_default=True) != relay_host:
         end_event.set()
   except (KeyboardInterrupt, SystemExit):
     end_event.set()
@@ -238,20 +224,14 @@ def _read_params(params: Params, names: list[str]) -> dict[str, Any]:
   return result
 
 
-@dispatcher.add_method
-def getAllParams() -> dict[str, Any]:
-  params = Params()
-  return _read_params(params, [key.decode('utf-8') for key in params.all_keys()])
-
-
 @dispatcher.add_method(names=list_of(_string))
 def getParams(names: list[str]) -> dict[str, Any]:
-  if not isinstance(names, list) or len(names) > 256 or any(not isinstance(name, str) for name in names):
+  if len(names) > 256:
     raise ValueError("Expected a list of up to 256 parameter names")
   return _read_params(Params(), names)
 
 
-@dispatcher.add_method(after=_string, limit=integer(1, 2**31 - 1))
+@dispatcher.add_method(after=_string, limit=integer(1, 40))
 def getParamCatalog(after: str = '', limit: int = 24) -> dict:
   return parameter_editor.catalog(after, limit)
 
@@ -387,14 +367,10 @@ def getTailscaleState() -> dict[str, Any]:
     "running": True,
     "connected": connected,
     "user": user,
-    "backendState": status.get("BackendState", "Unknown"),
     "authUrl": status.get("AuthURL") or None,
     "ips": status.get("TailscaleIPs", []),
     "hostname": self_state.get("HostName") or None,
     "dnsName": self_state.get("DNSName") or None,
-    "online": bool(self_state.get("Online")),
-    "relay": self_state.get("Relay") or None,
-    "keyExpiry": self_state.get("KeyExpiry") or None,
   }
 
 
@@ -556,28 +532,20 @@ def _activate_new_wifi_connection(ssid: str, password: str, hidden: bool) -> Non
   name = f"openpilot connection {ssid}"
   _delete_wifi_connections(ssid)
 
-  password_file = None
   try:
-    if password:
-      if "\n" in password or "\r" in password:
-        raise Exception("Wi-Fi passwords cannot contain line breaks")
-      password_file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="nmcli-passwd-", dir="/tmp", delete=False)
-      password_file.write(f"802-11-wireless-security.psk:{password}\n")
-      password_file.close()
+    if "\n" in password or "\r" in password:
+      raise Exception("Wi-Fi passwords cannot contain line breaks")
 
     # Give NetworkManager only the user intent. It completes the connection
     # from the selected AP's capabilities, including its security mode.
-    args = [*(["--ask"] if password_file is not None else []), "--wait", "45"]
+    args = [*(["--ask"] if password else []), "--wait", "45"]
     args += ["device", "wifi", "connect", ssid, "ifname", "wlan0", "name", name]
     if hidden:
       args += ["hidden", "yes"]
-    _nmcli(args, sensitive=password_file is not None, input_text=f"{password}\n" if password_file is not None else None)
+    _nmcli(args, sensitive=bool(password), input_text=f"{password}\n" if password else None)
   except Exception as e:
     _delete_wifi_connections(ssid)
     raise Exception(f"Could not connect to {ssid}. Check the password and hotspot settings.") from e
-  finally:
-    if password_file is not None:
-      Path(password_file.name).unlink(missing_ok=True)
 
 
 _network_operation_lock = threading.Lock()
@@ -699,10 +667,9 @@ def _read_vamos_update_state() -> dict[str, Any] | None:
     return None
 
 
-def _software_update_state(params: ParamsReader | None = None) -> dict[str, Any]:
+def _software_update_state(params: Params) -> dict[str, Any]:
   # Status notifications share the link with RPC replies. Release notes and the
   # branch list are large, so they are not part of the live state.
-  params = params or Params()
   keys = [
     "UpdaterCurrentDescription",
     "UpdaterNewDescription",
@@ -890,13 +857,27 @@ def prepareLive(phoneOnline: bool = True) -> dict:
                        bridge_services_out=list_of(one_of(*messaging.SERVICE_LIST)), enabled=boolean, inCar=boolean, privateLive=one_of("h264", "jpeg"))
 def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
                 inCar: bool = False, privateLive: str | None = None) -> dict:
-  from openpilot.system.asius.streaming import start_stream
-  return start_stream(sdp, cameras, bridge_services_out, enabled, inCar, privateLive)
+  from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
+  if len(set(cameras)) != len(cameras):
+    raise ValueError("cameras must contain unique road, wideRoad or driver names")
+  if any(service.endswith("EncodeData") or service == "thumbnail" for service in bridge_services_out):
+    raise ValueError("Camera data requires a private Live stream")
+  if (cameras or inCar or privateLive) and not (privateLive in ("h264", "jpeg") and len(cameras) == 1 and not bridge_services_out):
+    raise ValueError("Camera Live requires an updated app and private stream")
+  bridge_services_in = []
+  cp_bytes = Params().get("CarParamsPersistent")
+  if cp_bytes is not None:
+    with car.CarParams.from_bytes(cp_bytes) as CP:
+      if CP.notCar and not inCar and cameras:
+        bridge_services_in.append("testJoystick")
+  # webrtcd owns the streaming lifetime, including ignition transitions.
+  wait_for_webrtcd()
+  return post_stream_request(StreamRequestBody(sdp, cameras, enabled, bridge_services_in, bridge_services_out, in_car=inCar, private_live=privateLive))
 
 
 @dispatcher.add_method
 def getRouteUploadProgress() -> dict | None:
-  from openpilot.system.loggerd.upload_progress import read_progress
+  from openpilot.system.loggerd.storage_upload_queue import read_progress
   return read_progress()
 
 
@@ -944,10 +925,7 @@ def _live_services(sm: messaging.SubMaster) -> dict[str, Any]:
         if service in ("gpsLocation", "gpsLocationExternal"):
           services[service]["connected"] = True
           services[service]["sampleMonoTime"] = int(sm.logMonoTime[service]) / 1e9
-        if service == "carState":
-          # Home needs only these readings, including over the Bluetooth link.
-          services[service] = {key: services[service][key] for key in ("vEgo", "vEgoCluster", "vCruiseCluster", "gearShifter", "canValid")}
-        elif service == "driverMonitoringState":
+        if service == "driverMonitoringState":
           # Keep Home telemetry small on both transports; no separate polling RPC.
           state = services[service]
           vision = state.get("visionPolicyState", {})
@@ -1012,21 +990,13 @@ def _live_state_snapshot(sm: messaging.SubMaster, params: Params) -> dict[str, A
       cloudlog.exception("relayd.live_state.param_failed key=%s", key)
 
   return {
-    "navigation": getNavigationState(),
     "bootId": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-    "sampledAt": time.monotonic(),
-    "ignition": ignition_state(),
     "ts": time.time(),  # noqa: TID251
-    "dongleId": params.get("DongleId"),
     "deviceName": getDeviceName(),
-    "serial": params.get("HardwareSerial"),
     "version": _live_version(),
     "params": param_values,
-    "onboarding": onboarding_status(params),
     "software": _software_update_state(params),
-    "services": services,
     "savedCalibration": _saved_calibration(params) if "extrinsicsCalibration" not in services else None,
-    "gpu": gpu_status(sm, params),
     "offroadAlerts": offroad_alerts(params),
   }
 
@@ -1146,16 +1116,13 @@ def ws_recv(ws: WebSocket, end_event: threading.Event) -> None:
         ws.ping()
         last_ping_sent = now
       opcode, data = ws.recv_data(control_frame=True)
-      if opcode in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY):
-        if opcode == ABNF.OPCODE_TEXT:
-          data = data.decode("utf-8")
-        if isinstance(data, str):
-          message = json.loads(data)
-          if relay_room is not None:
-            try:
-              relay_room.receive(message)
-            except (ValueError, KeyError, TypeError):
-              cloudlog.warning("Rejected invalid encrypted relay message")
+      if opcode == ABNF.OPCODE_TEXT:
+        message = json.loads(data.decode("utf-8"))
+        if relay_room is not None:
+          try:
+            relay_room.receive(message)
+          except (ValueError, KeyError, TypeError):
+            cloudlog.warning("Rejected invalid encrypted relay message")
       elif opcode in (ABNF.OPCODE_PING, ABNF.OPCODE_PONG):
         last_ping = int(time.monotonic() * 1e9)
         Params().put("LastAthenaPingTime", last_ping, block=True)
