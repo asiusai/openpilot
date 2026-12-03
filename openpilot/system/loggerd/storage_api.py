@@ -11,7 +11,7 @@ from openpilot.system.asius.pqc import RootIdentity
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from openpilot.system.loggerd.upload_progress import ProgressReader
+from openpilot.system.loggerd.storage_upload_queue import ProgressReader
 from openpilot.system.asius.relayd import decode_storage_public_key, wall_time
 from openpilot.system.asius.session import b64 as b64url, canonical, unb64
 

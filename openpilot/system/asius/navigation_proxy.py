@@ -24,11 +24,12 @@ from openpilot.common.params import Params
 from openpilot.system.asius.identity import get_device_identity
 from openpilot.system.asius.relayd import sign_jwt
 from openpilot.system.asius.service_hosts import api_origin
-from openpilot.system.asius.navigation_route import CHUNK_BYTES, MAX_ROUTE_BYTES
 
 PROXY_METHODS = {"claimNavigationRequest", "writeNavigationResponse", "releaseNavigationRequest"}
 BLOCKING_METHODS = {"searchNavigation", "retrieveNavigationLocation", "previewNavigation"}
 REQUEST_SECONDS = 90
+CHUNK_BYTES = 3072
+MAX_ROUTE_BYTES = 8 * 1024 * 1024
 LEASE_SECONDS = 25
 MAX_PENDING = 4
 REQUEST_PATH = re.compile(r"/(?:search/searchbox/v1/(?:suggest|retrieve/[a-zA-Z0-9._%=-]{1,512})|directions/v5/mapbox/driving-traffic/[-0-9.,;]+)")

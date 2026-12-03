@@ -17,7 +17,6 @@ from openpilot.system.asius.sound import valid_volume
 CHUNK_BYTES = 8192
 MAX_VALUE_BYTES = 16 * 1024 * 1024
 WRITE_TTL = 180
-PARAM_TYPES = {'bool', 'int', 'float', 'string', 'time', 'json', 'bytes'}
 
 
 def encode_value(value, kind: str) -> str | None:
@@ -57,11 +56,9 @@ def decode_value(text: str, kind: str):
       return datetime.datetime.fromisoformat(text)
     if kind == 'bytes':
       return base64.b64decode(text, validate=True)
-    if kind == 'string':
-      return text
+    return text
   except (ValueError, TypeError, OverflowError):
     raise ValueError(f'Invalid {kind} value') from None
-  raise ValueError('Unsupported parameter type')
 
 
 @dataclass
@@ -83,8 +80,6 @@ class ParameterEditor:
     params.check_key(name)
     kind = params.get_type(name).name.lower()
     reason = 'Managed by the device. Use its dedicated controls.' if name in self.blocked_keys else None
-    if kind not in PARAM_TYPES:
-      reason = 'This parameter type is not supported by this device editor.'
     if reason:
       return {'name': name, 'type': kind, 'value': None, 'defaultValue': None, 'isSet': None,
               'size': 0, 'revision': '', 'readOnlyReason': reason, 'requiresIgnitionOff': name in IGNITION_RESTRICTED_PARAMS}, b''
@@ -98,8 +93,6 @@ class ParameterEditor:
             'requiresIgnitionOff': name in IGNITION_RESTRICTED_PARAMS}, data
 
   def catalog(self, after: str = '', limit: int = 24):
-    if not isinstance(after, str) or type(limit) is not int or not 1 <= limit <= 40:
-      raise ValueError('Invalid parameter page')
     params = self.params()
     keys = sorted(key.decode('utf-8') if isinstance(key, bytes) else key for key in params.all_keys())
     start = bisect_right(keys, after) if after else 0
@@ -120,7 +113,7 @@ class ParameterEditor:
       raise ValueError(entry['readOnlyReason'])
     if revision != entry['revision']:
       raise ValueError('This value changed on the device. Refresh it before editing.')
-    if type(offset) is not int or not 0 <= offset <= len(data):
+    if offset > len(data):
       raise ValueError('Invalid value offset')
     chunk = data[offset:offset + CHUNK_BYTES]
     return {'chunk': base64.b64encode(chunk).decode('ascii'), 'nextOffset': offset + len(chunk), 'done': offset + len(chunk) == len(data)}
