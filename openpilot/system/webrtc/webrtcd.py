@@ -61,9 +61,7 @@ class StreamSession:
     from openpilot.system.webrtc.private_live import PrivateLive
     self.private_live = PrivateLive(body.cameras[0], body.private_live) if body.private_live else None
     self.video_enabled = body.enabled
-    self.session_timeout = None if body.in_car or "can" in body.bridge_services_out else SESSION_TIMEOUT_SECONDS
-    if self.private_live:
-      self.session_timeout = 86400
+    self.session_timeout = 86400 if self.private_live else None if "can" in body.bridge_services_out else SESSION_TIMEOUT_SECONDS
     self.in_car_state = None
     self.in_car_request_id = 0
     self.in_car_request_at = 0.0
@@ -381,9 +379,6 @@ async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, byt
 
 
 async def on_shutdown(state: ServerState):
-  if state.teardown is not None:
-    state.teardown.cancel()
-  Params().put_bool("IsLiveStreaming", False)
   for session in list(state.streams.values()):
     try:
       ch = session.stream.get_messaging_channel()
@@ -506,9 +501,8 @@ def webrtcd_thread(host: str, port: int):
   loop = asyncio.new_event_loop()
   asyncio.set_event_loop(loop)
   state = ServerState()
-  # No peer connection survives a daemon restart. Retire any orphaned camera demand.
   Params().put_bool("IsLiveStreaming", False)
-  # Clear camera demand if a startup request never establishes a stream.
+  # athenad asks for a stream right after we're up, but the request can die with its athena session
   loop.call_soon(schedule_teardown, state, 30.0)
 
   server = WebrtcdHTTPServer((host, port), WebrtcdHandler)
@@ -545,8 +539,6 @@ def main():
   parser.add_argument("--port", type=int, default=5001, help="Port to listen on")
   args = parser.parse_args()
 
-  if ASIUS_HARDWARE:
-    Params().remove("LivestreamEncoderBitrate")
   webrtcd_thread(args.host, args.port)
 
 
