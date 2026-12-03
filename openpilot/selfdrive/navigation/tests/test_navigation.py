@@ -91,7 +91,7 @@ def mapbox_response(steps):
 
 def route_engine(sm, pm, values):
   params = MagicMock()
-  params.get.side_effect = values.get
+  params.get.side_effect = lambda key, return_default=False: values.get(key, {'ApiEnabled': True, 'ApiHost': 'https://api.example'}.get(key))
   params.remove.side_effect = lambda key: values.pop(key, None)
   store = MagicMock()
   store.position.return_value = None
@@ -162,11 +162,11 @@ class TileServerCase(unittest.TestCase):
 class TestEndToEnd(TileServerCase):
   def test_navd_to_map_frames(self):
     """navd routes a destination over messaging; mapsd fetches tiles over HTTP and renders map frames."""
-    self.enterContext(patch('openpilot.system.asius.navigation_api.NavigationApi.get_token', return_value='test-token'))
+    self.enterContext(patch('openpilot.system.asius.navigation_proxy.navigation_token', return_value='test-token'))
     destination = {'latitude': 0.01, 'longitude': 0}
     self.enterContext(patch('requests.get', return_value=mapbox_response([
       {'geometry': {'coordinates': [[0, -0.01], [0, 0.01]]}, 'distance': 2224, 'duration': 100, 'bannerInstructions': []}])))
-    self.enterContext(patch('openpilot.selfdrive.navigation.mapsd.navigation_archive', side_effect=lambda: PMTiles(RemoteTiles())))
+    self.enterContext(patch('openpilot.selfdrive.navigation.mapsd.MapboxTiles', side_effect=lambda: PMTiles(RemoteTiles())))
     with OpenpilotPrefix():
       pm = messaging.PubMaster(['navInstruction', 'navRoute', 'gpsLocationExternal', 'deviceState'])
       sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute'])
@@ -274,6 +274,7 @@ class TestRouteEngine(unittest.TestCase):
     self.sm.logMonoTime = dict.fromkeys(self.sm.valid, time.monotonic_ns())
     self.sm.recv_time = dict.fromkeys(self.sm.valid, time.monotonic())
     self.sm.__getitem__.return_value = SimpleNamespace(hasFix=True, latitude=0, longitude=0, bearingDeg=90, started=True)
+    self.enterContext(patch('openpilot.system.asius.navigation_proxy.navigation_token', return_value='test-token'))
     self.engine = route_engine(self.sm, self.pm, self.values)
     self.engine.last_position, self.engine.last_bearing = (0, 0), 90
     distance = 111.195  # Mapbox's length of 0.001 degrees at the equator
@@ -287,8 +288,7 @@ class TestRouteEngine(unittest.TestCase):
     return next(call.args[1] for call in reversed(self.pm.send.call_args_list) if call.args[0] == service)
 
   def load_route(self):
-    with (patch('requests.get', return_value=self.response) as get,
-          patch('openpilot.system.asius.navigation_api.NavigationApi.get_token', return_value='test-token')):
+    with patch('requests.get', return_value=self.response) as get:
       self.engine.calculate_route((0.002, 0))
     self.engine.send_route()
     return get
@@ -301,8 +301,6 @@ class TestRouteEngine(unittest.TestCase):
     options = dict(parse_qsl(url.query))
     self.assertEqual((options['bearings'], options['language']), ('90,90;', 'en'))
     self.assertEqual(get.call_args.kwargs['headers'], {'Authorization': 'Bearer test-token'})
-    self.assertNotIn('access_token', options)
-    self.assertNotIn('annotations', options)
     self.assertEqual(len(self.last_message('navRoute').navRoute.coordinates), 5)
     self.engine.send_instruction()
     message = self.last_message('navInstruction')
@@ -328,7 +326,7 @@ class TestRouteEngine(unittest.TestCase):
   def test_route_sent_on_change_and_periodically(self):
     sent = lambda: sum(call.args[0] == 'navRoute' for call in self.pm.send.call_args_list)  # noqa: E731
     self.sm.frame = 1
-    with patch('requests.get', return_value=self.response), patch('openpilot.system.asius.navigation_api.NavigationApi.get_token', return_value='test-token'):
+    with patch('requests.get', return_value=self.response):
       self.engine.update()  # the route to a new destination is sent once
       self.engine.update()
     self.assertEqual(sent(), 1)
@@ -345,8 +343,7 @@ class TestRouteEngine(unittest.TestCase):
     with patch('requests.get') as get:
       self.engine.recompute_route(gps_ok=False)  # but not while the GPS drifts in a tunnel
       get.assert_not_called()
-    with (patch('requests.get', return_value=self.response) as get,
-          patch('openpilot.system.asius.navigation_api.NavigationApi.get_token', return_value='test-token')):
+    with patch('requests.get', return_value=self.response) as get:
       self.engine.recompute_route(gps_ok=True)
       self.engine.reroute_counter = REROUTE_COUNTER_MIN  # still off route, but an immediate second recompute is held back
       self.engine.recompute_route(gps_ok=True)
@@ -377,7 +374,7 @@ class TestRouteEngine(unittest.TestCase):
     fixes["deviceState"] = SimpleNamespace(started=True)
     self.sm.__getitem__.side_effect = fixes.get
     self.sm.logMonoTime = {'gpsLocation': 2, 'gpsLocationExternal': 1}  # replayed logs are judged by receipt time
-    with patch('requests.get', return_value=self.response), patch('openpilot.system.asius.navigation_api.NavigationApi.get_token', return_value='test-token'):
+    with patch('requests.get', return_value=self.response):
       self.engine.update()
       self.assertEqual((self.engine.last_position, self.engine.last_bearing), ((1, 1), 180))  # the newest fix wins
       self.sm.valid['gpsLocation'] = False

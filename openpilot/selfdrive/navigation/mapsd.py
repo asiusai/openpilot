@@ -11,7 +11,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer
 from openpilot.selfdrive.navigation.route import RouteTracker
-from openpilot.system.asius.navigation_api import navigation_archive
+from openpilot.system.asius.navigation_proxy import MapboxTiles
 
 RETRY_SECONDS = 10
 
@@ -37,7 +37,7 @@ class MapsD:
     try:
       if self.tracker is not None and now >= self.retry_at:
         if self.renderer is None:
-          self.renderer = MapRenderer(navigation_archive())
+          self.renderer = MapRenderer(MapboxTiles())  # ty: ignore[invalid-argument-type]
         if not self.prefetched:
           # TODO: fetch the tiles more intelligently on demand
           # Every tile the route can show is fetched up front, so each render below is a cache hit.

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from openpilot.common.params import Params
+from openpilot.system.asius.navigation_proxy import request_json
 
 RECENT_DESTINATIONS = "NavRecentDestinations"
 MAX_RECENT_DESTINATIONS = 20
@@ -47,10 +48,7 @@ def history_lock(params):
   # Relay and Bluetooth run in separate processes. Keep their updates serialized.
   with (Path(params.get_param_path()).parent / ".nav-history.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-      yield
-    finally:
-      fcntl.flock(lock, fcntl.LOCK_UN)
+    yield
 
 
 def getRecentNavDestinations():
@@ -83,15 +81,6 @@ def setNavDestination(latitude, longitude, name, address, previewRevision=None, 
   return {"success": 1}
 
 
-def navigation_request(path, params, max_bytes=256 * 1024):
-  import requests
-  from openpilot.system.asius.navigation_proxy import request_json
-  try:
-    return request_json('/' + path, params, max_bytes=max_bytes)
-  except requests.RequestException:
-    raise ValueError("Navigation service unavailable. Try again shortly.") from None
-
-
 def searchNavigation(query, session, latitude=None, longitude=None, language="en"):
   if not isinstance(query, str) or not 3 <= len(query.strip()) <= 256:
     raise ValueError("Invalid search")
@@ -103,7 +92,7 @@ def searchNavigation(query, session, latitude=None, longitude=None, language="en
   if latitude is not None or longitude is not None:
     point = destination(latitude, longitude, "Search", "")
     params["proximity"] = f'{point["longitude"]},{point["latitude"]}'
-  result = navigation_request("search/searchbox/v1/suggest", params)
+  result = request_json("/search/searchbox/v1/suggest", params, max_bytes=256 * 1024)
   return {"suggestions": [{key: item[key] for key in ("mapbox_id", "name", "place_formatted", "full_address") if key in item}
                           for item in result.get("suggestions", [])[:6]]}
 
@@ -114,7 +103,7 @@ def retrieveNavigationLocation(mapboxId, session):
     raise ValueError("Invalid location")
   if not isinstance(session, str) or not 1 <= len(session) <= 128:
     raise ValueError("Invalid search session")
-  result = navigation_request(f"search/searchbox/v1/retrieve/{quote(mapboxId, safe='')}", {"session_token": session})
+  result = request_json(f"/search/searchbox/v1/retrieve/{quote(mapboxId, safe='')}", {"session_token": session}, max_bytes=256 * 1024)
   longitude, latitude = result["features"][0]["geometry"]["coordinates"]
   point = destination(latitude, longitude, "Location", "")
   return {"latitude": point["latitude"], "longitude": point["longitude"]}
