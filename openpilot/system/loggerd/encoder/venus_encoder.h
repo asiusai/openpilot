@@ -10,15 +10,16 @@
 
 class VenusEncoder : public VideoEncoder {
 public:
-  VenusEncoder(const EncoderInfo &encoder_info, int in_width, int in_height,
-               int in_stride, int in_uv_offset);
+  VenusEncoder(const EncoderInfo &encoder_info, int in_width, int in_height);
   ~VenusEncoder();
 
   int encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) override;
   void encoder_open() override;
   void encoder_close() override;
-  void set_bitrate(int bitrate) override;
-  void request_keyframe() override;
+  // Bitrate and keyframes are fixed at startup: runtime changes can crash Dragon's Venus firmware.
+  // WebRTC uses the periodic IDR frames.
+  void set_bitrate(int) override {}
+  void request_keyframe() override {}
 
 private:
   struct CaptureBuffer {
@@ -41,14 +42,11 @@ private:
   bool output_streaming = false;
   int segment_num = -1;
   int counter = 0;
-  int current_bitrate = -1;
   bool hevc = false;
   unsigned int input_buffer_count = 0;
   unsigned int input_size = 0;
   unsigned int input_stride = 0;
   unsigned int input_uv_offset = 0;
-  const unsigned int camera_stride;
-  const unsigned int camera_uv_offset;
 
   std::atomic<bool> stop_dequeue = false;
   std::atomic<unsigned int> outstanding = 0;
