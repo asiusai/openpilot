@@ -861,7 +861,7 @@ def factory_reset(sender: str) -> dict[str, int]:
       with TemporaryDirectory(dir="/data/tmp", prefix="factory-reset.") as stage:
         result = subprocess.run(["python3", "-I", str(restore), "/data/openpilot", f"{stage}/openpilot"])
         if result.returncode:
-          raise RuntimeError("Could not prepare factory software. Check free space and the local master checkout.")
+          raise RuntimeError("Could not prepare factory software. Check free space and the installed checkout.")
         os.sync()
         require_ignition_off()
         if sender not in load_authorized_apps():
