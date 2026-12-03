@@ -26,7 +26,7 @@ class Provider(str):
   APPLE = "apple"
 
 class PrimeState:
-  FETCH_INTERVAL = 5.0  # seconds between pairing state checks
+  FETCH_INTERVAL = 5.0  # seconds between API calls
   SLEEP_INTERVAL = 0.5  # seconds to sleep between checks in the worker thread
 
   def __init__(self):
@@ -54,7 +54,6 @@ class PrimeState:
     return PrimeType.UNKNOWN
 
   def _fetch_prime_status(self) -> None:
-    # The Asius app replaces comma connect. A device is paired when an app key is authorized.
     dongle_id = self._params.get("DongleId")
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
       return

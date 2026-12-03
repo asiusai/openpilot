@@ -3,14 +3,13 @@
 import time
 import argparse
 import signal
-import sys
 from collections import defaultdict
 
 import openpilot.cereal.messaging as messaging
 from openpilot.tools.lib.logreader import LogReader
 
 def sigint_handler(signal, frame):
-  sys.exit(0)
+  exit(0)
 signal.signal(signal.SIGINT, sigint_handler)
 
 class SteeringAccuracyTool:
