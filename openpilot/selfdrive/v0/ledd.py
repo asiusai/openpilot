@@ -1,16 +1,18 @@
+import fcntl
+import glob
 import math
+import os
 import signal
+import stat
+import struct
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from openpilot.selfdrive.v0.buttond import ButtonAction, DeviceButtons
-from openpilot.system.asius.pairing_confirmation import read_confirmation
 from openpilot.system.asius.live_lighting import MAX_LED, read_state as live_lighting_state
 
-from openpilot.selfdrive.v0.led_patterns import (BOOT_BRIGHTNESS, MIN_AUTO_BRIGHTNESS, MAX_AUTO_BRIGHTNESS, ORANGE_RGB,
-                                                calibration_channels, camera_channels)
+from openpilot.cereal import log
+from openpilot.common.swaglog import cloudlog
+from openpilot.system.asius.pairing_confirmation import read_confirmation, send_button
 
 STARTUP_GRACE = 30.
 OFFROAD_SLEEP_TIMEOUT = 30.
@@ -19,6 +21,11 @@ STARTED_AT = time.monotonic()
 CAM_LED_RETRY_INTERVAL = 5.
 LED_FULL_SCALE_MA = 18.52
 CAM_LED_SYSFS_ROOT = Path("/sys/class/leds")
+CAM_LED_CHANNELS = tuple((color, package) for package in range(4) for color in ("red", "green", "blue"))
+ORANGE_RGB = (255, 32, 0)
+BOOT_BRIGHTNESS = 5  # Default before camera exposure is available.
+MIN_AUTO_BRIGHTNESS = 5  # Approximately 2%.
+MAX_AUTO_BRIGHTNESS = 127  # 50%, rounded down to stay within the cap.
 # Read all faults, including those hidden by a higher-priority screen alert.
 SYSTEM_FAULT_EVENTS = {
   'cameraMalfunction', 'cameraFrameRate', 'modeldLagging', 'bigModelFailed', 'posenetInvalid',
@@ -27,29 +34,16 @@ SYSTEM_FAULT_EVENTS = {
   'paramsdTemporaryError', 'fanMalfunction', 'overheat', 'lowMemory', 'outOfSpace',
   'canError', 'canBusMissing', 'relayMalfunction',
 }
-CAM_LED_CHANNELS = (
-  ("red", 0), ("green", 0), ("blue", 0),
-  ("red", 1), ("green", 1), ("blue", 1),
-  ("red", 2), ("green", 2), ("blue", 2),
-  ("red", 3), ("green", 3), ("blue", 3),
-)
+WARNING_ALERT_SOUNDS = {"warningSoft", "warningImmediateSystem", "warningImmediateUser", "prompt", "promptRepeat",
+                        "promptDistracted", "preAlert"}
 
-Ratekeeper: Any = None
-log: Any = None
-messaging: Any = None
-def _pairing_mode_inactive() -> bool:
-  return False
-
-
-pairing_mode_active: Callable[[], bool] = _pairing_mode_inactive
-
-
-def cloudlog_exception(message: str) -> None:
-  try:
-    from openpilot.common.swaglog import cloudlog
-    cloudlog.exception(message)
-  except Exception as e:
-    print(f"{message}: {e}")
+EV_KEY = 0x01
+KEY_PROG1 = 148
+KEY_RELEASED = 0
+KEY_PRESSED = 1
+PAIR_HOLD_SECONDS = 3.
+BUTTON_RECONNECT_SECONDS = 5.
+INPUT_EVENT = struct.Struct("@llHHI")
 
 
 @dataclass(frozen=True)
@@ -68,48 +62,47 @@ RED = LedState("red", 180, 0, 0)
 DM_WARNING = LedState("dm_warning", *ORANGE_RGB)
 OFF = LedState("off", 0, 0, 0)
 
-WARNING_ALERT_SOUNDS = {
-  "warningSoft",
-  "warningImmediateSystem",
-  "warningImmediateUser",
-  "prompt",
-  "promptRepeat",
-  "promptDistracted",
-  "preAlert",
-}
-
 
 def clamp(value: float, low: float, high: float) -> float:
   return max(low, min(high, value))
 
 
 def interp(value: float, x0: float, x1: float, y0: float, y1: float) -> float:
-  if x1 == x0:
-    return y1
   return y0 + (clamp((value - x0) / (x1 - x0), 0., 1.) * (y1 - y0))
+
+
+def fresh(sm, service: str) -> bool:
+  return sm.seen[service] and sm.alive[service] and sm.valid[service]
 
 
 def led_brightness_limit(sm) -> int:
   # RGB LED derating curve: 30 mA at 25 C, falling to 6 mA at 80 C.
   # Full scale is 18.52 mA. The hottest device sensor stands in for LED ambient.
   temp = 80.
-  if sm.seen['deviceState'] and sm.alive['deviceState'] and sm.valid['deviceState'] and math.isfinite(sm['deviceState'].maxTempC):
+  if fresh(sm, 'deviceState') and math.isfinite(sm['deviceState'].maxTempC):
     temp = sm['deviceState'].maxTempC
   return math.floor(min(interp(temp, 25., 80., 30., 6.), LED_FULL_SCALE_MA) * 255 / LED_FULL_SCALE_MA + 1e-6)
 
 
-def max_brightness(state: LedState, brightness: int = 255) -> LedState:
+# LEDs 1-8 run left to right facing the light windows, opposite to the board/package numbering.
+def camera_channels(colors: list[list[float]]) -> dict[int, list[float]]:
+  channels = [channel for color in reversed(colors) for channel in color]
+  return {2: channels[:12], 3: channels[12:]}
+
+
+def uniform_channels(state: LedState, brightness: int) -> dict[int, list[float]]:
+  # All LEDs in one color, the brightest channel at brightness (at most MAX_AUTO_BRIGHTNESS).
   peak = max(state.red, state.green, state.blue)
-  if peak <= 0:
-    return OFF
-  brightness = int(clamp(brightness, 0, MAX_AUTO_BRIGHTNESS))
-  scale = brightness / peak
-  return LedState(
-    state.name,
-    round(state.red * scale),
-    round(state.green * scale),
-    round(state.blue * scale),
-  )
+  scale = int(clamp(brightness, 0, MAX_AUTO_BRIGHTNESS)) / peak if peak > 0 else 0.
+  return camera_channels([[round(state.red * scale), round(state.green * scale), round(state.blue * scale)]] * 8)
+
+
+def calibration_channels(percent: float, brightness: int) -> dict[int, list[float]]:
+  brightness = max(0, min(MAX_AUTO_BRIGHTNESS, brightness))
+  percent = clamp(percent, 0., 100.) if math.isfinite(percent) else 0.
+  # LED 1 always shows calibration; float levels keep the orange ratio (integer rounding erased green).
+  levels = [1.] + [clamp(percent / 12.5 - i, 0., 1.) for i in range(1, 8)]
+  return camera_channels([[channel * level * brightness / 255. for channel in ORANGE_RGB] for level in levels])
 
 
 @dataclass
@@ -122,10 +115,7 @@ class CameraLedBoard:
 
   @property
   def channel_paths(self) -> list[Path]:
-    return [
-      CAM_LED_SYSFS_ROOT / f"asius:cam{self.camera_num}:{color}:{package}"
-      for color, package in CAM_LED_CHANNELS
-    ]
+    return [CAM_LED_SYSFS_ROOT / f"asius:cam{self.camera_num}:{color}:{package}" for color, package in CAM_LED_CHANNELS]
 
   def kernel_leds_available(self) -> bool:
     return all((path / "brightness").exists() for path in self.channel_paths)
@@ -142,57 +132,19 @@ class CameraLedBoard:
     self.initialized = True
 
   def set_channels(self, channels: list[float]) -> None:
-    if len(channels) != len(CAM_LED_CHANNELS):
-      raise ValueError(f"expected {len(CAM_LED_CHANNELS)} LED channels, got {len(channels)}")
-    if any(not math.isfinite(value) or value < 0 or value > 255 for value in channels):
-      raise ValueError("LED channel brightness must be between 0 and 255")
     if not self.initialized:
       self.init()
 
     for path, value, maximum in zip(self.channel_paths, channels, self.channel_maxima, strict=True):
       (path / "brightness").write_text(str(max(1, round(value * maximum / 255)) if value else 0))
 
-  def set(self, state: LedState) -> None:
-    self.set_channels([state.red, state.green, state.blue] * 4)
-
 
 class CameraLeds:
   def __init__(self) -> None:
     # CAM1 has the same controls in VamOS. Openpilot leaves them untouched.
-    self.boards = [
-      CameraLedBoard("road", camera_num=2),
-      CameraLedBoard("wide", camera_num=3),
-    ]
-    self.last_state: LedState | None = None
+    self.boards = [CameraLedBoard("road", camera_num=2), CameraLedBoard("wide", camera_num=3)]
     self.last_channels: dict[int, list[float]] | None = None
     self.last_sent = 0.
-
-  def set(self, state: LedState, force: bool = False, brightness: int = 255) -> None:
-    state = max_brightness(state, brightness)
-    now = time.monotonic()
-    if not force and state == self.last_state and (now - self.last_sent) < 1.0:
-      return
-
-    any_success = False
-    for board in self.boards:
-      if now < board.next_retry:
-        continue
-      if not board.initialized and not board.kernel_leds_available():
-        board.next_retry = now + CAM_LED_RETRY_INTERVAL
-        continue
-      try:
-        board.set(state)
-        board.next_retry = 0.
-        any_success = True
-      except Exception:
-        board.next_retry = now + CAM_LED_RETRY_INTERVAL
-        cloudlog_exception(f"failed to set {board.name} camera LEDs")
-        board.close()
-
-    if any_success:
-      self.last_state = state
-      self.last_channels = None
-      self.last_sent = now
 
   def set_channels(self, camera_channels: dict[int, list[float]], force: bool = False) -> None:
     now = time.monotonic()
@@ -213,36 +165,18 @@ class CameraLeds:
         any_success = True
       except Exception:
         board.next_retry = now + CAM_LED_RETRY_INTERVAL
-        cloudlog_exception(f"failed to set {board.name} camera LED channels")
+        cloudlog.exception(f"failed to set {board.name} camera LED channels")
         board.close()
-    self.last_state = None
     if any_success:
       self.last_channels = camera_channels
       self.last_sent = now
-
-  def clear(self) -> None:
-    try:
-      self.set(OFF, force=True)
-    except Exception:
-      cloudlog_exception("failed to clear camera LEDs")
-    finally:
-      self.last_state = None
-      self.last_channels = None
-      self.close()
-
-  def close(self) -> None:
-    for board in self.boards:
-      board.close()
 
 
 _manager_processes: dict = {"time": None, "processes": {}}
 
 
 def manager_processes(sm) -> dict[str, tuple[bool, bool]]:
-  """Name to (shouldBeRunning, running), parsed once for each managerState message.
-
-  Walking the capnp process list on each 60 Hz loop cost ledd 15 % of a small core.
-  """
+  # Name to (shouldBeRunning, running). Parse once per managerState message: per-loop parsing cost 15 % of a small core.
   mono_time = sm.logMonoTime['managerState']
   if _manager_processes["time"] != mono_time:
     _manager_processes["time"] = mono_time
@@ -251,57 +185,21 @@ def manager_processes(sm) -> dict[str, tuple[bool, bool]]:
 
 
 def manager_failed(sm) -> bool:
-  if time.monotonic() - STARTED_AT < STARTUP_GRACE:
+  if not sm.seen['managerState'] or (fresh(sm, 'deviceState') and sm['deviceState'].started and driving_initializing(sm)):
     return False
-  if (sm.seen['deviceState'] and sm.alive['deviceState'] and sm.valid['deviceState'] and
-      sm['deviceState'].started and driving_initializing(sm)):
-    return False
-  if not sm.seen['managerState']:
-    return False
-
   return any(should_run and not running for name, (should_run, running) in manager_processes(sm).items() if name != "ledd")
 
 
-def process_should_run(sm, name: str) -> bool:
-  if not sm.seen['managerState']:
-    return True
-
-  return manager_processes(sm).get(name, (True, False))[0]
-
-
 def panda_disconnected(sm) -> bool:
-  if not process_should_run(sm, "pandad"):
+  if sm.seen['managerState'] and not manager_processes(sm).get("pandad", (True, False))[0]:
     return False
-
-  if not sm.seen['pandaStates'] or not sm.alive['pandaStates']:
-    return True
-
-  panda_states = sm['pandaStates']
-  if len(panda_states) == 0:
-    return True
-
-  for panda_state in panda_states:
-    if panda_state.pandaType == log.PandaState.PandaType.unknown:
-      return True
-  return False
+  return (not sm.seen['pandaStates'] or not sm.alive['pandaStates'] or len(sm['pandaStates']) == 0 or
+          any(p.pandaType == log.PandaState.PandaType.unknown for p in sm['pandaStates']))
 
 
 def panda_failed(sm) -> bool:
-  if time.monotonic() - STARTED_AT < STARTUP_GRACE:
-    return False
-  if panda_disconnected(sm):
-    return False
-
-  for panda_state in sm['pandaStates']:
-    if panda_state.faultStatus == log.PandaState.FaultStatus.faultPerm:
-      return True
-    if len(panda_state.faults) > 0 or panda_state.heartbeatLost:
-      return True
-  return False
-
-
-def selfdrive_state_available(sm) -> bool:
-  return sm.seen['selfdriveState'] and sm.alive['selfdriveState'] and sm.valid['selfdriveState']
+  return panda_disconnected(sm) or any(p.faultStatus == log.PandaState.FaultStatus.faultPerm or len(p.faults) > 0 or p.heartbeatLost
+                                       for p in sm['pandaStates'])
 
 
 def awaiting_first_selfdrive_state(sm) -> bool:
@@ -312,59 +210,38 @@ def awaiting_first_selfdrive_state(sm) -> bool:
 
 def driving_initializing(sm) -> bool:
   started_at = getattr(sm['deviceState'], 'startedMonoTime', 0) / 1e9
-  initializing_event = (sm.seen['onroadEvents'] and sm.alive['onroadEvents'] and sm.valid['onroadEvents'] and
-                        any(str(event.name) == 'selfdriveInitializing' for event in sm['onroadEvents']))
-  return (started_at > 0 and 0 <= time.monotonic() - started_at < STARTUP_GRACE and
-          (awaiting_first_selfdrive_state(sm) or initializing_event))
+  initializing_event = fresh(sm, 'onroadEvents') and any(str(event.name) == 'selfdriveInitializing' for event in sm['onroadEvents'])
+  return started_at > 0 and 0 <= time.monotonic() - started_at < STARTUP_GRACE and (awaiting_first_selfdrive_state(sm) or initializing_event)
 
 
 def persistent_error(sm) -> bool:
-  if (
-    sm.seen['deviceState'] and sm.alive['deviceState'] and sm['deviceState'].started and
-    not selfdrive_state_available(sm) and not awaiting_first_selfdrive_state(sm)
-  ):
+  if (sm.seen['deviceState'] and sm.alive['deviceState'] and sm['deviceState'].started and
+      not fresh(sm, 'selfdriveState') and not awaiting_first_selfdrive_state(sm)):
     return True
-  if sm.seen['deviceState'] and sm.alive['deviceState'] and sm.valid['deviceState']:
+  if fresh(sm, 'deviceState'):
     if sm['deviceState'].thermalStatus >= log.DeviceState.ThermalStatus.overheated:
       return True
-    if (
-      sm['deviceState'].started and
-      sm.seen['onroadEvents'] and sm.alive['onroadEvents'] and sm.valid['onroadEvents'] and
-      any(str(event.name) in SYSTEM_FAULT_EVENTS for event in sm['onroadEvents'])
-    ):
+    if sm['deviceState'].started and fresh(sm, 'onroadEvents') and any(str(event.name) in SYSTEM_FAULT_EVENTS for event in sm['onroadEvents']):
       return True
-  if manager_failed(sm) or panda_failed(sm):
-    return True
   if time.monotonic() - STARTED_AT < STARTUP_GRACE:
     return False
-  return panda_disconnected(sm)
+  return manager_failed(sm) or panda_failed(sm)
 
 
 def engaged_warning(sm) -> LedState | None:
-  if not selfdrive_state_available(sm):
+  if not fresh(sm, 'selfdriveState') or not sm['selfdriveState'].active:
     return None
 
   selfdrive_state = sm['selfdriveState']
-  if not selfdrive_state.active:
-    return None
-
-  dm_alert = selfdrive_state.alertType.split('/')[0] in {
-    'driverDistracted1', 'driverDistracted2', 'driverDistracted3',
-    'driverUnresponsive1', 'driverUnresponsive2', 'driverUnresponsive3', 'tooDistracted',
-  }
   if selfdrive_state.state == log.SelfdriveState.OpenpilotState.softDisabling:
     return RED
-  if dm_alert:
+  if selfdrive_state.alertType.startswith(('driverDistracted', 'driverUnresponsive', 'tooDistracted')):
     return RED if selfdrive_state.alertStatus == log.SelfdriveState.AlertStatus.critical else DM_WARNING
-  if str(selfdrive_state.alertSound) in WARNING_ALERT_SOUNDS:
-    return RED
-  return None
+  return RED if str(selfdrive_state.alertSound) in WARNING_ALERT_SOUNDS else None
 
 
 def calibration_state(sm) -> LedState | None:
-  if not sm.seen['extrinsicsCalibration'] or not sm.alive['extrinsicsCalibration'] or not sm.valid['extrinsicsCalibration']:
-    return None
-  if not sm.seen['deviceState'] or not sm.alive['deviceState'] or not sm.valid['deviceState'] or not sm['deviceState'].started:
+  if not fresh(sm, 'extrinsicsCalibration') or not fresh(sm, 'deviceState') or not sm['deviceState'].started:
     return None
   if sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.invalid:
     return RED
@@ -373,37 +250,26 @@ def calibration_state(sm) -> LedState | None:
   return None
 
 
-def blinking(state: LedState, now: float | None = None) -> LedState:
-  now = time.monotonic() if now is None else now
+def blinking(state: LedState, now: float) -> LedState:
   return state if int(now * 2) % 2 == 0 else OFF
 
 
 def camera_led_brightness(sm) -> int:
   service = "wideRoadCameraState"
-  if not sm.seen[service] or not sm.alive[service] or not sm.valid[service]:
+  if not fresh(sm, service):
     return BOOT_BRIGHTNESS
-
-  if not math.isfinite(sm[service].exposureValPercent):
-    return BOOT_BRIGHTNESS
-
-  # OS04C10's linear EV percentage includes its full exposure and gain range.
-  # Indoor/night scenes can be below 1%, so 100 - EV is not ambient light.
-  # Use exposure stops, keeping dim scenes at the minimum. Daylight endpoints
-  # are conservative initial tuning and need outdoor validation.
   exposure = sm[service].exposureValPercent
-  if exposure < 0.:
+  if not math.isfinite(exposure) or exposure < 0.:
     return BOOT_BRIGHTNESS
+
+  # OS04C10 EV % spans full exposure and gain; dim scenes read below 1 %, so use exposure stops, not 100 - EV.
+  # Daylight endpoints are initial tuning and need outdoor validation.
   dim_ev, bright_ev = .5, .02
   light = math.log2(dim_ev / max(exposure, bright_ev)) / math.log2(dim_ev / bright_ev)
   return round(interp(light, 0., 1., MIN_AUTO_BRIGHTNESS, MAX_AUTO_BRIGHTNESS))
 
 
-def pairing_led_channels(brightness: int = BOOT_BRIGHTNESS, active: bool | None = None,
-                         confirmation: dict | None = None) -> dict[int, list[float]] | None:
-  """Pairing lights. The caller reads `active` and `confirmation` at 10 Hz; without them, read them now."""
-  if active is None:
-    active = pairing_mode_active()
-    confirmation = read_confirmation()
+def pairing_led_channels(brightness: int, active: bool, confirmation: dict | None) -> dict[int, list[float]] | None:
   if not active:
     return None
 
@@ -413,23 +279,139 @@ def pairing_led_channels(brightness: int = BOOT_BRIGHTNESS, active: bool | None 
     # A slow double pulse distinguishes physical confirmation from discovery.
     state = LedState('pair_confirm', 255, 115, 0) if phase < .25 or .5 <= phase < .75 else OFF
   else:
-    state = BLUE if int(now * 2) % 2 == 0 else OFF
-  state = max_brightness(state, brightness)
-  return camera_channels([[state.red, state.green, state.blue]] * 8)
+    state = blinking(BLUE, now)
+  return uniform_channels(state, brightness)
+
+
+@dataclass(frozen=True)
+class ButtonEvent:
+  action: str  # 'hold' or 'press', as bluetoothd expects them
+  started: float
+
+
+def find_button_keys() -> list[str]:
+  paths = []
+  for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+    try:
+      with open(name_path, encoding="utf-8") as f:
+        if f.read().strip() in ("gpio-keys", "pmic_pwrkey"):
+          paths.append(f"/dev/input/{name_path.split('/')[-3]}")
+    except OSError:
+      continue
+  return paths
+
+
+@dataclass
+class InputButton:
+  event_device: str
+  fd: int | None = None
+  pressed_at: float | None = None
+  hold_sent: bool = False
+  next_retry: float = 0.
+  pending: bytes = b""
+
+  def connect(self, now: float) -> bool:
+    if self.fd is not None:
+      return True
+    if now < self.next_retry:
+      return False
+
+    try:
+      self.fd = os.open(self.event_device, os.O_RDONLY | os.O_NONBLOCK)
+      if stat.S_ISCHR(os.fstat(self.fd).st_mode):
+        # EVIOCSCLOCKID: use event timestamps, including releases queued during a stall.
+        fcntl.ioctl(self.fd, 0x400445a0, struct.pack('i', time.CLOCK_MONOTONIC))
+      return True
+    except OSError:
+      self.close()
+      self.next_retry = now + BUTTON_RECONNECT_SECONDS
+      return False
+
+  def close(self) -> None:
+    if self.fd is not None:
+      os.close(self.fd)
+      self.fd = None
+    self.pressed_at = None
+    self.hold_sent = False
+    self.pending = b""
+
+  def _long_hold(self, now: float) -> list[ButtonEvent]:
+    if self.pressed_at is not None and not self.hold_sent and now - self.pressed_at >= PAIR_HOLD_SECONDS:
+      self.hold_sent = True
+      return [ButtonEvent('hold', self.pressed_at)]
+    return []
+
+  def poll(self, now: float) -> list[ButtonEvent]:
+    fd = self.fd if self.connect(now) else None
+    if fd is None:
+      return []
+
+    try:
+      while True:
+        chunk = os.read(fd, INPUT_EVENT.size * 16)
+        if not chunk:
+          self.close()
+          break
+        self.pending += chunk
+    except BlockingIOError:
+      pass
+    except OSError:
+      self.close()
+      return []
+
+    actions: list[ButtonEvent] = []
+    complete = len(self.pending) - (len(self.pending) % INPUT_EVENT.size)
+    for offset in range(0, complete, INPUT_EVENT.size):
+      seconds, micros, event_type, code, value = INPUT_EVENT.unpack_from(self.pending, offset)
+      event_time = seconds + micros / 1e6 if seconds or micros else now
+      if event_type != EV_KEY or code != KEY_PROG1:
+        continue
+
+      if value == KEY_PRESSED and self.pressed_at is None:
+        self.pressed_at = event_time
+        self.hold_sent = False
+      elif value == KEY_RELEASED and self.pressed_at is not None:
+        actions.extend(self._long_hold(event_time))
+        if not self.hold_sent:
+          actions.append(ButtonEvent('press', self.pressed_at))
+        self.pressed_at = None
+        self.hold_sent = False
+
+    self.pending = self.pending[complete:]
+    actions.extend(self._long_hold(now))
+    return actions
+
+
+@dataclass
+class DeviceButtons:
+  buttons: dict[str, InputButton] = field(default_factory=dict)
+  next_scan: float = 0.
+
+  def poll(self, now: float) -> list[ButtonEvent]:
+    if now >= self.next_scan:
+      paths = find_button_keys()
+      for path in self.buttons.keys() - set(paths):
+        self.buttons.pop(path).close()
+      for path in paths:
+        if path not in self.buttons:
+          self.buttons[path] = InputButton(path)
+      self.next_scan = now + BUTTON_RECONNECT_SECONDS
+    # Each physical button keeps its own hold timer and release state.
+    return sorted((event for button in self.buttons.values() for event in button.poll(now)), key=lambda event: event.started)
+
+  def close(self) -> None:
+    for button in self.buttons.values():
+      button.close()
 
 
 class OffroadLedSleep:
   def __init__(self) -> None:
     self.offroad_since: float | None = None
 
-  def update(self, sm, now: float, button_pressed: bool = False) -> bool:
+  def update(self, sm, now: float, button_pressed: bool) -> bool:
     # Require fresh ignition data, including when openpilot cannot start.
-    ignition_off = (
-      sm.seen['pandaStates'] and sm.alive['pandaStates'] and sm.valid['pandaStates'] and
-      len(sm['pandaStates']) > 0 and
-      all(p.pandaType != log.PandaState.PandaType.unknown and not p.ignitionLine and not p.ignitionCan
-          for p in sm['pandaStates'])
-    )
+    ignition_off = (fresh(sm, 'pandaStates') and len(sm['pandaStates']) > 0 and
+                    all(p.pandaType != log.PandaState.PandaType.unknown and not p.ignitionLine and not p.ignitionCan for p in sm['pandaStates']))
     if not ignition_off:
       self.offroad_since = None
     elif self.offroad_since is None or button_pressed:
@@ -437,15 +419,16 @@ class OffroadLedSleep:
     return self.offroad_since is not None and now - self.offroad_since >= OFFROAD_SLEEP_TIMEOUT
 
 
-def led_state(sm, now: float | None = None, setup_complete: bool = True, offroad_asleep: bool = False) -> LedState:
+def led_state(sm, now: float, setup_complete: bool, offroad_asleep: bool) -> LedState:
+  engaged = fresh(sm, 'selfdriveState') and sm['selfdriveState'].active
   calibrating = calibration_state(sm)
   if persistent_error(sm) or calibrating == RED:
-    return blinking(RED, now) if selfdrive_state_available(sm) and sm['selfdriveState'].active else RED
+    return blinking(RED, now) if engaged else RED
 
   if offroad_asleep:
     return OFF
 
-  if not sm.seen['deviceState'] or not sm.alive['deviceState'] or not sm.valid['deviceState'] or not sm['deviceState'].started:
+  if not fresh(sm, 'deviceState') or not sm['deviceState'].started:
     return BLUE if setup_complete else SETUP_PENDING
 
   warning = engaged_warning(sm)
@@ -458,36 +441,21 @@ def led_state(sm, now: float | None = None, setup_complete: bool = True, offroad
   if calibrating is not None:
     return calibrating
 
-  if selfdrive_state_available(sm) and sm['selfdriveState'].active:
-    return GREEN
-
-  return BLUE
+  return GREEN if engaged else BLUE
 
 
-def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool = True,
-                           offroad_asleep: bool = False) -> dict[int, list[float]] | None:
+def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool) -> dict[int, list[float]]:
   state = led_state(sm, now, setup_complete, offroad_asleep)
-  if state in (RED, DM_WARNING, OFF):
-    state = max_brightness(state, brightness)
-    rgb = [state.red, state.green, state.blue]
-    return camera_channels([rgb] * 8)
   if state == ORANGE:
     return calibration_channels(sm['extrinsicsCalibration'].calPerc, brightness)
-  return None
+  return uniform_channels(state, brightness)
 
 
 def openpilot_ready(sm) -> bool:
-  """True when openpilot can show a real state. Until then the OS boot comet stays on the LEDs.
-
-  Offroad: fresh device and Panda states. Onroad: also the first selfdrive state, after initialization.
-  """
-  if not sm.seen['deviceState'] or not sm.alive['deviceState'] or not sm.valid['deviceState']:
+  """Fresh device and Panda states; onroad also the first selfdrive state after initialization."""
+  if not fresh(sm, 'deviceState') or not sm.seen['pandaStates'] or not sm.alive['pandaStates']:
     return False
-  if not sm.seen['pandaStates'] or not sm.alive['pandaStates']:
-    return False
-  if sm['deviceState'].started:
-    return selfdrive_state_available(sm) and not driving_initializing(sm)
-  return True
+  return not sm['deviceState'].started or (fresh(sm, 'selfdriveState') and not driving_initializing(sm))
 
 
 def take_over_leds(sm, now: float, pairing: bool, manual: bool) -> bool:
@@ -523,19 +491,11 @@ def live_led_channels(sm, request: dict, limit: int = MAX_LED) -> dict[int, list
 
 
 def main() -> None:
-  led = CameraLeds()
-
-  global Ratekeeper, log, messaging, pairing_mode_active
-  from openpilot.common.realtime import Ratekeeper as OpenpilotRatekeeper
-  from openpilot.system.asius.pairing_mode import pairing_mode_active as app_pairing_mode_active
-  from openpilot.system.asius.onboarding import onboarding_status
+  from openpilot.cereal import messaging
   from openpilot.common.params import Params
-  params = Params()
-  from openpilot.cereal import log as cereal_log, messaging as cereal_messaging
-  Ratekeeper = OpenpilotRatekeeper
-  log = cereal_log
-  messaging = cereal_messaging
-  pairing_mode_active = app_pairing_mode_active
+  from openpilot.common.realtime import Ratekeeper
+  from openpilot.system.asius.onboarding import onboarding_status
+  from openpilot.system.asius.pairing_mode import pairing_mode_active
 
   done = False
 
@@ -546,6 +506,8 @@ def main() -> None:
   signal.signal(signal.SIGINT, sigterm_handler)
   signal.signal(signal.SIGTERM, sigterm_handler)
 
+  params = Params()
+  led = CameraLeds()
   sm = messaging.SubMaster([
     'deviceState',
     'extrinsicsCalibration',
@@ -561,15 +523,18 @@ def main() -> None:
   pairing_active, confirmation, setup_complete = False, None, True
   next_live_read = 0.
   sleep = OffroadLedSleep()
-  # Evdev gives each reader its own queue; buttond still handles Bluetooth actions.
   button = DeviceButtons()
   taken_over = False
 
   while not done:
     sm.update(0)
     now = time.monotonic()
-    button_pressed = any(event.action == ButtonAction.CANCEL for event in button.poll(now))
-    offroad_asleep = sleep.update(sm, now, button_pressed)
+    # Forward button actions to bluetoothd at once, also during the boot comet.
+    events = button.poll(now)
+    for event in events:
+      if not send_button(event.action, event.started):
+        cloudlog.warning("asius.button.bluetooth_unavailable")
+    offroad_asleep = sleep.update(sm, now, any(event.action == 'press' for event in events))
     if time.monotonic() >= next_live_read:
       live_request = live_lighting_state()
       pairing_active = pairing_mode_active()
@@ -586,24 +551,12 @@ def main() -> None:
         # The kernel trigger animates the LEDs. Any write here would stop it.
         rk.keep_time()
         continue
-    if pairing_channels is not None:
-      led.set_channels(pairing_channels)
-    else:
-      now = time.monotonic()
-      manual_channels = live_led_channels(sm, live_request, limit)
-      if manual_channels is not None:
-        led.set_channels(manual_channels)
-        rk.keep_time()
-        continue
-      animated_channels = automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep)
-      if animated_channels is not None:
-        led.set_channels(animated_channels)
-      else:
-        led.set(led_state(sm, now, setup_complete, offroad_asleep), brightness=brightness)
+    manual_channels = live_led_channels(sm, live_request, limit)
+    led.set_channels(pairing_channels or manual_channels or automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep))
     rk.keep_time()
 
   button.close()
-  led.clear()
+  led.set_channels(uniform_channels(OFF, 0), force=True)
 
 
 if __name__ == "__main__":
