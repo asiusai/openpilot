@@ -18,6 +18,7 @@ from websocket import ABNF, WebSocket, WebSocketTimeoutException
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
+from opendbc.car.structs import car
 from openpilot.system.asius.clock import ClockChallenges
 from openpilot.system.asius.access_policy import check_param_write, ignition_state, require_ignition_off
 from openpilot.system.asius.identity import get_device_private_key
