@@ -1,5 +1,4 @@
 from openpilot.common.params import Params
-from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, PC
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.asius.identity import get_device_identity, provision_agnos_identity
@@ -21,7 +20,12 @@ def register(show_spinner=False) -> str | None:
 
   if dongle_id:
     params.put("DongleId", dongle_id, block=True)
-    set_offroad_alert("Offroad_UnregisteredHardware", (dongle_id == UNREGISTERED_DONGLE_ID) and not PC)
+    if dongle_id == UNREGISTERED_DONGLE_ID and not PC:
+      # alertmanager loads opendbc.car and numpy: 0.3 s of each manager start. Load it only for the alert.
+      from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
+      set_offroad_alert("Offroad_UnregisteredHardware", True)
+    else:
+      params.remove("Offroad_UnregisteredHardware")
   return dongle_id
 
 
