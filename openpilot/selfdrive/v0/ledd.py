@@ -391,13 +391,17 @@ def camera_led_brightness(sm) -> int:
   return round(interp(light, 0., 1., MIN_AUTO_BRIGHTNESS, MAX_AUTO_BRIGHTNESS))
 
 
-def pairing_led_channels(brightness: int = BOOT_BRIGHTNESS) -> dict[int, list[float]] | None:
-  if not pairing_mode_active():
+def pairing_led_channels(brightness: int = BOOT_BRIGHTNESS, active: bool | None = None,
+                         confirmation: dict | None = None) -> dict[int, list[float]] | None:
+  """Pairing lights. The caller reads `active` and `confirmation` at 10 Hz; without them, read them now."""
+  if active is None:
+    active = pairing_mode_active()
+    confirmation = read_confirmation()
+  if not active:
     return None
 
   now = time.monotonic()
-  confirmation = read_confirmation(now=now)
-  if confirmation:
+  if confirmation and now < confirmation['expires']:
     phase = (now - confirmation['created']) % 2.
     # A slow double pulse distinguishes physical confirmation from discovery.
     state = LedState('pair_confirm', 255, 115, 0) if phase < .25 or .5 <= phase < .75 else OFF
@@ -545,7 +549,9 @@ def main() -> None:
     'wideRoadCameraState',
   ], ignore_avg_freq=['managerState'])
   rk = Ratekeeper(RUNTIME_HZ)
+  # Settings and pairing state change rarely; Params reads cost most of a 60 Hz loop. Read them at 10 Hz.
   live_request = {}
+  pairing_active, confirmation, setup_complete = False, None, True
   next_live_read = 0.
   sleep = OffroadLedSleep()
   # Evdev gives each reader its own queue; buttond still handles Bluetooth actions.
@@ -559,10 +565,13 @@ def main() -> None:
     offroad_asleep = sleep.update(sm, now, button_pressed)
     if time.monotonic() >= next_live_read:
       live_request = live_lighting_state()
+      pairing_active = pairing_mode_active()
+      confirmation = read_confirmation() if pairing_active else None
+      setup_complete = onboarding_status(params)["complete"]
       next_live_read = time.monotonic() + .1
     limit = led_brightness_limit(sm)
     brightness = min(limit, camera_led_brightness(sm))
-    pairing_channels = pairing_led_channels(brightness)
+    pairing_channels = pairing_led_channels(brightness, pairing_active, confirmation)
     if not taken_over:
       manual = live_led_channels(sm, live_request, limit) is not None
       taken_over = take_over_leds(sm, now, pairing_channels is not None, manual)
@@ -579,7 +588,6 @@ def main() -> None:
         led.set_channels(manual_channels)
         rk.keep_time()
         continue
-      setup_complete = onboarding_status(params)["complete"]
       animated_channels = automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep)
       if animated_channels is not None:
         led.set_channels(animated_channels)
