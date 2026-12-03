@@ -479,7 +479,7 @@ def webrtcd_thread(host: str, port: int):
   state = ServerState()
   # No peer connection survives a daemon restart. Retire any orphaned camera demand.
   Params().put_bool("IsLiveStreaming", False)
-  # athenad asks for a stream right after we're up, but the request can die with its athena session
+  # Clear camera demand if a startup request never establishes a stream.
   loop.call_soon(schedule_teardown, state, 30.0)
 
   server = WebrtcdHTTPServer((host, port), WebrtcdHandler)
