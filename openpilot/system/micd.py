@@ -10,11 +10,12 @@ from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
 
 RATE = 10
+FFT_SAMPLES = 1600 # 100ms
 REFERENCE_SPL = 2e-5  # newtons/m^2
-# Dragon exposes the Panda microphone at a fixed 48 kHz.
-SAMPLE_RATE = 48000 if ASIUS_HARDWARE else 16000
-FFT_SAMPLES = SAMPLE_RATE // 10  # 100ms
-SAMPLE_BUFFER = SAMPLE_RATE // 20  # 50ms
+SAMPLE_RATE = 16000
+SAMPLE_BUFFER = 800  # 50ms
+if ASIUS_HARDWARE:  # Dragon exposes the Panda microphone at a fixed 48 kHz.
+  SAMPLE_RATE, FFT_SAMPLES, SAMPLE_BUFFER = 48000, 4800, 2400
 
 
 def patch_sounddevice(sd):
