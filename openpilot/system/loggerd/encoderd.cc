@@ -93,12 +93,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       assert(buf_info.width > 0 && buf_info.height > 0);
 
       for (const auto &encoder_info : cam_info.encoder_infos) {
-#ifdef __ASIUS_HARDWARE__
-        auto &e = encoders.emplace_back(new Encoder(encoder_info, buf_info.width, buf_info.height,
-                                                   buf_info.stride, buf_info.uv_offset));
-#else
         auto &e = encoders.emplace_back(new Encoder(encoder_info, buf_info.width, buf_info.height));
-#endif
         e->encoder_open();
       }
 

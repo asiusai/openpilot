@@ -53,7 +53,7 @@ kj::Array<capnp::word> logger_build_init_data(bool route_log) {
   init.setGitRemote(params_map["GitRemote"]);
   init.setDongleId(params_map["DongleId"]);
 
-  // Source-package provenance
+  // for prebuilt branches
   init.setGitSrcCommit(util::read_file("../../../git_src_commit"));
   init.setGitSrcCommitDate(util::read_file("../../../git_src_commit_date"));
 

@@ -21,12 +21,7 @@ constexpr unsigned int kInputBufferCount = 8;
 constexpr unsigned int kCaptureBufferCount = 8;
 
 bool ioctl_ok(int fd, unsigned long request, void *arg, const char *name) {
-  int ret;
-  do {
-    ret = ioctl(fd, request, arg);
-  } while (ret < 0 && errno == EINTR);
-
-  if (ret < 0) {
+  if (HANDLE_EINTR(ioctl(fd, request, arg)) < 0) {
     LOGE("Venus encoder %s failed: %d (%s)", name, errno, strerror(errno));
     return false;
   }
@@ -35,67 +30,50 @@ bool ioctl_ok(int fd, unsigned long request, void *arg, const char *name) {
 
 bool sync_dma_buffer(int fd, uint64_t flags) {
   struct dma_buf_sync sync = {.flags = flags};
-  int ret;
-  do {
-    ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-  } while (ret < 0 && errno == EINTR);
-  return ret == 0 || errno == ENOTTY;
+  return HANDLE_EINTR(ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) == 0 || errno == ENOTTY;
+}
+
+// Offset of the first Annex B NAL unit whose type matches, or size.
+template <typename F>
+size_t find_nal(const capnp::byte *data, size_t size, bool hevc, F match) {
+  for (size_t i = 0; i + 4 < size; ++i) {
+    size_t start_code_size = 0;
+    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+      start_code_size = 3;
+    } else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+      start_code_size = 4;
+    }
+    if (start_code_size == 0)
+      continue;
+
+    const uint8_t nal_type =
+        hevc ? (data[i + start_code_size] >> 1) & 0x3f
+             : data[i + start_code_size] & 0x1f;
+    if (match(i, nal_type))
+      return i;
+  }
+  return size;
 }
 
 std::vector<capnp::byte> extract_codec_header(const capnp::byte *data,
                                               size_t size, bool hevc) {
-  for (size_t i = 0; i + 4 < size; ++i) {
-    size_t start_code_size = 0;
-    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
-      start_code_size = 3;
-    } else if (i + 4 < size && data[i] == 0 && data[i + 1] == 0 &&
-               data[i + 2] == 0 && data[i + 3] == 1) {
-      start_code_size = 4;
-    }
-    if (start_code_size == 0)
-      continue;
-
-    const uint8_t nal_type =
-        hevc ? (data[i + start_code_size] >> 1) & 0x3f
-             : data[i + start_code_size] & 0x1f;
-    const bool is_video_slice =
-        hevc ? nal_type <= 31 : (nal_type >= 1 && nal_type <= 5);
-    if (is_video_slice && i > 0)
-      return std::vector<capnp::byte>(data, data + i);
-  }
-  return {};
+  const size_t end = find_nal(data, size, hevc, [&](size_t i, uint8_t type) {
+    return i > 0 && (hevc ? type <= 31 : (type >= 1 && type <= 5));
+  });
+  return end < size ? std::vector<capnp::byte>(data, data + end) : std::vector<capnp::byte>{};
 }
 
 bool bitstream_is_keyframe(const capnp::byte *data, size_t size, bool hevc) {
-  for (size_t i = 0; i + 4 < size; ++i) {
-    size_t start_code_size = 0;
-    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
-      start_code_size = 3;
-    } else if (i + 4 < size && data[i] == 0 && data[i + 1] == 0 &&
-               data[i + 2] == 0 && data[i + 3] == 1) {
-      start_code_size = 4;
-    }
-    if (start_code_size == 0)
-      continue;
-
-    const uint8_t nal_type =
-        hevc ? (data[i + start_code_size] >> 1) & 0x3f
-             : data[i + start_code_size] & 0x1f;
-    if ((!hevc && nal_type == 5) ||
-        (hevc && nal_type >= 19 && nal_type <= 21)) {
-      return true;
-    }
-  }
-  return false;
+  return find_nal(data, size, hevc, [&](size_t, uint8_t type) {
+    return hevc ? (type >= 19 && type <= 21) : type == 5;
+  }) < size;
 }
 
 } // namespace
 
 VenusEncoder::VenusEncoder(const EncoderInfo &encoder_info, int in_width,
-                           int in_height, int in_stride, int in_uv_offset)
-    : VideoEncoder(encoder_info, in_width, in_height),
-      camera_stride(in_stride),
-      camera_uv_offset(in_uv_offset) {
+                           int in_height)
+    : VideoEncoder(encoder_info, in_width, in_height) {
   // Venus can downscale, but it cannot upscale. Keep synthetic and future
   // lower-resolution camera streams on the hardware path.
   out_width = std::min(out_width, in_width);
@@ -153,14 +131,9 @@ bool VenusEncoder::set_control(uint32_t id, int32_t value, bool required) {
 }
 
 bool VenusEncoder::initialize() {
-  if (access("/dev/kvm", F_OK) != 0) {
-    LOGE("Venus requires EL2; /dev/kvm is unavailable");
-    return false;
-  }
-
   const std::string path = find_device();
   if (path.empty()) {
-    LOGE("Qualcomm Venus encoder device not found");
+    LOGE("Qualcomm Venus encoder device not found (Linux must boot at EL2)");
     return false;
   }
 
@@ -168,17 +141,6 @@ bool VenusEncoder::initialize() {
   if (fd < 0) {
     LOGE("failed to open Venus encoder %s: %d (%s)", path.c_str(), errno,
          strerror(errno));
-    return false;
-  }
-
-  struct v4l2_capability capability = {};
-  if (!ioctl_ok(fd, VIDIOC_QUERYCAP, &capability, "VIDIOC_QUERYCAP"))
-    return false;
-  const uint32_t caps =
-      capability.device_caps ? capability.device_caps : capability.capabilities;
-  if (!(caps & V4L2_CAP_VIDEO_M2M_MPLANE) || !(caps & V4L2_CAP_STREAMING)) {
-    LOGE("Venus encoder %s lacks multiplanar streaming capability",
-         path.c_str());
     return false;
   }
 
@@ -234,7 +196,6 @@ bool VenusEncoder::initialize() {
   if (!ioctl_ok(fd, VIDIOC_S_PARM, &stream_parameters, "VIDIOC_S_PARM"))
     return false;
 
-  current_bitrate = settings.bitrate;
   if (!set_control(V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
                    settings.constant_bitrate ? V4L2_MPEG_VIDEO_BITRATE_MODE_CBR : V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) ||
       !set_control(V4L2_CID_MPEG_VIDEO_BITRATE, settings.bitrate) ||
@@ -326,11 +287,9 @@ bool VenusEncoder::initialize() {
     return false;
   output_streaming = true;
 
-  LOGW("using Venus hardware encoder %s for %s (%dx%d to %dx%d, camera stride/uv %u/%u, "
-       "input stride/uv %u/%u, %d fps)",
+  LOGW("using Venus hardware encoder %s for %s (%dx%d to %dx%d, input stride/uv %u/%u, %d fps)",
        path.c_str(), encoder_info.publish_name, in_width, in_height, out_width, out_height,
-       camera_stride, camera_uv_offset, input_stride, input_uv_offset,
-       encoder_info.fps);
+       input_stride, input_uv_offset, encoder_info.fps);
   return true;
 }
 
@@ -419,20 +378,8 @@ bool VenusEncoder::copy_input(VisionBuf *source, VisionBuf &destination) const {
 }
 
 int VenusEncoder::encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) {
-  const size_t required_camera_size =
-      camera_uv_offset + camera_stride * ((in_height + 1) / 2);
-  if (!valid || !is_open || buf->fd < 0 ||
-      buf->width != static_cast<size_t>(in_width) ||
-      buf->height != static_cast<size_t>(in_height) ||
-      buf->stride != camera_stride || buf->uv_offset != camera_uv_offset ||
-      buf->len < required_camera_size) {
-    LOGE("invalid Venus input for %s: fd=%d %zux%zu stride=%zu uv=%zu len=%zu, "
-         "expected %dx%d stride=%u uv=%u",
-         encoder_info.publish_name, buf->fd, buf->width, buf->height,
-         buf->stride, buf->uv_offset, buf->len, in_width, in_height,
-         camera_stride, camera_uv_offset);
+  if (!valid || !is_open)
     return -1;
-  }
 
   unsigned int index;
   if (!free_input_buffers.try_pop(index, 1000)) {
@@ -606,22 +553,4 @@ void VenusEncoder::encoder_close() {
   if (dequeue_thread.joinable())
     dequeue_thread.join();
   is_open = false;
-}
-
-void VenusEncoder::set_bitrate(int bitrate) {
-  if (!valid || bitrate == current_bitrate)
-    return;
-  if (bitrate <= 0 || !set_control(V4L2_CID_MPEG_VIDEO_BITRATE, bitrate)) {
-    LOGE("failed to update %s bitrate to %d", encoder_info.publish_name,
-         bitrate);
-    return;
-  }
-  set_control(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, bitrate, false);
-  current_bitrate = bitrate;
-}
-
-void VenusEncoder::request_keyframe() {
-  // vamOS programs every H.264 I-frame as an IDR and livestream GOPs are only
-  // five frames. Runtime sync-frame requests can crash Dragon's Venus firmware,
-  // so let WebRTC wait at most one GOP for the next periodic IDR.
 }
