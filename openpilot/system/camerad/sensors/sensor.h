@@ -13,9 +13,7 @@ struct i2c_random_wr_payload {
 };
 
 #define CAM_ISP_PATTERN_BAYER_RGRGRG 0
-#define CAM_ISP_PATTERN_BAYER_GRGRGR 1
 #define CAM_ISP_PATTERN_BAYER_BGBGBG 2
-#define CAM_ISP_PATTERN_BAYER_GBGBGB 3
 #define CAM_FORMAT_MIPI_RAW_12 12
 #define CSI_RAW12 0x2c
 #else
