@@ -20,7 +20,6 @@ from openpilot.common.markdown import parse_markdown
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
-from openpilot.common.hardware.base import NetworkType
 from openpilot.system.updated.vamos_update import prepare_vamos_update, vamos_update_supported
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
@@ -384,8 +383,6 @@ class Updater:
 
     # Asius: one bounded request. Returns False when there is no internet connection.
     self._has_internet = False
-    if HARDWARE.get_network_type() == NetworkType.none:
-      return False
     setup_git_options(OVERLAY_MERGED)
     try:
       output = run(["git", "ls-remote", "--heads", "origin"], OVERLAY_MERGED, timeout=30)

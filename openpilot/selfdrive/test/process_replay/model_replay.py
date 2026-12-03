@@ -319,7 +319,7 @@ if __name__ == "__main__":
       failed = True
 
   # upload new refs
-  if update and not (PC or ASIUS_HARDWARE):
+  if update and not PC:
     print("Uploading new refs")
     log_fn = get_log_fn(TEST_ROUTE)
     save_log(log_fn, log_msgs)
