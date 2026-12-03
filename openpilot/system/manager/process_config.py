@@ -1,9 +1,15 @@
+from __future__ import annotations
+
 import os
 import operator
 import platform
 
-from opendbc.car.structs import car
+from typing import TYPE_CHECKING
 from openpilot.common.params import Params
+
+if TYPE_CHECKING:
+  # opendbc.car loads numpy: 0.3 s of each manager start on a big core.
+  from opendbc.car.structs import car
 from openpilot.common.hardware import ASIUS_HARDWARE, BLUETOOTH_AVAILABLE, COMMA_HARDWARE, PC
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 
