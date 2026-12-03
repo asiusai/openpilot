@@ -48,7 +48,6 @@ class Track:
 
 @dataclass(frozen=True)
 class Run:
-  box: Box
   data_offset: int
   sample_sizes: tuple[int, ...]
   sample_durations: tuple[int, ...]
@@ -307,7 +306,7 @@ def parse_trun(data: bytes | bytearray, box: Box, default_sample_duration: int |
       cursor += 4
   if cursor != box.end:
     raise ValueError("invalid trun box")
-  return Run(box, data_offset, tuple(sample_sizes), tuple(sample_durations))
+  return Run(data_offset, tuple(sample_sizes), tuple(sample_durations))
 
 
 def encrypt_sample(data: bytearray, offset: int, size: int, track: Track, key: bytes, iv: bytes) -> bytes:
@@ -465,17 +464,6 @@ def recording_start_offset(data, moov):
       raise ValueError('invalid recording start offset')
     return offset
   return 0
-
-
-def package_cenc_mp4(source: str | Path, destination: str | Path, key: bytes, kid: bytes) -> dict[str, Any]:
-  if len(key) != 32 or len(kid) != 16:
-    raise ValueError("CENC key must be 256 bits and KID must be 128 bits")
-  return package_mp4(source, destination, (key, kid))
-
-
-def package_plain_mp4(source: str | Path, destination: str | Path) -> dict[str, Any]:
-  """Keep the fragment layout and seek index without CENC. Samples stay unchanged."""
-  return package_mp4(source, destination, None)
 
 
 def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None) -> dict[str, Any]:
