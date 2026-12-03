@@ -203,6 +203,8 @@ class StorageApiClient:
     if signed.get("uploaded"):
       response = requests.Response()
       response.status_code = 200
+      response.request = requests.PreparedRequest()
+      response.request.prepare_headers({})
       return response
     stream = ProgressReader(source, path, content_length)
     response = self.session.put(signed["url"], data=stream, headers=signed["headers"], timeout=120)
