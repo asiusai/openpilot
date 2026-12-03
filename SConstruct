@@ -285,15 +285,12 @@ if arch == "comma_arm64":
 
 # Build selfdrive
 SConscript([
-  'openpilot/selfdrive/assets/sounds/SConscript',
   'openpilot/selfdrive/pandad/SConscript',
   'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/SConscript',
   'openpilot/selfdrive/locationd/SConscript',
   'openpilot/selfdrive/modeld/SConscript',
+  'openpilot/selfdrive/ui/SConscript',
 ])
-
-if not ASIUS_HARDWARE:
-  SConscript(['openpilot/selfdrive/ui/SConscript'])
 
 # Build desktop-only tools
 if GetOption('extras') and arch != "comma_arm64":
