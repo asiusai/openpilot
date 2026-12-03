@@ -52,10 +52,21 @@ We have detailed instructions for [how to install the harness and device in a ca
 
 ### Branches
 
-Asius devices install `asiusai/openpilot` from `master` and build source on the device.
-Startup validates the last successful build. Source, dependency, or output changes run the normal build checks again.
+Running `master` and other branches directly is supported, but it's recommended to run one of the following prebuilt branches:
 
-The comma installation instructions above describe upstream software. See [comma's repository](https://github.com/commaai/openpilot) for upstream branches.
+| comma four branch      | comma 3X branch        | URL                                    | description                                                                         |
+|------------------------|------------------------|----------------------------------------|-------------------------------------------------------------------------------------|
+| `release-mici`         | `release-tizi`         | openpilot.comma.ai                     | This is openpilot's release branch.                                                 |
+| `release-mici-staging` | `release-tizi-staging` | openpilot-test.comma.ai                | This is the staging branch for releases. Use it to get new releases slightly early. |
+| `nightly`              | `nightly`              | openpilot-nightly.comma.ai             | This is the bleeding edge development branch. Do not expect this to be stable.      |
+| `nightly-dev`          | `nightly-dev`          | installer.comma.ai/commaai/nightly-dev | Same as nightly, but includes experimental development features for some cars.      |
+
+For [chestnut](https://comma.ai/shop/chestnut), use the following installer URLs:
+
+| branch                       | URL                                                        | description                                                                         |
+|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------|
+| `nightly-chestnut`           | installer.comma.ai/commaai/nightly-chestnut                | This is the bleeding edge development branch. Do not expect this to be stable.      |
+| `nightly-chestnut-dev`       | installer.comma.ai/commaai/nightly-chestnut-dev            | Same as nightly, but includes experimental development features for some cars.      |
 
 To start developing openpilot
 ------
