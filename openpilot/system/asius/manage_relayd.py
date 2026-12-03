@@ -1,10 +1,4 @@
-
-from openpilot.system.athena.manage_athenad import manage
-
-
-def main() -> None:
-  manage("openpilot.system.asius.relayd", "relayd", "RelayPid")
-
+from openpilot.system.athena.manage_athenad import main
 
 if __name__ == "__main__":
-  main()
+  main("openpilot.system.asius.relayd", "relayd", "RelayPid")

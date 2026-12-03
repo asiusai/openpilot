@@ -1,7 +1,5 @@
 """Prepare live video through a registered device, never an app-issued proof."""
 import json
-import math
-import time
 
 import requests
 
@@ -13,8 +11,6 @@ TURN_PATH = '/v1/turn/credentials'
 
 
 def prepare_live(phone_online: bool = True) -> dict:
-  if not isinstance(phone_online, bool):
-    raise ValueError('phoneOnline must be boolean')
   if not phone_online:
     return {'mode': 'unavailable', 'error': 'Connect the app to the internet to use Live.'}
 
@@ -37,20 +33,6 @@ def prepare_live(phone_online: bool = True) -> dict:
           raise ValueError('Oversized TURN response')
       credentials = json.loads(body)
       servers, expires = credentials['iceServers'], credentials['expiresAt']
-      if not isinstance(servers, list) or not 1 <= len(servers) <= 16:
-        raise ValueError('Invalid ICE servers')
-      now_ms = time.time() * 1000  # noqa: TID251 - The gateway returns an absolute Unix expiry.
-      if not isinstance(expires, (int, float)) or not math.isfinite(expires) or expires <= now_ms:
-        raise ValueError('Expired TURN credentials')
-      for server in servers:
-        urls = server['urls']
-        urls = [urls] if isinstance(urls, str) else urls
-        if (not isinstance(urls, list) or not urls or
-            any(not isinstance(url, str) or not url.startswith(('stun:', 'stuns:', 'turn:', 'turns:')) for url in urls)):
-          raise ValueError('Invalid ICE URLs')
-        if any(url.startswith(('turn:', 'turns:')) for url in urls):
-          if not all(isinstance(server.get(key), str) and server[key] for key in ('username', 'credential')):
-            raise ValueError('Missing TURN credentials')
       return {'mode': 'internet', 'iceServers': servers, 'expiresAt': expires}
   except RuntimeError as error:
     return {'mode': 'unavailable', 'error': str(error)}
