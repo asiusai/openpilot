@@ -235,6 +235,21 @@ class CameraLeds:
       board.close()
 
 
+_manager_processes: dict = {"time": None, "processes": {}}
+
+
+def manager_processes(sm) -> dict[str, tuple[bool, bool]]:
+  """Name to (shouldBeRunning, running), parsed once for each managerState message.
+
+  Walking the capnp process list on each 60 Hz loop cost ledd 15 % of a small core.
+  """
+  mono_time = sm.logMonoTime['managerState']
+  if _manager_processes["time"] != mono_time:
+    _manager_processes["time"] = mono_time
+    _manager_processes["processes"] = {p.name: (p.shouldBeRunning, p.running) for p in sm['managerState'].processes}
+  return _manager_processes["processes"]
+
+
 def manager_failed(sm) -> bool:
   if time.monotonic() - STARTED_AT < STARTUP_GRACE:
     return False
@@ -244,22 +259,14 @@ def manager_failed(sm) -> bool:
   if not sm.seen['managerState']:
     return False
 
-  for process in sm['managerState'].processes:
-    if process.name == "ledd":
-      continue
-    if process.shouldBeRunning and not process.running:
-      return True
-  return False
+  return any(should_run and not running for name, (should_run, running) in manager_processes(sm).items() if name != "ledd")
 
 
 def process_should_run(sm, name: str) -> bool:
   if not sm.seen['managerState']:
     return True
 
-  for process in sm['managerState'].processes:
-    if process.name == name:
-      return process.shouldBeRunning
-  return True
+  return manager_processes(sm).get(name, (True, False))[0]
 
 
 def panda_disconnected(sm) -> bool:
