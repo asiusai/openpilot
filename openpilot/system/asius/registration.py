@@ -19,7 +19,8 @@ def register(show_spinner=False) -> str | None:
     cloudlog.exception("failed to load ML-DSA-65 identity")
 
   if dongle_id:
-    params.put("DongleId", dongle_id, block=True)
+    if params.get("DongleId") != dongle_id:
+      params.put("DongleId", dongle_id, block=True)
     if dongle_id == UNREGISTERED_DONGLE_ID and not PC:
       # alertmanager loads opendbc.car and numpy: 0.3 s of each manager start. Load it only for the alert.
       from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
