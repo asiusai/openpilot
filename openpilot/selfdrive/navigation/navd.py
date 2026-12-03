@@ -5,7 +5,7 @@ import numpy as np
 import requests
 
 import openpilot.cereal.messaging as messaging
-from openpilot.system.asius.navigation_route import RouteStore
+from openpilot.system.asius.navigation import PreviewStore, RouteStore
 from openpilot.system.asius.navigation_proxy import request_json
 from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
@@ -120,7 +120,6 @@ class RouteEngine:
     assert self.last_position is not None
     cloudlog.warning(f"Calculating route {self.last_position} -> {destination}")
     request = self.params.get("NavDestination")
-    from openpilot.system.asius.navigation_preview import PreviewStore
     changed = isinstance(request, dict) and request.get("requestId") and request != self.destination_request
     selected = PreviewStore(self.params).take_selected(request) if changed else None
     self.destination_request = request

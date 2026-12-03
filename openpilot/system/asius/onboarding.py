@@ -34,8 +34,6 @@ class Onboarding:
       self.parked()
       if version != training_version or not onboarding_status(self.params)["termsAccepted"]:
         raise ValueError("Setup changed; reload terms and training")
-      if type(record_front) is not bool or type(share_data) is not bool:
-        raise ValueError("Choose whether to record and share cabin data")
       self.params.put_bool("RecordFront", record_front, block=True)
       self.params.put_bool("ShareDrivingData", share_data, block=True)
       self.params.put("CompletedTrainingVersion", version, block=True)

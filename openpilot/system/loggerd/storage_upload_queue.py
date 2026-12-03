@@ -1,10 +1,13 @@
-"""Persistent upload requests attached to finished device recordings."""
+"""Upload requests and progress for finished device recordings."""
 import errno
 import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
+
+from openpilot.common.utils import atomic_write
 
 UPLOAD_ATTR_NAME = "user.asius_upload"
 REQUEST_ATTR_NAME = "user.asius_upload_requested"
@@ -14,6 +17,7 @@ AUTO_UPLOAD_FILES = {"qlog", "qlog.zst", "qcamera.mp4"}
 ROUTE_FILES = AUTO_UPLOAD_FILES | {"rlog", "rlog.zst", "fcamera.mp4", "ecamera.mp4", "dcamera.mp4"}
 MAX_FILE_BYTES = 128 * 1024 * 1024
 ROUTE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+--[0-9]+$")
+STATUS_PATH = Path("/dev/shm/asius-upload-progress.json")
 
 
 def clear_stale_locks(root: str | Path) -> bool:
@@ -92,3 +96,52 @@ def request_uploads(root: str | Path, paths: list[str]) -> dict[str, list[str]]:
       os.setxattr(path, REQUEST_ATTR_NAME, ATTR_VALUE, follow_symlinks=False)
       result["queued"].append(relative)
   return result
+
+
+def _write_progress(value: dict) -> None:
+  try:
+    with atomic_write(str(STATUS_PATH), overwrite=True) as stream:
+      json.dump(value | {"updated": time.monotonic()}, stream)
+  except OSError:
+    pass  # Progress reporting must not interrupt an upload.
+
+
+def publish_error(path: str, error: str) -> None:
+  _write_progress({"path": path, "sent": 0, "total": 0, "error": error})
+
+
+def read_progress():
+  try:
+    value = json.loads(STATUS_PATH.read_text())
+    return value if 0 <= time.monotonic() - value["updated"] < 180 else None
+  except (OSError, ValueError, KeyError):
+    return None
+
+
+class ProgressReader:
+  def __init__(self, stream, path, total):
+    self.stream, self.path, self.total = stream, path, total
+    self.last = -1.0
+    self.publish(0, force=True)
+
+  def __getattr__(self, name):
+    return getattr(self.stream, name)
+
+  def __len__(self):
+    return self.total
+
+  def publish(self, sent, force=False):
+    now = time.monotonic()
+    if not force and now - self.last < 0.25:
+      return
+    self.last = now
+    _write_progress({"path": self.path, "sent": sent, "total": self.total})
+
+  def read(self, size=-1):
+    data = self.stream.read(size)
+    # Reserve completion until the storage has confirmed the uploaded object.
+    self.publish(min(self.stream.tell(), max(0, self.total - 1)))
+    return data
+
+  def complete(self):
+    self.publish(self.total, force=True)
