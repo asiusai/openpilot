@@ -54,7 +54,6 @@ We have detailed instructions for [how to install the harness and device in a ca
 
 Asius devices install `asiusai/openpilot` from `master` and build source on the device.
 Startup validates the last successful build. Source, dependency, or output changes run the normal build checks again.
-See [source builds](tools/release/README.md) for the build policy.
 
 The comma installation instructions above describe upstream software. See [comma's repository](https://github.com/commaai/openpilot) for upstream branches.
 
