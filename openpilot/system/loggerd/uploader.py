@@ -53,7 +53,6 @@ def listdir_by_creation(d: str) -> list[str]:
     return []
 
   try:
-    # Hidden directories hold local state such as route summaries, not recordings.
     paths = [f for f in os.listdir(d) if not f.startswith('.') and os.path.isdir(os.path.join(d, f))]
     paths = sorted(paths, key=get_directory_sort)
     return paths
@@ -74,7 +73,6 @@ def clear_locks(root: str) -> None:
 
 class Uploader:
   upload_attr_name = UPLOAD_ATTR_NAME
-  max_file_size: int | None = None
 
   def __init__(self, dongle_id: str, root: str):
     self.dongle_id = dongle_id
@@ -176,7 +174,7 @@ class Uploader:
     if sz == 0:
       # tag files of 0 size as uploaded
       success = True
-    elif (self.max_file_size is not None and sz > self.max_file_size) or (name in MAX_UPLOAD_SIZES and sz > MAX_UPLOAD_SIZES[name]):
+    elif name in MAX_UPLOAD_SIZES and sz > MAX_UPLOAD_SIZES[name]:
       cloudlog.event("uploader_too_large", key=key, fn=fn, sz=sz)
       success = True
     else:
