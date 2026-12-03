@@ -6,7 +6,6 @@
 #include <unistd.h>
 #include <linux/media.h>
 #include <linux/media-bus-format.h>
-#include <linux/v4l2-controls.h>
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
 
@@ -41,12 +40,8 @@ struct OneCamRoute {
   const char *sensor;
 };
 
-// Asius v0 camera routing:
-//   Runtime camerad path: CSIPHY -> CSID PIX pad -> VFE PIX -> NV12 DMABUF.
-//   Raw RDI probing lives in standalone bring-up tools, not in this runtime path.
-// openpilot camera_num 0 is wide road, camera_num 1 is road,
-// camera_num 2 is driver. For Asius v0:
-//   CAM1 -> driver, CAM2 -> road, CAM3 -> wide road.
+// Asius v0 camera routing: CSIPHY -> CSID PIX pad -> VFE PIX -> NV12 DMABUF.
+// camera_num 0 (wide road) = CAM3, 1 (road) = CAM2, 2 (driver) = CAM1.
 struct V0CamConfig {
   uint32_t csiphy_entity;
   uint32_t csid_entity;
@@ -56,10 +51,12 @@ struct V0CamConfig {
   int csiphy_subdev;
   int csid_subdev;
   int vfe_pix_subdev;
+  int sensor_subdev;
 };
 
+// The Dragon exposes enough CAMSS entities that the third OS04 can land above v4l-subdev31.
 static int find_v4l_dev(const char *prefix, const char *name) {
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < 96; i++) {
     auto path = util::string_format("/sys/class/video4linux/%s%d/name", prefix, i);
     auto dev_name = util::read_file(path);
     if (!dev_name.empty() && dev_name.find(name) == 0) return i;
@@ -84,10 +81,6 @@ static V0CamConfig resolve_cam_config(int media_fd, int cam_idx) {
   };
   const auto *r = &routing[cam_idx];
   V0CamConfig cfg = {};
-  cfg.pix_video_dev = -1;
-  cfg.csiphy_subdev = -1;
-  cfg.csid_subdev = -1;
-  cfg.vfe_pix_subdev = -1;
   cfg.sensor_name = r->sensor;
   cfg.csiphy_entity = find_media_entity(media_fd, util::string_format("msm_csiphy%d", r->csiphy).c_str());
   cfg.csid_entity = find_media_entity(media_fd, util::string_format("msm_csid%d", r->csid).c_str());
@@ -97,6 +90,7 @@ static V0CamConfig resolve_cam_config(int media_fd, int cam_idx) {
 
   cfg.csiphy_subdev = find_v4l_dev("v4l-subdev", util::string_format("msm_csiphy%d", r->csiphy).c_str());
   cfg.csid_subdev = find_v4l_dev("v4l-subdev", util::string_format("msm_csid%d", r->csid).c_str());
+  cfg.sensor_subdev = find_v4l_dev("v4l-subdev", r->sensor);
   return cfg;
 }
 
@@ -137,15 +131,6 @@ struct VfeDmiCmd {
 #define VFE_WRITE_REGS _IOW(VFE_IOC_MAGIC, 1, struct VfeWriteRegsCmd)
 #define VFE_WRITE_DMI _IOW(VFE_IOC_MAGIC, 2, struct VfeDmiCmd)
 #define VFE_REG_UPDATE _IO(VFE_IOC_MAGIC, 6)
-
-static int v0_ioctl(int fd, unsigned long request, void *arg = nullptr) {
-  int ret;
-  int try_cnt = 0;
-  do {
-    ret = ioctl(fd, request, arg);
-  } while (ret == -1 && errno == EINTR && try_cnt++ < 100);
-  return ret;
-}
 
 // The mainline CAMSS graph links VFE_LINE_PIX from CSID source pad 4.
 // The CSID-gen2 driver still programs that PIX/IPP path for sensor VC0.
@@ -221,31 +206,12 @@ static const std::vector<i2c_random_wr_payload> &os04_default_init_regs(bool dri
   return driver ? driver_regs : regs;
 }
 
-static void disable_csid_tpg(int csid_subdev, int cam_idx) {
-  if (csid_subdev < 0) return;
-
-  int fd = open(util::string_format("/dev/v4l-subdev%d", csid_subdev).c_str(), O_RDWR);
-  if (fd < 0) return;
-
-  struct v4l2_control ctrl = {};
-  ctrl.id = V4L2_CID_TEST_PATTERN;
-  ctrl.value = 0;
-  if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) != 0) {
-    LOGE("cam %d: disabling CSID TPG failed: %d (%s)", cam_idx, errno, strerror(errno));
-  } else {
-    LOG("cam %d: disabled CSID TPG", cam_idx);
-  }
-
-  close(fd);
-}
-
 static bool write_sensor_regs(int sensor_fd, const std::vector<i2c_random_wr_payload> &reg_array,
                               const char *name, int cam_idx) {
   if (reg_array.empty()) return true;
 
   std::vector<OneSensorRegWrite> regs;
   regs.reserve(reg_array.size());
-  size_t regs_written = 0;
 
   auto flush_regs = [&]() {
     if (regs.empty()) return true;
@@ -262,7 +228,6 @@ static bool write_sensor_regs(int sensor_fd, const std::vector<i2c_random_wr_pay
       return false;
     }
 
-    regs_written += regs.size();
     regs.clear();
     return true;
   };
@@ -275,12 +240,7 @@ static bool write_sensor_regs(int sensor_fd, const std::vector<i2c_random_wr_pay
     }
   }
 
-  if (!flush_regs()) return false;
-
-  if (strcmp(name, "exposure") != 0) {
-    LOG("cam %d: wrote %zu %s sensor regs", cam_idx, regs_written, name);
-  }
-  return true;
+  return flush_regs();
 }
 
 static bool apply_os04_20fps_timing(int sensor_fd, int cam_idx, bool driver) {
@@ -391,11 +351,10 @@ public:
       const uint32_t vts = base_vts + n + delay_lines;
       long_frame = delay_lines > 0;
       delay_lines = 0;
-      if (!write_sensor_regs(sensor_fd, {{0x380e, (vts >> 8) & 0xff}, {0x380f, vts & 0xff}}, "exposure", cam_num)) fail("VTS");
+      if (!write_sensor_regs(sensor_fd, {{0x380e, (vts >> 8) & 0xff}, {0x380f, vts & 0xff}}, "VTS", cam_num)) fail("VTS");
       written_lines = n;
     } else if (n != written_lines) {
-      // The name "exposure" keeps write_sensor_regs quiet; these writes are per frame.
-      if (!write_sensor_regs(sensor_fd, {{0x380f, (uint32_t)(vts_lo + n)}}, "exposure", cam_num)) fail("lines");
+      if (!write_sensor_regs(sensor_fd, {{0x380f, (uint32_t)(vts_lo + n)}}, "VTS", cam_num)) fail("lines");
       written_lines = n;
     }
   }
@@ -615,18 +574,6 @@ static void reset_all_media_links() {
   int media_fd = open("/dev/media0", O_RDWR);
   if (media_fd < 0) return;
 
-  for (int i = 0; i < 20; i++) {
-    std::string vpath = util::string_format("/dev/video%d", i);
-    int vfd = open(vpath.c_str(), O_RDWR);
-    if (vfd >= 0) {
-      int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-      ioctl(vfd, VIDIOC_STREAMOFF, &type);
-      type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      ioctl(vfd, VIDIOC_STREAMOFF, &type);
-      close(vfd);
-    }
-  }
-
   std::vector<uint32_t> csid_ents, vfe_ents, csiphy_ents;
   struct media_entity_desc ent = {};
   for (ent.id = 0 | MEDIA_ENT_ID_FLAG_NEXT; ; ent.id |= MEDIA_ENT_ID_FLAG_NEXT) {
@@ -671,8 +618,6 @@ void OneCamera::setup_media_links() {
 
   struct media_link_desc link = {};
 
-  disable_csid_tpg(dcfg.csid_subdev, cam_idx);
-
   // CSIPHY -> CSID (source pad 1 -> sink pad 0)
   link.source = {.entity = (uint32_t)dcfg.csiphy_entity, .index = 1};
   link.sink = {.entity = (uint32_t)dcfg.csid_entity, .index = 0};
@@ -696,106 +641,65 @@ bool OneCamera::set_formats() {
   int cam_idx = cc.camera_num;
   auto &dcfg = v0_cams[cam_idx];
   const uint32_t media_bus_code = MEDIA_BUS_FMT_SBGGR12_1X12;
+  const uint32_t w = sensor->frame_width, h = sensor->frame_height;
   bool valid = true;
-  const auto set_format = [cam_idx](int fd, v4l2_subdev_format &fmt, const char *stage) {
-    const auto requested = fmt.format;
+  const auto set_format = [cam_idx](int fd, uint32_t pad, uint32_t width, uint32_t height, uint32_t code, const char *stage) {
+    v4l2_subdev_format fmt = {};
+    fmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+    fmt.pad = pad;
+    fmt.format.width = width;
+    fmt.format.height = height;
+    fmt.format.code = code;
+    fmt.format.field = V4L2_FIELD_NONE;
     if (ioctl(fd, VIDIOC_SUBDEV_S_FMT, &fmt) != 0) {
-      LOGE("cam %d: %s pad %u S_FMT failed: %d (%s)", cam_idx, stage, fmt.pad, errno, strerror(errno));
+      LOGE("cam %d: %s pad %u S_FMT failed: %d (%s)", cam_idx, stage, pad, errno, strerror(errno));
       return false;
     }
-    if (fmt.format.code != requested.code || fmt.format.width != requested.width || fmt.format.height != requested.height) {
+    if (fmt.format.code != code || fmt.format.width != width || fmt.format.height != height) {
       LOGE("cam %d: %s pad %u rejected required format %ux%u code=0x%x; got %ux%u code=0x%x",
-           cam_idx, stage, fmt.pad, requested.width, requested.height, requested.code,
-           fmt.format.width, fmt.format.height, fmt.format.code);
+           cam_idx, stage, pad, width, height, code, fmt.format.width, fmt.format.height, fmt.format.code);
       return false;
     }
     return true;
   };
-  // set format on CSIPHY subdev
-  int csiphy_fd = open(util::string_format("/dev/v4l-subdev%d", dcfg.csiphy_subdev).c_str(), O_RDWR);
-  if (csiphy_fd >= 0) {
-    struct v4l2_subdev_format sfmt = {};
-    sfmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
-    sfmt.pad = 0;
-    sfmt.format.width = sensor->frame_width;
-    sfmt.format.height = sensor->frame_height;
-    sfmt.format.code = media_bus_code;
-    valid &= set_format(csiphy_fd, sfmt, "CSIPHY");
-    sfmt.pad = 1;
-    valid &= set_format(csiphy_fd, sfmt, "CSIPHY");
-    close(csiphy_fd);
-  } else {
-    return false;
+  const auto open_subdev = [](int index) {
+    return open(util::string_format("/dev/v4l-subdev%d", index).c_str(), O_RDWR);
+  };
+
+  int fd = open_subdev(dcfg.csiphy_subdev);
+  if (fd < 0) return false;
+  valid &= set_format(fd, 0, w, h, media_bus_code, "CSIPHY");
+  valid &= set_format(fd, 1, w, h, media_bus_code, "CSIPHY");
+  close(fd);
+
+  fd = open_subdev(dcfg.csid_subdev);
+  if (fd < 0) return false;
+  valid &= set_format(fd, 0, w, h, media_bus_code, "CSID");
+  valid &= set_format(fd, ONE_PIX_CSID_SOURCE_PAD, w, h, media_bus_code, "CSID");
+  close(fd);
+
+  if (sensor_fd < 0) return false;
+  valid &= set_format(sensor_fd, 0, w, h, media_bus_code, "sensor");
+
+  fd = open_subdev(dcfg.vfe_pix_subdev);
+  if (fd < 0) return false;
+  valid &= set_format(fd, 0, w, h, media_bus_code, "VFE PIX");
+
+  struct v4l2_subdev_selection sel = {};
+  sel.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+  sel.pad = 0;
+  sel.target = V4L2_SEL_TGT_COMPOSE;
+  sel.r.left = 0;
+  sel.r.top = 0;
+  sel.r.width = output_width;
+  sel.r.height = output_height;
+  if (ioctl(fd, VIDIOC_SUBDEV_S_SELECTION, &sel) != 0) {
+    LOGE("cam %d: VFE PIX S_SELECTION compose failed: %d (%s)", cam_idx, errno, strerror(errno));
+    valid = false;
   }
 
-  // set format on CSID subdev
-  int csid_fd = open(util::string_format("/dev/v4l-subdev%d", dcfg.csid_subdev).c_str(), O_RDWR);
-  if (csid_fd >= 0) {
-    struct v4l2_subdev_format sfmt = {};
-    sfmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
-    sfmt.pad = 0;
-    sfmt.format.width = sensor->frame_width;
-    sfmt.format.height = sensor->frame_height;
-    sfmt.format.code = media_bus_code;
-    valid &= set_format(csid_fd, sfmt, "CSID");
-
-    // PIX source pad matching the selected virtual channel.
-    sfmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
-    sfmt.pad = ONE_PIX_CSID_SOURCE_PAD;
-    sfmt.format.width = sensor->frame_width;
-    sfmt.format.height = sensor->frame_height;
-    sfmt.format.code = media_bus_code;
-    valid &= set_format(csid_fd, sfmt, "CSID");
-    close(csid_fd);
-  } else {
-    return false;
-  }
-
-  // set format on sensor subdev
-  if (sensor_fd >= 0) {
-    struct v4l2_subdev_format sfmt = {};
-    sfmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
-    sfmt.pad = 0;
-    sfmt.format.width = sensor->frame_width;
-    sfmt.format.height = sensor->frame_height;
-    sfmt.format.code = media_bus_code;
-    valid &= set_format(sensor_fd, sfmt, "sensor");
-  } else {
-    return false;
-  }
-
-  int vfe_pix_fd = open(util::string_format("/dev/v4l-subdev%d", dcfg.vfe_pix_subdev).c_str(), O_RDWR);
-  if (vfe_pix_fd >= 0) {
-    struct v4l2_subdev_format sfmt = {};
-    sfmt.which = V4L2_SUBDEV_FORMAT_ACTIVE;
-    sfmt.pad = 0;
-    sfmt.format.width = sensor->frame_width;
-    sfmt.format.height = sensor->frame_height;
-    sfmt.format.code = media_bus_code;
-    valid &= set_format(vfe_pix_fd, sfmt, "VFE PIX");
-
-    struct v4l2_subdev_selection sel = {};
-    sel.which = V4L2_SUBDEV_FORMAT_ACTIVE;
-    sel.pad = 0;
-    sel.target = V4L2_SEL_TGT_COMPOSE;
-    sel.r.left = 0;
-    sel.r.top = 0;
-    sel.r.width = output_width;
-    sel.r.height = output_height;
-    if (ioctl(vfe_pix_fd, VIDIOC_SUBDEV_S_SELECTION, &sel) != 0) {
-      LOGE("cam %d: VFE PIX S_SELECTION compose failed: %d (%s)", cam_idx, errno, strerror(errno));
-      valid = false;
-    }
-
-    sfmt.pad = 1;
-    sfmt.format.width = output_width;
-    sfmt.format.height = output_height;
-    sfmt.format.code = MEDIA_BUS_FMT_YUYV8_1_5X8;
-    valid &= set_format(vfe_pix_fd, sfmt, "VFE PIX");
-    close(vfe_pix_fd);
-  } else {
-    return false;
-  }
+  valid &= set_format(fd, 1, output_width, output_height, MEDIA_BUS_FMT_YUYV8_1_5X8, "VFE PIX");
+  close(fd);
 
   if (!valid) return false;
 
@@ -836,7 +740,7 @@ bool OneCamera::write_vfe_regs(const std::vector<VfeRegWrite> &regs, const char 
     VfeWriteRegsCmd cmd = {};
     cmd.regs = (uint64_t)(uintptr_t)(regs.data() + offset);
     cmd.count = count;
-    if (v0_ioctl(video_fd, VFE_WRITE_REGS, &cmd) != 0) {
+    if (HANDLE_EINTR(ioctl(video_fd, VFE_WRITE_REGS, &cmd)) != 0) {
       LOGE("cam %d: failed to write %s VFE regs offset=%zu count=%zu: %d (%s)",
            cc.camera_num, name, offset, count, errno, strerror(errno));
       return false;
@@ -844,7 +748,7 @@ bool OneCamera::write_vfe_regs(const std::vector<VfeRegWrite> &regs, const char 
     offset += count;
   }
 
-  if (v0_ioctl(video_fd, VFE_REG_UPDATE) != 0) {
+  if (HANDLE_EINTR(ioctl(video_fd, VFE_REG_UPDATE)) != 0) {
     LOGE("cam %d: failed to commit %s VFE regs: %d (%s)",
          cc.camera_num, name, errno, strerror(errno));
     return false;
@@ -889,12 +793,12 @@ bool OneCamera::apply_vfe_tuning() {
     cmd.ram_select = lut.bank;
     cmd.count = values->size();
     cmd.data = (uint64_t)(uintptr_t)values->data();
-    if (v0_ioctl(video_fd, VFE_WRITE_DMI, &cmd) != 0) {
+    if (HANDLE_EINTR(ioctl(video_fd, VFE_WRITE_DMI, &cmd)) != 0) {
       LOGE("cam %d: failed upstream IFE LUT bank=%u: %d (%s)", cc.camera_num, lut.bank, errno, strerror(errno));
       return false;
     }
   }
-  return v0_ioctl(video_fd, VFE_REG_UPDATE) == 0;
+  return HANDLE_EINTR(ioctl(video_fd, VFE_REG_UPDATE)) == 0;
 }
 
 void OneCamera::camera_open(VisionIpcServer *v) {
@@ -916,15 +820,11 @@ void OneCamera::camera_open(VisionIpcServer *v) {
     return;
   }
   sensor = std::make_unique<OS04C10>();
-  sensor->bits_per_pixel = 12;
   LOG("cam %d: using OS04C10 RAW%d media path, %d CSI-2 lanes", cam_idx, sensor->bits_per_pixel, lanes);
   // The four-lane mode retains the sensor's upstream black level.
   // Only the two-lane table changes its black-level target to 128.
   if (!driver) sensor->black_level = 128;
   sensor->bayer_pattern = CAM_ISP_PATTERN_BAYER_RGRGRG;
-  sensor->mipi_format = CAM_FORMAT_MIPI_RAW_12;
-  sensor->frame_data_type = CSI_RAW12;
-  sensor->frame_stride = sensor->frame_width * sensor->bits_per_pixel / 8;
   // RAW12: HTS=2140; PLL2=354 for driver and 340 for road cameras.
   // Scale EV by the exposure-line duration to retain the same metering policy.
   sensor->ev_scale = driver ? 150.0f : 150.0f * 354.0f / 340.0f;
@@ -962,17 +862,7 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   }
   LOG("cam %d: opened %s (VFE PIX V4L2 DMABUF)", cam_idx, path.c_str());
 
-  // find sensor subdev. The Dragon exposes enough CAMSS entities that the
-  // third OS04 can land above v4l-subdev31.
-  for (int i = 0; i < 96; i++) {
-    const std::string name_path = util::string_format("/sys/class/video4linux/v4l-subdev%d/name", i);
-    if (access(name_path.c_str(), R_OK) != 0) continue;
-    std::string name = util::read_file(name_path);
-    if (name.find(dcfg.sensor_name) == 0) {
-      sensor_fd = open(util::string_format("/dev/v4l-subdev%d", i).c_str(), O_RDWR);
-      break;
-    }
-  }
+  if (dcfg.sensor_subdev >= 0) sensor_fd = open(util::string_format("/dev/v4l-subdev%d", dcfg.sensor_subdev).c_str(), O_RDWR);
   if (sensor_fd < 0) {
     LOGE("cam %d: sensor subdev '%s' not found, disabling", cam_idx, dcfg.sensor_name);
     enabled = false;
@@ -1011,8 +901,7 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   req.memory = V4L2_MEMORY_DMABUF;
   int reqbufs_ret = ioctl(video_fd, VIDIOC_REQBUFS, &req);
   if (reqbufs_ret != 0) {
-    LOGE("cam %d: REQBUFS DMABUF failed, disabling camera instead of using V4L2 MMAP CPU-copy path: %d (%s)",
-         cam_idx, errno, strerror(errno));
+    LOGE("cam %d: REQBUFS DMABUF failed: %d (%s)", cam_idx, errno, strerror(errno));
     enabled = false;
     return;
   }
@@ -1030,9 +919,8 @@ void OneCamera::camera_open(VisionIpcServer *v) {
                                output_width, output_height,
                                vipc_yuv_size, vipc_stride, vipc_uv_offset);
 
-  LOG("cam %d: VIPC buffers created (%s, %ux%u, scale=%d, %u bytes, stride=%u; VFE stride=%u)",
-      cam_idx, "VFE PIX V4L2 DMABUF NV12",
-      output_width, output_height, output_scale, vipc_yuv_size, vipc_stride, stride);
+  LOG("cam %d: VIPC buffers created (VFE PIX V4L2 DMABUF NV12, %ux%u, scale=%d, %u bytes, stride=%u; VFE stride=%u)",
+      cam_idx, output_width, output_height, output_scale, vipc_yuv_size, vipc_stride, stride);
 }
 
 void OneCamera::queue_all_buffers() {
@@ -1148,10 +1036,6 @@ void OneCamera::camera_close() {
   }
 }
 
-struct Os04AeSample {
-  float grey_frac = 0.5f;
-};
-
 class CameraState : public AutoExposure {
 public:
   OneCamera camera;
@@ -1169,8 +1053,7 @@ public:
 
   void init(VisionIpcServer *v);
   void process_pix_frame(int buf_idx, uint64_t timestamp);
-  void set_camera_exposure(const Os04AeSample &ae_sample);
-  void set_exposure_rect();
+  void set_camera_exposure(float grey_frac);
 
 };
 
@@ -1190,19 +1073,11 @@ void CameraState::init(VisionIpcServer *v) {
   AutoExposure::init(camera.sensor.get(), camera.cc.camera_num, 200);
   camera.set_exposure(exposure_time, gain_idx, dc_gain_enabled);
 
-  set_exposure_rect();
-}
-
-void CameraState::set_exposure_rect() {
   const float fl_pix = camera.cc.focal_len / camera.sensor->pixel_size_mm / camera.sensor->out_scale;
   ae_xywh = get_exposure_rect(camera.cc.camera_num, fl_pix, camera.output_width, camera.output_height);
 }
 
-static Os04AeSample calculate_os04_ae_sample_nv12(const uint8_t *base, int stride, Rect ae_xywh,
-                                                   int x_skip, int y_skip) {
-  Os04AeSample ret;
-  if (base == nullptr || stride <= 0) return ret;
-
+static float calculate_os04_grey_fraction(const uint8_t *base, int stride, Rect ae_xywh, int x_skip, int y_skip) {
   int lum_med;
   uint32_t lum_binning[256] = {0};
 
@@ -1215,7 +1090,7 @@ static Os04AeSample calculate_os04_ae_sample_nv12(const uint8_t *base, int strid
       lum_total += 1;
     }
   }
-  if (lum_total == 0) return ret;
+  if (lum_total == 0) return 0.5f;
 
   unsigned int lum_cur = 0;
   for (lum_med = 255; lum_med >= 0; lum_med--) {
@@ -1223,15 +1098,14 @@ static Os04AeSample calculate_os04_ae_sample_nv12(const uint8_t *base, int strid
     if (lum_cur >= lum_total / 2) break;
   }
 
-  ret.grey_frac = lum_med / 256.0f;
-  return ret;
+  return lum_med / 256.0f;
 }
 
-void CameraState::set_camera_exposure(const Os04AeSample &ae_sample) {
+void CameraState::set_camera_exposure(float grey_frac) {
   if (!camera.enabled) return;
   const int old_exp_t = exposure_time;
   const int old_gain_idx = gain_idx;
-  update(std::max(ae_sample.grey_frac, 1.0f / 256.0f), frame_id);
+  update(std::max(grey_frac, 1.0f / 256.0f), frame_id);
   if (exposure_time != old_exp_t || gain_idx != old_gain_idx) {
     camera.set_exposure(exposure_time, gain_idx, dc_gain_enabled);
   }
@@ -1245,24 +1119,21 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp) {
 
   VisionBuf *capture = &camera.vfe_buffers[buf_idx];
   VisionBuf *vb = camera.vipc_server->get_buffer(camera.stream_type, buf_idx);
-  if (capture != nullptr && vb != nullptr) {
-    capture->sync(VISIONBUF_SYNC_FROM_DEVICE);
-    const uint8_t *nv12 = (const uint8_t *)capture->addr;
-    set_camera_exposure(calculate_os04_ae_sample_nv12(nv12, camera.stride, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4));
-    if (!publish) return;
-
-    uint8_t *published = (uint8_t *)vb->addr;
-    for (uint32_t y = 0; y < camera.output_height; y++) {
-      memcpy(published + y * camera.vipc_stride, nv12 + y * camera.stride, camera.output_width);
-    }
-    for (uint32_t y = 0; y < camera.output_height / 2; y++) {
-      memcpy(published + camera.vipc_uv_offset + y * camera.vipc_stride,
-             nv12 + camera.uv_offset + y * camera.stride, camera.output_width);
-    }
-    vb->sync(VISIONBUF_SYNC_TO_DEVICE);
-  }
-
+  capture->sync(VISIONBUF_SYNC_FROM_DEVICE);
+  const uint8_t *nv12 = (const uint8_t *)capture->addr;
+  set_camera_exposure(calculate_os04_grey_fraction(nv12, camera.stride, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4));
   if (!publish) return;
+
+  uint8_t *published = (uint8_t *)vb->addr;
+  for (uint32_t y = 0; y < camera.output_height; y++) {
+    memcpy(published + y * camera.vipc_stride, nv12 + y * camera.stride, camera.output_width);
+  }
+  for (uint32_t y = 0; y < camera.output_height / 2; y++) {
+    memcpy(published + camera.vipc_uv_offset + y * camera.vipc_stride,
+           nv12 + camera.uv_offset + y * camera.stride, camera.output_width);
+  }
+  vb->sync(VISIONBUF_SYNC_TO_DEVICE);
+
   VisionIpcBufExtra extra = {frame_id, timestamp, timestamp_eof};
   vb->set_frame_id(frame_id);
   camera.vipc_server->send(vb, &extra, false);
@@ -1285,7 +1156,7 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp) {
 }
 
 void camerad_thread() {
-  LOG("-- v0 camerad starting (VFE PIX DMABUF required; no runtime RDI/MMAP CPU fallback)");
+  LOG("-- v0 camerad starting");
 
   VisionIpcServer v("camerad");
 
@@ -1360,11 +1231,9 @@ void camerad_thread() {
     }
     LOG("frame clock lock enabled for road, wide%s", driver_cam != nullptr ? " and driver" : "");
   }
-  int64_t driver_phase[40] = {};
-  int driver_phase_n = 0, driver_held = 0;
+  int driver_held = 0;
   bool pair_started = false;
   uint32_t pair_first_id = 0;
-  bool driver_reported = false;
 
   // Rebuild the complete media and VisionIPC graph when an expected camera
   // stops producing frames. VisionIPC streams cannot be recreated safely in
@@ -1452,21 +1321,6 @@ void camerad_thread() {
             cam->publish = true;
             if (ready) LOG("frame clock: driver camera locked; publishing from frame %u", cam->frame_id + 1);
             else LOGE("frame clock: driver camera not locked, phase %.3f ms; publishing", phase / 1e6);
-          }
-        }
-        if (sync.clock.started()) {
-          // Report the phase once and when it moves.
-          driver_phase[driver_phase_n++] = phase;
-          if (driver_phase_n == 40) {
-            driver_phase_n = 0;
-            std::nth_element(driver_phase, driver_phase + 8, driver_phase + 40);
-            const int64_t m = driver_phase[8];
-            if (!driver_reported || std::llabs(m) > 500000) {
-              cloudlog_rl(4, 60000, std::llabs(m) > 500000 ? CLOUDLOG_WARNING : CLOUDLOG_INFO,
-                          "frame clock: driver camera %.3f ms from the tick plus half a period", m / 1e6);
-              driver_reported = true;
-            }
-            LOGD("frame clock: driver phase %.3f ms", m / 1e6);
           }
         }
       }

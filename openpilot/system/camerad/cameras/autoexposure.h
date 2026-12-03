@@ -15,7 +15,6 @@ public:
   bool dc_gain_enabled = false;
   int dc_gain_weight = 0;
   int gain_idx = 0;
-  float analog_gain_frac = 0;
   float cur_ev[3] = {};
   float best_ev_score = 0;
   int new_exp_g = 0;
@@ -23,7 +22,7 @@ public:
   float measured_grey_fraction = 0;
   float target_grey_fraction = 0.125;
 
-  void init(const SensorInfo *s, int camera, int initial_exposure = 5) {
+  void init(const SensorInfo *s, int camera, int initial_exposure) {
     sensor = s;
     camera_num = camera;
     exposure_time = initial_exposure;
@@ -36,7 +35,7 @@ public:
     return (1 + dc_gain_weight * (sensor->dc_gain_factor-1) / sensor->dc_gain_max_weight);
   }
 
-  void update(float grey_frac, uint32_t frame_id, int override_gain = -1, int override_time = -1);
+  void update(float grey_frac, uint32_t frame_id);
 
 private:
   const SensorInfo *sensor = nullptr;
@@ -53,7 +52,7 @@ inline void AutoExposure::update_exposure_score(float desired_ev, int exp_t, int
   }
 }
 
-inline void AutoExposure::update(float grey_frac, uint32_t frame_id, int override_gain, int override_time) {
+inline void AutoExposure::update(float grey_frac, uint32_t frame_id) {
   std::vector<double> target_grey_minimums = {0.1, 0.1, 0.125}; // wide, road, driver
 
   const float dt = 0.05;
@@ -98,41 +97,31 @@ inline void AutoExposure::update(float grey_frac, uint32_t frame_id, int overrid
   if (enable_dc_gain && dc_gain_weight < sensor->dc_gain_max_weight) {dc_gain_weight += 1;}
   if (!enable_dc_gain && dc_gain_weight > sensor->dc_gain_min_weight) {dc_gain_weight -= 1;}
 
-  if (override_gain >= 0 && override_time >= 0) {
-    gain_idx = override_gain;
-    exposure_time = override_time;
+  // Simple brute force optimizer to choose sensor parameters to reach desired EV
+  int min_g = std::max(gain_idx - 1, sensor->analog_gain_min_idx);
+  int max_g = std::min(gain_idx + 1, sensor->analog_gain_max_idx);
+  for (int g = min_g; g <= max_g; g++) {
+    float gain = sensor->sensor_analog_gains[g] * get_gain_factor();
 
-    new_exp_g = gain_idx;
-    new_exp_t = exposure_time;
-    enable_dc_gain = false;
-  } else {
-    // Simple brute force optimizer to choose sensor parameters to reach desired EV
-    int min_g = std::max(gain_idx - 1, sensor->analog_gain_min_idx);
-    int max_g = std::min(gain_idx + 1, sensor->analog_gain_max_idx);
-    for (int g = min_g; g <= max_g; g++) {
-      float gain = sensor->sensor_analog_gains[g] * get_gain_factor();
+    // Compute optimal time for given gain
+    int t = std::clamp(int(std::round(desired_ev / gain)), sensor->exposure_time_min, sensor->exposure_time_max);
 
-      // Compute optimal time for given gain
-      int t = std::clamp(int(std::round(desired_ev / gain)), sensor->exposure_time_min, sensor->exposure_time_max);
-
-      // Only go below recommended gain when absolutely necessary to not overexpose
-      if (g < sensor->analog_gain_rec_idx && t > 20 && g < gain_idx) {
-        continue;
-      }
-
-      update_exposure_score(desired_ev, t, g, gain);
+    // Only go below recommended gain when absolutely necessary to not overexpose
+    if (g < sensor->analog_gain_rec_idx && t > 20 && g < gain_idx) {
+      continue;
     }
+
+    update_exposure_score(desired_ev, t, g, gain);
   }
 
   measured_grey_fraction = grey_frac;
   target_grey_fraction = target_grey;
 
-  analog_gain_frac = sensor->sensor_analog_gains[new_exp_g];
   gain_idx = new_exp_g;
   exposure_time = new_exp_t;
   dc_gain_enabled = enable_dc_gain;
 
-  float gain = analog_gain_frac * get_gain_factor();
+  const float gain = sensor->sensor_analog_gains[new_exp_g] * get_gain_factor();
   cur_ev[frame_id % 3] = exposure_time * gain;
 
 }
