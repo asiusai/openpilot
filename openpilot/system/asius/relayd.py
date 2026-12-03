@@ -28,9 +28,28 @@ def wall_time() -> float:
   return time.time()  # noqa: TID251
 
 
-def load_authorized_apps() -> dict[str, dict[str, str | int]]:
+# The relay room checks the authorized apps at each message, up to 100 times a second.
+# Validate a stored value once; key validation (base58 and ML-KEM) cost relayd 10 % of a small core.
+_authorized_cache: tuple[tuple[int, int, int] | None, dict[str, dict[str, str | int]]] | None = None
+
+
+def authorized_apps_version(params: Params) -> tuple[int, int, int] | None:
+  """Params replaces the file on each write: a new inode and change time."""
   try:
-    raw_apps = Params().get(APP_AUTHORIZED_KEYS_PARAM) or {}
+    stat = os.stat(params.get_param_path(APP_AUTHORIZED_KEYS_PARAM))
+    return stat.st_ino, stat.st_ctime_ns, stat.st_size
+  except FileNotFoundError:
+    return None
+
+
+def load_authorized_apps() -> dict[str, dict[str, str | int]]:
+  global _authorized_cache
+  try:
+    params = Params()
+    version = authorized_apps_version(params)
+    if _authorized_cache is not None and _authorized_cache[0] == version:
+      return {key: dict(record) for key, record in _authorized_cache[1].items()}
+    raw_apps = params.get(APP_AUTHORIZED_KEYS_PARAM) or {}
     apps = {}
     for public_key, app in raw_apps.items():
       if not is_identity(public_key):
@@ -45,7 +64,8 @@ def load_authorized_apps() -> dict[str, dict[str, str | int]]:
         if isinstance(app.get("createdAt"), (int, float)):
           record["createdAt"] = int(app["createdAt"])
       apps[public_key] = record
-    return apps
+    _authorized_cache = (version, apps)
+    return {key: dict(record) for key, record in apps.items()}
   except Exception:
     return {}
 
