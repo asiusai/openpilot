@@ -69,11 +69,7 @@ def fw_set(car_fw) -> set[tuple]:
 
 @contextmanager
 def fingerprint_steps(skip_vin: bool, can_result: tuple | None = None):
-  """Change two steps of the opendbc fingerprint and record the CAN survey.
-
-  skip_vin: no VIN query. Some cars never answer it: three tries cost 2.5 s at each start.
-  can_result: (platform, fingerprint) of the last car in place of the 2 s CAN message survey.
-  """
+  """Optionally skip the VIN query (skip_vin) and replace the 2 s CAN survey (can_result); record the survey."""
   record: dict = {}
   get_vin, can_fingerprint = car_helpers.get_vin, car_helpers.can_fingerprint
 
@@ -108,19 +104,8 @@ def save_fingerprint(params: Params, platform: str, fingerprint: dict[int, dict[
   params.put("CarFingerprintPersistent", {"platform": platform, "fingerprint": saved})
 
 
-def save_can_result(params: Params, record: dict, platform: str) -> None:
-  if 'can' in record:
-    save_fingerprint(params, platform, record['can'][1])
-
-
 class SavedFingerprintCheck:
-  """Check the saved CAN list of a known car against the first 2 s of live CAN.
-
-  A car software update can change the CAN messages without a firmware change of the
-  queried ECUs: on a Tesla, the 3-bit steering messages decide dashcamOnly. When the live
-  messages give other car parameters, save them and request an onroad cycle: card then
-  starts again with the live list.
-  """
+  """Compare a known car's saved CAN list with the first 2 s of live CAN: a car software update can change it."""
   PACKETS = 200  # can_fingerprint's limit: about 2 s at 100 Hz
 
   def __init__(self, platform: str, saved: dict[int, dict[int, int]], car_fw, alpha_long_allowed: bool, is_release: bool):
@@ -147,12 +132,7 @@ class SavedFingerprintCheck:
 
 def get_known_car(params: Params, can_callbacks, obd_callback, alpha_long_allowed: bool, is_release: bool,
                   previous) -> tuple[CarInterfaceBase, SavedFingerprintCheck | None] | None:
-  """The last car gave no VIN: identify the car by its firmware only, and reuse its CAN messages.
-
-  The result counts only when the firmware equals that of the last car. Then the earlier
-  fingerprint also ran without a VIN, from the same firmware and CAN messages. Otherwise
-  return None: the caller runs the full query, VIN and CAN survey included.
-  """
+  """Identify a known car without VIN by firmware and its saved CAN list; None means run the full fingerprint."""
   if previous is None or previous.brand == "mock" or previous.carVin != VIN_UNKNOWN or len(previous.carFw) == 0:
     return None
   can_result = saved_can_result(params, previous.carFingerprint)
@@ -162,7 +142,8 @@ def get_known_car(params: Params, can_callbacks, obd_callback, alpha_long_allowe
     cloudlog.warning("firmware differs from the last car: run the full fingerprint")
     return None
   cloudlog.warning(f"known car without VIN, saved CAN messages: {can_result is not None}")
-  save_can_result(params, record, CI.CP.carFingerprint)
+  if 'can' in record:
+    save_fingerprint(params, CI.CP.carFingerprint, record['can'][1])
   if can_result is None:
     return CI, None
   return CI, SavedFingerprintCheck(can_result[0], can_result[1], CI.CP.carFw, alpha_long_allowed, is_release)
@@ -221,7 +202,8 @@ class Car:
       else:
         with fingerprint_steps(skip_vin=False) as record:
           CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
-        save_can_result(self.params, record, CI.CP.carFingerprint)
+        if 'can' in record:
+          save_fingerprint(self.params, CI.CP.carFingerprint, record['can'][1])
       self.CI = CI
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
