@@ -10,7 +10,7 @@ from openpilot.system.asius.pairing_confirmation import read_confirmation
 from openpilot.system.asius.live_lighting import MAX_LED, read_state as live_lighting_state
 
 from openpilot.selfdrive.v0.led_patterns import (BOOT_BRIGHTNESS, MIN_AUTO_BRIGHTNESS, MAX_AUTO_BRIGHTNESS, ORANGE_RGB,
-                                                STARTUP_PERIOD, calibration_channels, camera_channels, startup_channels)
+                                                calibration_channels, camera_channels)
 
 STARTUP_GRACE = 30.
 OFFROAD_SLEEP_TIMEOUT = 30.
@@ -462,12 +462,30 @@ def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool
     return camera_channels([rgb] * 8)
   if state == ORANGE:
     return calibration_channels(sm['extrinsicsCalibration'].calPerc, brightness)
-  # Continue the kernel comet for one cycle while userspace starts. Driving
-  # statuses and Bluetooth pairing take priority immediately.
-  if (now - STARTED_AT < STARTUP_PERIOD and state == BLUE and
-      (not sm.seen['deviceState'] or not sm.alive['deviceState'] or not sm['deviceState'].started)):
-    return startup_channels(now)
   return None
+
+
+def openpilot_ready(sm) -> bool:
+  """True when openpilot can show a real state. Until then the OS boot comet stays on the LEDs.
+
+  Offroad: fresh device and Panda states. Onroad: also the first selfdrive state, after initialization.
+  """
+  if not sm.seen['deviceState'] or not sm.alive['deviceState'] or not sm.valid['deviceState']:
+    return False
+  if not sm.seen['pandaStates'] or not sm.alive['pandaStates']:
+    return False
+  if sm['deviceState'].started:
+    return selfdrive_state_available(sm) and not driving_initializing(sm)
+  return True
+
+
+def take_over_leds(sm, now: float, pairing: bool, manual: bool) -> bool:
+  """Openpilot takes the LEDs from the OS boot comet once, and keeps them.
+
+  Pairing, manual Live lighting, and faults take over at once. After the startup grace
+  openpilot takes over in all cases, so a missing Panda shows red.
+  """
+  return pairing or manual or openpilot_ready(sm) or persistent_error(sm) or now - STARTED_AT >= STARTUP_GRACE
 
 
 def live_led_channels(sm, request: dict, limit: int = MAX_LED) -> dict[int, list[float]] | None:
@@ -532,6 +550,7 @@ def main() -> None:
   sleep = OffroadLedSleep()
   # Evdev gives each reader its own queue; buttond still handles Bluetooth actions.
   button = DeviceButtons()
+  taken_over = False
 
   while not done:
     sm.update(0)
@@ -542,8 +561,15 @@ def main() -> None:
       live_request = live_lighting_state()
       next_live_read = time.monotonic() + .1
     limit = led_brightness_limit(sm)
-    brightness = min(limit, BOOT_BRIGHTNESS if time.monotonic() - STARTED_AT < STARTUP_PERIOD else camera_led_brightness(sm))
+    brightness = min(limit, camera_led_brightness(sm))
     pairing_channels = pairing_led_channels(brightness)
+    if not taken_over:
+      manual = live_led_channels(sm, live_request, limit) is not None
+      taken_over = take_over_leds(sm, now, pairing_channels is not None, manual)
+      if not taken_over:
+        # The kernel trigger animates the LEDs. Any write here would stop it.
+        rk.keep_time()
+        continue
     if pairing_channels is not None:
       led.set_channels(pairing_channels)
     else:
