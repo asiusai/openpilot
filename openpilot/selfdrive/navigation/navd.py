@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import os
 import time
 
 import numpy as np
@@ -59,10 +58,6 @@ class RouteEngine:
 
     self.recompute_hold = 0
     self.reroute_counter = 0
-
-    self.mapbox_token = os.environ.get("MAPBOX_TOKEN")
-    # Without a token, request_json sends the relative path through the selected Asius API.
-    self.mapbox_host = "https://api.mapbox.com" if self.mapbox_token is not None else ""
 
   def update_position(self):
     self.started = bool(self.sm.valid["deviceState"] and self.sm.alive["deviceState"] and self.sm["deviceState"].started)
@@ -145,32 +140,19 @@ class RouteEngine:
       lang = lang.replace('main_', '')
 
     params = {
-      'access_token': self.mapbox_token,
       'geometries': 'geojson',
       'overview': 'full',
       'steps': 'true',
       'banner_instructions': 'true',
       'alternatives': 'false',
-      'annotations': 'maxspeed',
       'language': lang,
     }
     if self.last_bearing is not None:
       params['bearings'] = f"{(self.last_bearing + 360) % 360:.0f},90;"
 
     coords_str = ';'.join(f'{lon},{lat}' for lon, lat in (self.last_position, destination))
-    url = self.mapbox_host + '/directions/v5/mapbox/driving-traffic/' + coords_str
-    headers = {}
-    if self.mapbox_token is None:
-      params.pop('access_token')
-      # The Asius proxy adds maxspeed annotations and rejects unknown parameters.
-      params.pop('annotations')
     try:
-      if self.mapbox_token is None:
-        r = request_json(url, params, params=self.params, destination=request)
-      else:
-        resp = requests.get(url, params=params, headers=headers, timeout=10)
-        resp.raise_for_status()
-        r = resp.json()
+      r = request_json('/directions/v5/mapbox/driving-traffic/' + coords_str, params, params=self.params, destination=request)
 
       if self.params.get("NavDestination") != request:
         return

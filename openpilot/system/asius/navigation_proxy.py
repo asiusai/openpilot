@@ -1,6 +1,6 @@
 """Device-initiated navigation HTTP fallback through an authorized app.
 
-Only search and directions use this queue. Map tiles keep their direct HTTP path.
+Only search and directions use this queue. MapboxTiles fetches tiles directly with a device proof.
 The RAM-backed database joins navd, relayd and bluetoothd without a new daemon.
 """
 import base64
@@ -11,6 +11,8 @@ import secrets
 import sqlite3
 import time
 import zlib
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,7 +21,8 @@ import requests
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
-from openpilot.system.asius.navigation_api import NavigationApi
+from openpilot.system.asius.identity import get_device_identity
+from openpilot.system.asius.relayd import sign_jwt
 from openpilot.system.asius.service_hosts import api_origin
 from openpilot.system.asius.navigation_route import CHUNK_BYTES, MAX_ROUTE_BYTES
 
@@ -29,6 +32,11 @@ REQUEST_SECONDS = 90
 LEASE_SECONDS = 25
 MAX_PENDING = 4
 REQUEST_PATH = re.compile(r"/(?:search/searchbox/v1/(?:suggest|retrieve/[a-zA-Z0-9._%=-]{1,512})|directions/v5/mapbox/driving-traffic/[-0-9.,;]+)")
+
+
+def navigation_token(path):
+  return sign_jwt({'type': 'navigation', 'aud': 'asius-navigation', 'identity': get_device_identity(),
+                   'method': 'GET', 'path': path}, expiry_seconds=60)
 
 
 class NavigationRequests:
@@ -110,7 +118,7 @@ class NavigationRequests:
                  (peer, lease, time.monotonic() + LEASE_SECONDS, b"", requestId))
       # Sign at claim time so direct HTTP timeouts cannot expire the app's proof.
       return {"accepted": True, "lease": lease, "path": row["path"],
-              "authorization": f"Bearer {NavigationApi().get_token(row['path'])}"}
+              "authorization": f"Bearer {navigation_token(row['path'])}"}
 
   def write(self, peer, requestId, lease, status, total, digest, offset, chunk):
     if (type(status) is not int or status not in range(200, 600) or type(total) is not int or not 1 <= total <= MAX_ROUTE_BYTES or
@@ -156,7 +164,7 @@ def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_RO
   if len(forwarded) > 4096:
     raise ValueError("Navigation request is too large")
   try:
-    response = requests.get(url, headers={"Authorization": f"Bearer {NavigationApi().get_token(forwarded)}"}, timeout=(2, 8))
+    response = requests.get(url, headers={"Authorization": f"Bearer {navigation_token(forwarded)}"}, timeout=(2, 8))
     response.raise_for_status()
     if len(response.content) > max_bytes:
       raise ValueError("Navigation response is too large") from None
@@ -167,3 +175,57 @@ def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_RO
     if len(json.dumps(result).encode()) > max_bytes:
       raise ValueError("Navigation response is too large") from None
     return result
+  except requests.RequestException:
+    raise ValueError("Navigation service unavailable. Try again shortly.") from None
+
+
+class MapboxTiles:
+  min_zoom = 0
+  max_zoom = 16
+
+  def __init__(self):
+    self.cache = OrderedDict()
+    self.pending = {}
+    self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='mapbox')
+
+  def _fetch(self, key):
+    z, x, y = key
+    try:
+      path = f'/v1/nav/maps/v4/mapbox.mapbox-streets-v8/{z}/{x}/{y}.vector.pbf'
+      response = requests.get(api_origin() + path,
+                              headers={'Authorization': f'Bearer {navigation_token(path)}'}, timeout=10)
+      response.raise_for_status()
+      if len(response.content) > 4 * 1024 * 1024:
+        raise OSError('Oversized map tile')
+      return response.content
+    except requests.RequestException:
+      # A requests exception can contain the token-bearing URL.
+      raise OSError('Unable to fetch Mapbox tiles') from None
+
+  def get(self, z: int, x: int, y: int) -> bytes:
+    key = (z, x, y)
+    if key in self.cache:
+      self.cache.move_to_end(key)
+      return self.cache[key]
+    future = self.pending.pop(key, None)
+    data = future.result() if future else self._fetch(key)
+    self.cache[key] = data
+    while len(self.cache) > 128:
+      self.cache.popitem(last=False)
+    return data
+
+  def prefetch(self, tiles):
+    # Bound lookahead instead of downloading every tile of a long route.
+    # The renderer loads visible tiles on demand. No persistent Mapbox cache.
+    return
+
+  def prefetch_view(self, zoom: int, tiles):
+    for x, y in tiles:
+      key = (zoom, x, y)
+      if key not in self.cache and key not in self.pending and len(self.pending) < 16:
+        self.pending[key] = self.pool.submit(self._fetch, key)
+
+  def close(self):
+    self.pool.shutdown(wait=False, cancel_futures=True)
+    self.cache.clear()
+    self.pending.clear()

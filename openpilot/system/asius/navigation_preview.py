@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from openpilot.common.params import Params
+from openpilot.system.asius.navigation_proxy import request_json
 from openpilot.system.asius.navigation_route import MAX_ROUTE_BYTES, RouteStore, route_chunk, validate_chunk_request, write_bytes
 
 PREVIEW_SECONDS = 300
@@ -103,7 +104,7 @@ class PreviewStore:
 
 
 def previewNavigation(latitude, longitude, name, address):
-  from openpilot.system.asius.navigation import destination, navigation_request
+  from openpilot.system.asius.navigation import destination
   place = destination(latitude, longitude, name, address)
   store = PreviewStore(Params())
   origin = store.routes.position()
@@ -111,9 +112,9 @@ def previewNavigation(latitude, longitude, name, address):
     raise ValueError("Waiting for device GPS. Try again when a position is available.")
   language = (store.routes.params.get("LanguageSetting") or "en").replace("main_", "")
   coordinates = f'{origin[0]},{origin[1]};{place["longitude"]},{place["latitude"]}'
-  result = navigation_request(f"directions/v5/mapbox/driving-traffic/{coordinates}", {
+  result = request_json(f"/directions/v5/mapbox/driving-traffic/{coordinates}", {
     "geometries": "geojson", "overview": "full", "steps": "true", "banner_instructions": "true", "alternatives": "true", "language": language,
-  }, max_bytes=MAX_ROUTE_BYTES)
+  })
   return store.save(place, origin, result.get("routes", []))
 
 
