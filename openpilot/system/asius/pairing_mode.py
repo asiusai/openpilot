@@ -12,17 +12,15 @@ PAIRING_MODE_SECONDS = 120
 BLUETOOTH_PAIRING_UNTIL_PARAM = "BluetoothPairingUntil"
 
 
-def enable_pairing_mode(duration_seconds: int = PAIRING_MODE_SECONDS) -> int:
+def enable_pairing_mode() -> None:
   try:
     require_ignition_off()
   except PermissionError:
     if ignition_state() is True:
       announce('ignition_on')
     raise
-  pairing_until = int(time.monotonic()) + duration_seconds
-  Params().put(BLUETOOTH_PAIRING_UNTIL_PARAM, pairing_until, block=True)
+  Params().put(BLUETOOTH_PAIRING_UNTIL_PARAM, int(time.monotonic()) + PAIRING_MODE_SECONDS, block=True)
   announce('started')
-  return pairing_until
 
 
 def disable_pairing_mode(completed: bool = False) -> None:

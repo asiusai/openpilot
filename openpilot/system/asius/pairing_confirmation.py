@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from openpilot.common.swaglog import cloudlog
+from openpilot.common.utils import atomic_write
 
 RUNTIME = Path('/dev/shm/asius-pairing')
 CONFIRM_SECONDS = 30.
@@ -25,11 +26,8 @@ def announce(outcome: str, root: Path = RUNTIME, now: float | None = None) -> No
     raise ValueError('Invalid pairing announcement')
   now = time.monotonic() if now is None else now
   root.mkdir(mode=0o700, parents=True, exist_ok=True)
-  path = root / 'speech.tmp'
-  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-  with os.fdopen(fd, 'w') as output:
+  with atomic_write(str(root / 'speech.json'), overwrite=True) as output:
     json.dump({'id': secrets.token_hex(16), 'outcome': outcome, 'created': now, 'expires': now + 8.}, output)
-  os.replace(path, root / 'speech.json')
 
 
 def read_announcement(root: Path = RUNTIME, now: float | None = None) -> dict | None:
@@ -98,11 +96,8 @@ class Confirmation:
     if value is None:
       path.unlink(missing_ok=True)
       return
-    temporary = self.root / 'status.tmp'
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as f:
+    with atomic_write(str(path), overwrite=True) as f:
       json.dump(value, f, separators=(',', ':'))
-    os.replace(temporary, path)
 
   async def request(self, device: str, passkey: int) -> None:
     self.expire()
@@ -223,27 +218,3 @@ class Confirmation:
       self.cancel()
       sock.close()
       path.unlink(missing_ok=True)
-
-
-def main() -> None:
-  """Exercise the physical input path from a local maintenance shell."""
-  import argparse
-
-  parser = argparse.ArgumentParser(description='Simulate a pairing button event through the private local socket.')
-  parser.add_argument('action', choices=('press', 'hold', 'status'))
-  action = parser.parse_args().action
-  if action == 'status':
-    pending = read_confirmation()
-    print(json.dumps({'pending': pending is not None,
-                      'secondsRemaining': max(0, math.ceil(pending['expires'] - time.monotonic())) if pending else 0}))
-    return
-  started = time.monotonic()
-  if action == 'hold':
-    time.sleep(3.1)
-  if not send_button(action, started):
-    raise SystemExit('Bluetooth button service is unavailable')
-  print('Button event delivered')
-
-
-if __name__ == '__main__':
-  main()

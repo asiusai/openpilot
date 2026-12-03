@@ -12,7 +12,7 @@ from openpilot.common.version import get_build_metadata
 ATHENA_MGR_PID_PARAM = "AthenadPid"
 
 
-def manage(module: str, process_name: str, pid_param: str) -> None:
+def main(module: str = "openpilot.system.athena.athenad", process_name: str = "athenad", pid_param: str = ATHENA_MGR_PID_PARAM) -> None:
   params = Params()
   dongle_id = params.get("DongleId")
   build_metadata = get_build_metadata()
@@ -37,10 +37,6 @@ def manage(module: str, process_name: str, pid_param: str) -> None:
     cloudlog.exception(f"manage_{process_name}.exception")
   finally:
     params.remove(pid_param)
-
-
-def main():
-  manage("openpilot.system.athena.athenad", "athenad", ATHENA_MGR_PID_PARAM)
 
 
 if __name__ == '__main__':
