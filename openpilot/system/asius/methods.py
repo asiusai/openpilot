@@ -887,10 +887,11 @@ def prepareLive(phoneOnline: bool = True) -> dict:
 
 
 @dispatcher.add_method(sdp=regex(r'[\x20-\x7e\r\n]*'), cameras=list_of(one_of("road", "wideRoad", "driver")),
-                       bridge_services_out=list_of(one_of(*messaging.SERVICE_LIST)), enabled=boolean, inCar=boolean)
-def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True, inCar: bool = False) -> dict:
+                       bridge_services_out=list_of(one_of(*messaging.SERVICE_LIST)), enabled=boolean, inCar=boolean, privateLive=one_of("h264", "jpeg"))
+def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
+                inCar: bool = False, privateLive: str | None = None) -> dict:
   from openpilot.system.asius.streaming import start_stream
-  return start_stream(sdp, cameras, bridge_services_out, enabled, inCar)
+  return start_stream(sdp, cameras, bridge_services_out, enabled, inCar, privateLive)
 
 
 @dispatcher.add_method
