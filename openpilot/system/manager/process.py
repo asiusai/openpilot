@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import importlib
 import os
 import signal
@@ -10,9 +12,13 @@ from multiprocessing import Process
 from setproctitle import setproctitle
 
 from openpilot.cereal import log
-from opendbc.car.structs import car
 from openpilot.common.basedir import BASEDIR
+from typing import TYPE_CHECKING
 from openpilot.common.params import Params
+
+if TYPE_CHECKING:
+  # opendbc.car loads numpy: 0.3 s of each manager start on a big core.
+  from opendbc.car.structs import car
 from openpilot.common.swaglog import cloudlog
 
 
