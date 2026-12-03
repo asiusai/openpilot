@@ -516,7 +516,7 @@ def main() -> None:
 
   global Ratekeeper, log, messaging, pairing_mode_active
   from openpilot.common.realtime import Ratekeeper as OpenpilotRatekeeper
-  from openpilot.system.asius.bluetoothd import pairing_mode_active as app_pairing_mode_active
+  from openpilot.system.asius.pairing_mode import pairing_mode_active as app_pairing_mode_active
   from openpilot.system.asius.onboarding import onboarding_status
   from openpilot.common.params import Params
   params = Params()
