@@ -839,6 +839,39 @@ def setUpdateBranch(branch: str) -> dict[str, int | str]:
   return checkSoftwareUpdate()
 
 
+def factory_reset(sender: str) -> dict[str, int]:
+  import fcntl
+  import os
+  from tempfile import TemporaryDirectory
+
+  require_ignition_off()
+  restore = Path("/run/vamos/lower/usr/lib/vamos/reset_checkout.py")
+  if not restore.is_file() or not Path("/data").is_mount():
+    raise RuntimeError("Update VamOS before requesting a factory reset")
+  if Path("/run/vamos-trial-boot").exists():
+    raise RuntimeError("Wait for the VamOS update to finish before resetting")
+  # Serialize requests from both transports. A reboot after the rename must
+  # finish the erase even if power is lost before the manager gets DoReboot.
+  with open("/data/.factory-reset.lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    marker = Path("/data/__system_reset__")
+    if marker.is_file():
+      raise RuntimeError("Another reset is already pending")
+    if not marker.exists():
+      with TemporaryDirectory(dir="/data/tmp", prefix="factory-reset.") as stage:
+        result = subprocess.run(["python3", "-I", str(restore), "/data/openpilot", f"{stage}/openpilot"])
+        if result.returncode:
+          raise RuntimeError("Could not prepare factory software. Check free space and the local master checkout.")
+        os.sync()
+        require_ignition_off()
+        if sender not in load_authorized_apps():
+          raise PermissionError("App access was removed")
+        Path(stage).rename(marker)
+        os.sync()
+    Params().put_bool("DoReboot", True, block=True)
+  return {"success": 1}
+
+
 @dispatcher.add_method
 def installSoftwareUpdate() -> dict[str, int]:
   require_ignition_off()
@@ -1049,6 +1082,7 @@ clock_challenges = ClockChallenges()
 def dispatcher_for_peer(sender: str):
   from openpilot.system.asius.live_lighting import methods as lighting_methods
   return dispatcher | lighting_methods(sender) | NavigationRequests().methods(sender) | {
+    "factoryReset": lambda: factory_reset(sender),
     "writeParamValue": lambda **kwargs: parameter_editor.write(sender, **kwargs),
     "getTimeChallenge": lambda: clock_challenges.challenge(sender),
     "syncTime": lambda challenge, unixTimeMs: clock_challenges.sync(sender, challenge, unixTimeMs),
@@ -1062,7 +1096,7 @@ def handle_rpc(sender: str, body: dict, connection: str, sid: str) -> None:
   room = relay_room
   if room is None:
     return
-  if body.get("method") not in BLOCKING_METHODS and body.get("method") != "prepareLive":
+  if body.get("method") not in BLOCKING_METHODS and body.get("method") not in {"prepareLive", "factoryReset"}:
     room.send(connection, json.loads(handle(body, dispatcher_for_peer(sender))), sid)
     return
   # Network preparation and search can block. Keep the relay receiver free.
