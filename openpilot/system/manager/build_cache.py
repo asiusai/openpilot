@@ -7,7 +7,6 @@ import pickle
 import struct
 import subprocess
 import sys
-import tempfile
 
 VERSION = 1
 IGNORED_DIRS = {'.git', '__pycache__', '.cache'}
@@ -24,9 +23,6 @@ class BuildCache:
 
   def git(self, *args):
     return subprocess.check_output(['git', *args], cwd=self.root, stderr=subprocess.DEVNULL)
-
-  def clean_commit(self):
-    return self.status_commit(self.git(*STATUS))
 
   @staticmethod
   def status_commit(status):
@@ -99,7 +95,7 @@ class BuildCache:
       return False
 
   def source_state(self):
-    commit = self.clean_commit()
+    commit = self.status_commit(self.git(*STATUS))
     if commit is None:
       return None
     digest = hashlib.sha256()
@@ -119,12 +115,12 @@ class BuildCache:
   def save(self, initial):
     if initial is None:
       return
-    temporary = None
     try:
       if self.source_state() != initial:
         return
       # Use SCons' own signature database to include dependencies outside this checkout.
       # Loading it is needed only after a successful full check, never on the fast path.
+      from openpilot.common.utils import atomic_write
       import SCons.dblite
       import sysconfig
       database = SCons.dblite.open(str(self.root / '.sconsign'), 'r')
@@ -142,14 +138,9 @@ class BuildCache:
       external = sorted(external)
       self.path.parent.mkdir(parents=True, exist_ok=True)
       record = {'context': self.context(), 'commit': initial[0], 'external': external, 'snapshot': self.snapshot(external)}
-      with tempfile.NamedTemporaryFile(mode='w', dir=self.path.parent, delete=False) as f:
-        temporary = f.name
+      with atomic_write(str(self.path), overwrite=True) as f:
         json.dump(record, f, separators=(',', ':'))
         f.flush()
         os.fsync(f.fileno())
-      os.replace(temporary, self.path)
     except (OSError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError, subprocess.CalledProcessError):
       pass  # Failure to record a build leaves normal SCons checking enabled.
-    finally:
-      if temporary is not None:
-        Path(temporary).unlink(missing_ok=True)
