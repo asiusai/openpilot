@@ -15,6 +15,7 @@ class StreamRequestBody:
   raw: bool = False  # bridge services as raw capnp bytes instead of JSON
   in_car: bool = False
   private_live: str | None = None
+  local_address: str | None = None  # the device hotspot address: answer there, without external ICE servers
 
 
 def post_stream_request(body: StreamRequestBody) -> dict:

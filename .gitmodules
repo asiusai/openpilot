@@ -16,7 +16,7 @@
   shallow = true
 [submodule "teleoprtc_repo"]
   path = teleoprtc_repo
-  url = ../../commaai/teleoprtc
+  url = ../../asiusai/teleoprtc.git
   shallow = true
 [submodule "tinygrad"]
   path = tinygrad_repo
