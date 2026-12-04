@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <vector>
 
 #include "common/util.h"
 #include "system/camerad/sensors/sensor.h"
@@ -16,9 +15,6 @@ public:
   int dc_gain_weight = 0;
   int gain_idx = 0;
   float cur_ev[3] = {};
-  float best_ev_score = 0;
-  int new_exp_g = 0;
-  int new_exp_t = 0;
   float measured_grey_fraction = 0;
   float target_grey_fraction = 0.125;
 
@@ -40,20 +36,10 @@ public:
 private:
   const SensorInfo *sensor = nullptr;
   int camera_num = 0;
-  void update_exposure_score(float desired_ev, int exp_t, int exp_g_idx, float exp_gain);
 };
 
-inline void AutoExposure::update_exposure_score(float desired_ev, int exp_t, int exp_g_idx, float exp_gain) {
-  float score = sensor->getExposureScore(desired_ev, exp_t, exp_g_idx, exp_gain, gain_idx);
-  if (score < best_ev_score) {
-    new_exp_t = exp_t;
-    new_exp_g = exp_g_idx;
-    best_ev_score = score;
-  }
-}
-
 inline void AutoExposure::update(float grey_frac, uint32_t frame_id) {
-  std::vector<double> target_grey_minimums = {0.1, 0.1, 0.125}; // wide, road, driver
+  constexpr double target_grey_minimums[] = {0.1, 0.1, 0.125}; // wide, road, driver
 
   const float dt = 0.05;
 
@@ -79,10 +65,6 @@ inline void AutoExposure::update(float grey_frac, uint32_t frame_id) {
   float k = (1.0 - k_ev) / 3.0;
   desired_ev = (k * cur_ev[0]) + (k * cur_ev[1]) + (k * cur_ev[2]) + (k_ev * desired_ev);
 
-  best_ev_score = 1e6;
-  new_exp_g = 0;
-  new_exp_t = 0;
-
   // Hysteresis around high conversion gain
   // We usually want this on since it results in lower noise, but turn off in very bright day scenes
   bool enable_dc_gain = dc_gain_enabled;
@@ -98,6 +80,8 @@ inline void AutoExposure::update(float grey_frac, uint32_t frame_id) {
   if (!enable_dc_gain && dc_gain_weight > sensor->dc_gain_min_weight) {dc_gain_weight -= 1;}
 
   // Simple brute force optimizer to choose sensor parameters to reach desired EV
+  float best_score = 1e6;
+  int best_gain = 0, best_time = 0;
   int min_g = std::max(gain_idx - 1, sensor->analog_gain_min_idx);
   int max_g = std::min(gain_idx + 1, sensor->analog_gain_max_idx);
   for (int g = min_g; g <= max_g; g++) {
@@ -111,46 +95,36 @@ inline void AutoExposure::update(float grey_frac, uint32_t frame_id) {
       continue;
     }
 
-    update_exposure_score(desired_ev, t, g, gain);
+    float score = sensor->getExposureScore(desired_ev, t, g, gain, gain_idx);
+    if (score < best_score) {
+      best_score = score;
+      best_gain = g;
+      best_time = t;
+    }
   }
 
   measured_grey_fraction = grey_frac;
   target_grey_fraction = target_grey;
 
-  gain_idx = new_exp_g;
-  exposure_time = new_exp_t;
+  gain_idx = best_gain;
+  exposure_time = best_time;
   dc_gain_enabled = enable_dc_gain;
 
-  const float gain = sensor->sensor_analog_gains[new_exp_g] * get_gain_factor();
+  const float gain = sensor->sensor_analog_gains[gain_idx] * get_gain_factor();
   cur_ev[frame_id % 3] = exposure_time * gain;
-
 }
 
 inline Rect get_exposure_rect(int camera_num, float fl_pix, int width, int height) {
-  // set areas for each camera, shouldn't be changed
-  std::vector<std::pair<Rect, float>> ae_targets = {
-    // (Rect, F)
-    std::make_pair((Rect){96, 400, 1734, 524}, 567.0),  // wide
-    std::make_pair((Rect){96, 160, 1734, 986}, 2648.0), // road
-    std::make_pair((Rect){96, 242, 1736, 906}, 567.0)   // driver
+  // Metering targets in the 1208-row reference image, in wide, road, driver order.
+  struct Target { int top, width, height; float focal_length; };
+  constexpr Target targets[] = {
+    {400, 1734, 524, 567.0f}, {160, 1734, 986, 2648.0f}, {242, 1736, 906, 567.0f},
   };
-  int h_ref = 1208;
-  /*
-    exposure target intrinsics is
-    [
-      [F, 0, 0.5*ae_xywh[2]]
-      [0, F, 0.5*H-ae_xywh[1]]
-      [0, 0, 1]
-    ]
-  */
-  auto ae_target = ae_targets[camera_num];
-  Rect xywh_ref = ae_target.first;
-  float fl_ref = ae_target.second;
-
-  return (Rect){
-    std::max(0, width / 2 - (int)(fl_pix / fl_ref * xywh_ref.w / 2)),
-    std::max(0, height / 2 - (int)(fl_pix / fl_ref * (h_ref / 2 - xywh_ref.y))),
-    std::min((int)(fl_pix / fl_ref * xywh_ref.w), width / 2 + (int)(fl_pix / fl_ref * xywh_ref.w / 2)),
-    std::min((int)(fl_pix / fl_ref * xywh_ref.h), height / 2 + (int)(fl_pix / fl_ref * (h_ref / 2 - xywh_ref.y)))
-  };
+  const auto &target = targets[camera_num];
+  const float scale = fl_pix / target.focal_length;
+  const int half_width = int(scale * target.width / 2);
+  const int above_center = int(scale * (1208 / 2 - target.top));
+  return {std::max(0, width / 2 - half_width), std::max(0, height / 2 - above_center),
+          std::min(int(scale * target.width), width / 2 + half_width),
+          std::min(int(scale * target.height), height / 2 + above_center)};
 }

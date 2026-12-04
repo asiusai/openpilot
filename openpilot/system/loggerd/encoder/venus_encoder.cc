@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "common/swaglog.h"
 #include "common/util.h"
@@ -26,6 +27,24 @@ bool ioctl_ok(int fd, unsigned long request, void *arg, const char *name) {
     return false;
   }
   return true;
+}
+
+// Venus uses one plane on each queue. The driver owns capture buffers and imports DMA input buffers.
+v4l2_buffer venus_buffer(v4l2_buf_type type, v4l2_plane &plane, uint32_t index = 0) {
+  v4l2_buffer buffer = {};
+  buffer.index = index;
+  buffer.type = type;
+  buffer.memory = type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ? V4L2_MEMORY_MMAP : V4L2_MEMORY_DMABUF;
+  buffer.m.planes = &plane;
+  buffer.length = 1;
+  return buffer;
+}
+
+bool try_dequeue(int fd, v4l2_buffer &buffer) {
+  if (ioctl(fd, VIDIOC_DQBUF, &buffer) == 0) return true;
+  if (errno != EAGAIN && errno != EINTR)
+    LOGE("Venus encoder VIDIOC_DQBUF type %u failed: %s", buffer.type, strerror(errno));
+  return false;
 }
 
 bool sync_dma_buffer(int fd, uint64_t flags) {
@@ -91,7 +110,7 @@ VenusEncoder::~VenusEncoder() {
   cleanup();
 }
 
-std::string VenusEncoder::find_device() const {
+static int open_venus_encoder() {
   for (int index = 0; index < 64; ++index) {
     std::string path = util::string_format("/dev/video%d", index);
     int candidate =
@@ -105,11 +124,13 @@ std::string VenusEncoder::find_device() const {
                         "qcom-venus") == 0 &&
                  strstr(reinterpret_cast<const char *>(capability.card),
                         "encoder") != nullptr;
+    if (found) {
+      LOGD("opened Venus encoder %s", path.c_str());
+      return candidate;
+    }
     close(candidate);
-    if (found)
-      return path;
   }
-  return {};
+  return -1;
 }
 
 bool VenusEncoder::set_control(uint32_t id, int32_t value, bool required) {
@@ -131,16 +152,9 @@ bool VenusEncoder::set_control(uint32_t id, int32_t value, bool required) {
 }
 
 bool VenusEncoder::initialize() {
-  const std::string path = find_device();
-  if (path.empty()) {
-    LOGE("Qualcomm Venus encoder device not found (Linux must boot at EL2)");
-    return false;
-  }
-
-  fd = HANDLE_EINTR(open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
+  fd = open_venus_encoder();
   if (fd < 0) {
-    LOGE("failed to open Venus encoder %s: %d (%s)", path.c_str(), errno,
-         strerror(errno));
+    LOGE("Qualcomm Venus encoder device not found (Linux must boot at EL2)");
     return false;
   }
 
@@ -236,12 +250,7 @@ bool VenusEncoder::initialize() {
   capture_buffers.resize(capture_request.count);
   for (unsigned int i = 0; i < capture_buffers.size(); ++i) {
     struct v4l2_plane plane = {};
-    struct v4l2_buffer buffer = {};
-    buffer.index = i;
-    buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    buffer.memory = V4L2_MEMORY_MMAP;
-    buffer.m.planes = &plane;
-    buffer.length = 1;
+    auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, plane, i);
     if (!ioctl_ok(fd, VIDIOC_QUERYBUF, &buffer, "VIDIOC_QUERYBUF capture"))
       return false;
 
@@ -265,9 +274,8 @@ bool VenusEncoder::initialize() {
       input_request.count == 0) {
     return false;
   }
-  input_buffer_count = input_request.count;
-  input_buffers.resize(input_buffer_count);
-  for (unsigned int i = 0; i < input_buffer_count; ++i) {
+  input_buffers.resize(input_request.count);
+  for (unsigned int i = 0; i < input_buffers.size(); ++i) {
     input_buffers[i].allocate(input_size);
     if (input_buffers[i].handle != -1) {
       LOGE("failed to allocate Venus DMA input buffer %u", i);
@@ -287,8 +295,8 @@ bool VenusEncoder::initialize() {
     return false;
   output_streaming = true;
 
-  LOGW("using Venus hardware encoder %s for %s (%dx%d to %dx%d, input stride/uv %u/%u, %d fps)",
-       path.c_str(), encoder_info.publish_name, in_width, in_height, out_width, out_height,
+  LOGW("using Venus hardware encoder for %s (%dx%d to %dx%d, input stride/uv %u/%u, %d fps)",
+       encoder_info.publish_name, in_width, in_height, out_width, out_height,
        input_stride, input_uv_offset, encoder_info.fps);
   return true;
 }
@@ -296,12 +304,7 @@ bool VenusEncoder::initialize() {
 bool VenusEncoder::queue_capture_buffer(unsigned int index) {
   struct v4l2_plane plane = {};
   plane.length = capture_buffers[index].len;
-  struct v4l2_buffer buffer = {};
-  buffer.index = index;
-  buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-  buffer.memory = V4L2_MEMORY_MMAP;
-  buffer.m.planes = &plane;
-  buffer.length = 1;
+  auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, plane, index);
   return ioctl_ok(fd, VIDIOC_QBUF, &buffer, "VIDIOC_QBUF capture");
 }
 
@@ -397,15 +400,10 @@ int VenusEncoder::encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) {
   plane.bytesused = input_size;
   plane.length = input.len;
   plane.m.fd = input.fd;
-  struct v4l2_buffer buffer = {};
-  buffer.index = index;
-  buffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-  buffer.memory = V4L2_MEMORY_DMABUF;
+  auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, plane, index);
   buffer.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
   buffer.timestamp.tv_sec = extra->timestamp_eof / 1000000000ULL;
   buffer.timestamp.tv_usec = (extra->timestamp_eof / 1000ULL) % 1000000ULL;
-  buffer.m.planes = &plane;
-  buffer.length = 1;
 
   if (!ioctl_ok(fd, VIDIOC_QBUF, &buffer, "VIDIOC_QBUF input")) {
     free_input_buffers.push(index);
@@ -436,18 +434,8 @@ void VenusEncoder::dequeue_handler() {
     if (poll_fd.revents & POLLIN) {
       while (true) {
         struct v4l2_plane plane = {};
-        struct v4l2_buffer buffer = {};
-        buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        buffer.memory = V4L2_MEMORY_MMAP;
-        buffer.m.planes = &plane;
-        buffer.length = 1;
-        if (ioctl(fd, VIDIOC_DQBUF, &buffer) < 0) {
-          if (errno != EAGAIN && errno != EINTR) {
-            LOGE("Venus encoder VIDIOC_DQBUF capture failed: %d (%s)", errno,
-                 strerror(errno));
-          }
-          break;
-        }
+        auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, plane);
+        if (!try_dequeue(fd, buffer)) break;
 
         VisionIpcBufExtra extra;
         if (buffer.index >= capture_buffers.size()) {
@@ -484,11 +472,10 @@ void VenusEncoder::dequeue_handler() {
           size_t payload_size = data_size;
           if (data_has_header) {
             payload_size -= codec_header.size();
+            // Cap'n Proto references this buffer directly and requires a word-aligned start.
             memmove(data, data + codec_header.size(), payload_size);
           }
-          publisher_publish(
-              segment_num, index++, extra, flags, header,
-              kj::arrayPtr(data, payload_size));
+          publisher_publish(segment_num, index++, extra, flags, header, kj::arrayPtr(data, payload_size));
         }
         if (outstanding.load() > 0)
           outstanding.fetch_sub(1);
@@ -502,19 +489,9 @@ void VenusEncoder::dequeue_handler() {
     if (poll_fd.revents & POLLOUT) {
       while (true) {
         struct v4l2_plane plane = {};
-        struct v4l2_buffer buffer = {};
-        buffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-        buffer.memory = V4L2_MEMORY_DMABUF;
-        buffer.m.planes = &plane;
-        buffer.length = 1;
-        if (ioctl(fd, VIDIOC_DQBUF, &buffer) < 0) {
-          if (errno != EAGAIN && errno != EINTR) {
-            LOGE("Venus encoder VIDIOC_DQBUF input failed: %d (%s)", errno,
-                 strerror(errno));
-          }
-          break;
-        }
-        if (buffer.index >= input_buffer_count) {
+        auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, plane);
+        if (!try_dequeue(fd, buffer)) break;
+        if (buffer.index >= input_buffers.size()) {
           LOGE("Venus encoder returned invalid input index %u", buffer.index);
           outstanding = 0;
           stop_dequeue = true;
@@ -538,15 +515,15 @@ void VenusEncoder::encoder_close() {
 
   for (int i = 0;
        i < 200 && (outstanding.load() > 0 ||
-                   free_input_buffers.size() < input_buffer_count);
+                   free_input_buffers.size() < input_buffers.size());
        ++i)
     util::sleep_for(10);
   if (outstanding.load() > 0 ||
-      free_input_buffers.size() < input_buffer_count) {
+      free_input_buffers.size() < input_buffers.size()) {
     LOGE("Venus encoder %s close timed out with %u frames outstanding and "
-         "%zu/%u input buffers free",
+         "%zu/%zu input buffers free",
          encoder_info.publish_name, outstanding.load(),
-         free_input_buffers.size(), input_buffer_count);
+         free_input_buffers.size(), input_buffers.size());
     outstanding = 0;
   }
   stop_dequeue = true;
