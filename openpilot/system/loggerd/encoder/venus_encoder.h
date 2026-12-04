@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <string>
 #include <thread>
 #include <vector>
 
@@ -32,7 +31,6 @@ private:
   void dequeue_handler();
   bool queue_capture_buffer(unsigned int index);
   bool set_control(uint32_t id, int32_t value, bool required = true);
-  std::string find_device() const;
   bool copy_input(VisionBuf *source, VisionBuf &destination) const;
 
   int fd = -1;
@@ -43,7 +41,6 @@ private:
   int segment_num = -1;
   int counter = 0;
   bool hevc = false;
-  unsigned int input_buffer_count = 0;
   unsigned int input_size = 0;
   unsigned int input_stride = 0;
   unsigned int input_uv_offset = 0;
