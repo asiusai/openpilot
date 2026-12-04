@@ -4,8 +4,9 @@
 #include <string>
 
 #include "common/swaglog.h"
-#include "system/camerad/cameras/spectra.h"
 
+#ifndef __ASIUS_HARDWARE__
+#include "system/camerad/cameras/spectra.h"
 
 void CameraBuf::init(SpectraCamera *cam, VisionIpcServer * v, int frame_cnt, VisionStreamType type) {
   vipc_server = v;
@@ -28,6 +29,7 @@ void CameraBuf::init(SpectraCamera *cam, VisionIpcServer * v, int frame_cnt, Vis
   vipc_server->create_buffers_with_sizes(stream_type, VIPC_BUFFER_COUNT, out_img_width, out_img_height, cam->yuv_size, cam->stride, cam->uv_offset);
   LOGD("created %d YUV vipc buffers with size %dx%d", VIPC_BUFFER_COUNT, cam->stride, cam->y_height);
 }
+#endif
 
 CameraBuf::~CameraBuf() {
   if (camera_bufs_raw != nullptr) {
@@ -69,14 +71,17 @@ kj::Array<uint8_t> get_raw_frame_image(const CameraBuf *b) {
 }
 
 float calculate_exposure_value(const CameraBuf *b, Rect ae_xywh, int x_skip, int y_skip) {
+  return calculate_exposure_value(b->cur_yuv_buf->y, b->out_img_width, ae_xywh, x_skip, y_skip);
+}
+
+float calculate_exposure_value(const uint8_t *pix_ptr, int stride, Rect ae_xywh, int x_skip, int y_skip) {
   int lum_med;
   uint32_t lum_binning[256] = {0};
-  const uint8_t *pix_ptr = b->cur_yuv_buf->y;
 
   unsigned int lum_total = 0;
   for (int y = ae_xywh.y; y < ae_xywh.y + ae_xywh.h; y += y_skip) {
     for (int x = ae_xywh.x; x < ae_xywh.x + ae_xywh.w; x += x_skip) {
-      uint8_t lum = pix_ptr[(y * b->out_img_width) + x];
+      uint8_t lum = pix_ptr[(y * stride) + x];
       lum_binning[lum]++;
       lum_total += 1;
     }

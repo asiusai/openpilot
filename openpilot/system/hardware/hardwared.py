@@ -17,7 +17,8 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_HW
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
-from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, PC
+from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, ASIUS_HARDWARE, PC
+from openpilot.system.asius.device_name import sync_device_hostname
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.git import get_short_branch
 from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, get_usb_state, get_usb_topology, is_chestnut_usb_id, set_usb_state
@@ -167,6 +168,11 @@ def hw_state_thread(end_event, hw_queue):
     # these are expensive calls. update every 10s or when USB devices change
     if (count % int(10. / DT_HW)) == 0 or usb_changed:
       prev_usb_topology = usb_topology
+      if ASIUS_HARDWARE:
+        try:
+          sync_device_hostname(Params().get("DeviceName") or "Asius v0")
+        except Exception:
+          cloudlog.exception("Error updating device hostname")
       try:
         network_type = HARDWARE.get_network_type()
         modem_temps = HARDWARE.get_modem_temperatures()
@@ -236,7 +242,8 @@ def hardware_thread(end_event, hw_queue) -> None:
   engaged_prev = False
   pwrsave = False
   network_metered_prev: bool | None = None
-  offroad_cycle_count = 0
+  # Only a requested onroad cycle waits. The start of hardwared is not one: it cost 0.9 s of each start.
+  offroad_cycle_count = -ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency
 
   params = Params()
   power_monitor = PowerMonitoring()
@@ -402,7 +409,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       except Exception:
         pass
 
-    should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
+    should_pwrsave = not (onroad_conditions["ignition"] or not startup_conditions["not_driver_view"] or params.get_bool("IsLiveStreaming")) and \
+                     msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
     pwrsave = should_pwrsave
@@ -504,6 +512,8 @@ def main():
 
   if COMMA_HARDWARE:
     threads.append(threading.Thread(target=touch_thread, args=(end_event,)))
+
+  if not PC:
     threads.append(threading.Thread(target=chestnut_state_thread, args=(end_event,)))
 
   for t in threads:

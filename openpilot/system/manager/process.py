@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import importlib
 import os
 import signal
@@ -10,9 +12,13 @@ from multiprocessing import Process
 from setproctitle import setproctitle
 
 from openpilot.cereal import log
-from opendbc.car.structs import car
 from openpilot.common.basedir import BASEDIR
+from typing import TYPE_CHECKING
 from openpilot.common.params import Params
+
+if TYPE_CHECKING:
+  # opendbc.car loads numpy: 0.3 s of each manager start on a big core.
+  from opendbc.car.structs import car
 from openpilot.common.swaglog import cloudlog
 
 
@@ -127,12 +133,14 @@ class ManagerProcess(ABC):
 class NativeProcess(ManagerProcess):
   launcher: Callable[..., None]
 
-  def __init__(self, name, cwd, cmdline, should_run, enabled=True):
+  def __init__(self, name, cwd, cmdline, should_run, enabled=True, restart_delay=0.0):
     self.name = name
     self.cwd = cwd
     self.cmdline = cmdline
     self.should_run = should_run
     self.enabled = enabled
+    self.restart_delay = restart_delay
+    self.next_start_time = 0.0
     self.launcher = nativelauncher
 
   def start(self) -> None:
@@ -140,7 +148,15 @@ class NativeProcess(ManagerProcess):
     if self.shutting_down:
       self.stop()
 
+    if self.proc is not None and self.proc.exitcode is not None and self.restart_delay > 0.0:
+      exitcode = self.stop()
+      self.next_start_time = time.monotonic() + self.restart_delay
+      cloudlog.warning(f"restarting {self.name} after unexpected exit {exitcode}")
+
     if self.proc is not None:
+      return
+
+    if time.monotonic() < self.next_start_time:
       return
 
     cwd = os.path.join(BASEDIR, self.cwd)

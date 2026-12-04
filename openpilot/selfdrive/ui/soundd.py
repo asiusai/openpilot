@@ -13,11 +13,15 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
+from openpilot.common.params import Params
+from openpilot.selfdrive.ui.voice_alerts import VoiceAlerts
+from openpilot.selfdrive.ui.pairing_speech import PairingSpeech
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
 MIN_VOLUME = 0.1
+V0_VOLUME = 0.8
 ALERT_RAMP_TIME = 4 # seconds to ramp critical alerts to max volume
 ALERT_MAX_TIME = 8 # seconds before critical alerts switch to the max sound
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
@@ -76,10 +80,13 @@ def check_selfdrive_timeout_alert(sm):
 class Soundd:
   def __init__(self):
     self.load_sounds()
+    self.voice = VoiceAlerts(Params())
+    self.pairing_speech = PairingSpeech()
+    self.voice_critical = False
 
     self.current_alert = AudibleAlert.none
     self.current_sound = AudibleAlert.none
-    self.current_volume = MIN_VOLUME
+    self.current_volume = V0_VOLUME if HARDWARE.get_device_type() == "v0" else MIN_VOLUME
     self.current_sound_frame = 0
 
     self.ramp_start_volume = MIN_VOLUME
@@ -130,7 +137,10 @@ class Soundd:
           self.pending_stop = False
           break
 
-    return ret * self.current_volume
+    critical = self.voice_critical or self.current_alert in critical_max_sounds
+    voice_volume = self.current_volume
+    mixed = self.voice.mix(ret * self.current_volume, voice_volume, critical)
+    return self.pairing_speech.mix(mixed, voice_volume, critical)
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
@@ -157,6 +167,10 @@ class Soundd:
       self.current_sound_frame = 0
 
   def get_audible_alert(self, sm):
+    if sm.seen['deviceState'] and not sm['deviceState'].started:
+      self.update_alert(AudibleAlert.none)
+      self.selfdrive_timeout_alert = False
+      return
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
       self.update_alert(new_alert)
@@ -168,6 +182,8 @@ class Soundd:
       self.selfdrive_timeout_alert = False
 
   def calculate_volume(self, weighted_db):
+    if HARDWARE.get_device_type() == "v0":
+      return V0_VOLUME
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
     return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
 
@@ -183,7 +199,7 @@ class Soundd:
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure'])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'deviceState'])
 
     with self.get_stream(sd) as stream:
       rk = Ratekeeper(20)
@@ -195,10 +211,18 @@ class Soundd:
         # freeze volume during alerts to avoid mic feedback increasing volume
         if sm.updated['soundPressure']:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
-          if self.current_alert == AudibleAlert.none:
-            self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+        if ((sm.updated['soundPressure'] or HARDWARE.get_device_type() == 'v0') and
+            self.current_alert == AudibleAlert.none and not self.voice.playing and not self.pairing_speech.playing):
+          self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
         self.get_audible_alert(sm)
+        now = time.monotonic()
+        onroad = not sm.seen['deviceState'] or sm['deviceState'].started
+        state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] and now - sm.recv_time['selfdriveState'] < 1. else None
+        self.voice_critical = (self.current_alert in critical_max_sounds or
+                               (onroad and state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.critical))
+        self.voice.update(state, onroad, self.voice_critical, now)
+        self.pairing_speech.update(onroad, self.voice_critical, now)
 
         if self.current_alert in critical_max_sounds:
           elapsed = time.monotonic() - self.ramp_start_time

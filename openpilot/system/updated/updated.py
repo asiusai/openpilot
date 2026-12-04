@@ -9,6 +9,7 @@ import signal
 import fcntl
 import time
 import threading
+import queue
 from collections import defaultdict
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from openpilot.common.markdown import parse_markdown
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
+from openpilot.system.updated.vamos_update import prepare_vamos_update, vamos_update_supported
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -37,6 +39,11 @@ ROUTES_NO_CONNECTIVITY_MAX = 84
 HOURS_NO_CONNECTIVITY_PROMPT = 23
 ROUTES_NO_CONNECTIVITY_PROMPT = 80
 
+# Asius: updates are manual on all devices. The updater checks or downloads only
+# on request, and the launcher installs only after an install request (install.py).
+MANUAL_UPDATES = True
+NO_INTERNET = "No internet connection. Connect the device to the internet and retry."
+
 
 class UserRequest:
   NONE = 0
@@ -47,28 +54,43 @@ class WaitTimeHelper:
   def __init__(self):
     self.ready_event = threading.Event()
     self.user_request = UserRequest.NONE
+    self.requests: queue.SimpleQueue[int] = queue.SimpleQueue()  # Asius: manual requests, served in order
     signal.signal(signal.SIGHUP, self.update_now)
     signal.signal(signal.SIGUSR1, self.check_now)
 
   def update_now(self, signum: int, frame) -> None:
     cloudlog.info("caught SIGHUP, attempting to downloading update")
     self.user_request = UserRequest.FETCH
+    self.requests.put(UserRequest.FETCH)
     self.ready_event.set()
 
   def check_now(self, signum: int, frame) -> None:
     cloudlog.info("caught SIGUSR1, checking for updates")
     self.user_request = UserRequest.CHECK
+    self.requests.put(UserRequest.CHECK)
     self.ready_event.set()
 
   def sleep(self, t: float) -> None:
     self.ready_event.wait(timeout=t)
 
+  def wait_for_request(self) -> int:
+    return self.requests.get()
+
 def write_time_to_param(params, param) -> None:
   t = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
   params.put(param, t, block=True)
 
-def run(cmd: list[str], cwd: str | None = None) -> str:
-  return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8')
+def run(cmd: list[str], cwd: str | None = None, timeout: float | None = None) -> str:
+  return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8', timeout=timeout)
+
+
+def network_unavailable(error: Exception) -> bool:
+  if isinstance(error, subprocess.TimeoutExpired):
+    return True
+  output = str(getattr(error, 'output', '') or error)
+  return re.search(r'could not resolve|temporary failure in name resolution|network is (?:unreachable|down)|' +
+                   r'no route to host|failed to connect|connection (?:refused|reset)|' +
+                   r'(?:connection|connect|read|request|operation) timed out', output, re.IGNORECASE) is not None
 
 
 def set_consistent_flag(consistent: bool) -> None:
@@ -123,6 +145,17 @@ def dismount_overlay() -> None:
     run(["sudo", "umount", "-l", OVERLAY_MERGED])
 
 
+def prepare_staging_permissions() -> None:
+  # Staging directories must belong to the updater, regardless of their owner
+  # in the installed tree (for example, artifacts from root-run diagnostics).
+  # Change only directories in the overlay; preserve the live checkout and do
+  # not follow links or copy up the generated files that Git will delete.
+  if Path(OVERLAY_MERGED).is_symlink() or not os.path.ismount(OVERLAY_MERGED):
+    raise RuntimeError("Update staging overlay is not mounted")
+  run(["sudo", "find", "-P", OVERLAY_MERGED, "-xdev", "-type", "d", "!", "-uid", str(os.getuid()),
+       "-exec", "chown", "--no-dereference", f"{os.getuid()}:{os.getgid()}", "{}", "+"])
+
+
 def init_overlay() -> None:
 
   # Re-create the overlay if BASEDIR/.git has changed since we created the overlay
@@ -173,7 +206,7 @@ def init_overlay() -> None:
   cloudlog.info(f"git diff output:\n{git_diff}")
 
 
-def finalize_update() -> None:
+def finalize_update(vamos_update_pending: bool = False) -> None:
   """Take the current OverlayFS merged view and finalize a copy outside of
   OverlayFS, ready to be swapped-in at BASEDIR. Copy using shutil.copytree"""
 
@@ -199,6 +232,11 @@ def finalize_update() -> None:
   except subprocess.CalledProcessError:
     cloudlog.exception(f"Failed git cleanup, took {time.monotonic() - t:.3f} s")
 
+  # Asius: a new download never carries an old install request
+  for marker in (".install_requested", ".vamos_update_pending"):
+    Path(FINALIZED, marker).unlink(missing_ok=True)
+  if vamos_update_pending:
+    Path(FINALIZED, ".vamos_update_pending").touch()
   set_consistent_flag(True)
   cloudlog.info("done finalizing overlay")
 
@@ -253,7 +291,7 @@ class Updater:
   def update_ready(self) -> bool:
     consistent_file = Path(os.path.join(FINALIZED, ".overlay_consistent"))
     if consistent_file.is_file():
-      hash_mismatch = self.get_commit_hash(BASEDIR) != self.branches[self.target_branch]
+      hash_mismatch = self.get_commit_hash(BASEDIR) != self.get_commit_hash(FINALIZED)
       branch_mismatch = self.get_branch(BASEDIR) != self.target_branch
       on_target_branch = self.get_branch(FINALIZED) == self.target_branch
       return ((hash_mismatch or branch_mismatch) and on_target_branch)
@@ -331,26 +369,28 @@ class Updater:
     dt_route_count = self.params.get("RouteCount", return_default=True) - last_route_count
     if failed_count > 15 and exception is not None and self.has_internet:
       set_offroad_alert("Offroad_UpdateFailed", True)
-    elif failed_count > 0:
+    elif failed_count > 0 and not MANUAL_UPDATES:
       if dt_uptime_onroad > HOURS_NO_CONNECTIVITY_MAX and dt_route_count > ROUTES_NO_CONNECTIVITY_MAX:
         set_offroad_alert("Offroad_ConnectivityNeeded", True)
       elif dt_uptime_onroad > HOURS_NO_CONNECTIVITY_PROMPT and dt_route_count > ROUTES_NO_CONNECTIVITY_PROMPT:
         remaining = max(round(HOURS_NO_CONNECTIVITY_MAX - dt_uptime_onroad), 1)
         set_offroad_alert("Offroad_ConnectivityNeededPrompt", True, extra_text=f"{remaining} hour{'' if remaining == 1 else 's'}")
 
-  def check_for_update(self) -> None:
+  def check_for_update(self) -> bool:
     cloudlog.info("checking for updates")
 
     excluded_branches = ('release2', 'release2-staging')
 
-    try:
-      run(["git", "ls-remote", "origin", "HEAD"], OVERLAY_MERGED)
-      self._has_internet = True
-    except subprocess.CalledProcessError:
-      self._has_internet = False
-
+    # Asius: one bounded request. Returns False when there is no internet connection.
+    self._has_internet = False
     setup_git_options(OVERLAY_MERGED)
-    output = run(["git", "ls-remote", "--heads"], OVERLAY_MERGED)
+    try:
+      output = run(["git", "ls-remote", "--heads", "origin"], OVERLAY_MERGED, timeout=30)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+      if network_unavailable(e):
+        return False
+      raise
+    self._has_internet = True
 
     self.branches.clear()
     for line in output.split('\n'):
@@ -367,11 +407,13 @@ class Updater:
       cloudlog.info(f"update available, {cur_branch} ({str(cur_commit)[:7]}) -> {new_branch} ({str(new_commit)[:7]})")
     else:
       cloudlog.info(f"up to date on {cur_branch} ({str(cur_commit)[:7]})")
+    return True
 
   def fetch_update(self) -> None:
     cloudlog.info("attempting git fetch inside staging overlay")
 
     self.params.put("UpdaterState", "downloading...", block=True)
+    self.params.remove("UpdaterProgress")
 
     # TODO: cleanly interrupt this and invalidate old update
     set_consistent_flag(False)
@@ -382,10 +424,13 @@ class Updater:
     run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], OVERLAY_MERGED)
 
     branch = self.target_branch
-    git_fetch_output = run(["git", "fetch", "origin", branch], OVERLAY_MERGED)
+    # Historical commits can reference retired fork submodules. Fetch only the
+    # parent here; the selected checkout's exact submodules are updated below.
+    git_fetch_output = run(["git", "fetch", "--no-recurse-submodules", "origin", branch], OVERLAY_MERGED)
     cloudlog.info("git fetch success: %s", git_fetch_output)
 
     cloudlog.info("git reset in progress")
+    prepare_staging_permissions()
     # Check out without running the installed LFS client, the new checkout installs its own below
     nolfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
     cmds = [
@@ -393,8 +438,8 @@ class Updater:
       ["git", "branch", "--set-upstream-to", f"origin/{branch}"],
       ["git", *nolfs, "reset", "--hard"],
       ["git", "clean", "-xdff"],
-      ["git", "submodule", "sync"],
-      ["git", "submodule", "update", "--init", "--recursive"],
+      ["git", "submodule", "sync", "--recursive"],
+      ["git", "submodule", "update", "--init", "--recursive", "--depth=1"],
       ["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"],
     ]
     r = [run(cmd, OVERLAY_MERGED) for cmd in cmds]
@@ -406,13 +451,71 @@ class Updater:
       run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], OVERLAY_MERGED)
 
     # TODO: show agnos download progress
+    vamos_update_pending = False
     if AGNOS:
       handle_agnos_update()
+    elif vamos_update_supported():
+      vamos_update_pending = prepare_vamos_update(OVERLAY_MERGED, HARDWARE.get_os_version(), set_consistent_flag)
 
     # Create the finalized, ready-to-swap update
     self.params.put("UpdaterState", "finalizing update...", block=True)
-    finalize_update()
+    if vamos_update_pending:
+      self.params.put("UpdaterProgress", 99, block=True)
+    finalize_update(vamos_update_pending)
+    if vamos_update_pending:
+      self.params.put("UpdaterProgress", 100, block=True)
     cloudlog.info("finalize success!")
+
+
+def manual_update_loop(params: Params, updater: Updater, wait_helper: WaitTimeHelper) -> None:
+  # Asius: serve check and download requests one at a time. Nothing runs without a request.
+  # A finalized update stays valid when the updater restarts. The launcher installs it only
+  # after an install request, so it is not invalidated here.
+  update_failed_count = params.get("UpdateFailedCount") or 0
+
+  # set initial state, keep the last failure visible after an updater restart
+  params.put("UpdaterState", "idle", block=True)
+  updater.set_params(False, update_failed_count, params.get("LastUpdateException"))
+
+  while True:
+    request = wait_helper.wait_for_request()
+
+    exception = None
+    try:
+      if not system_time_valid():
+        raise RuntimeError("Waiting for device time synchronization. Connect to the internet or the app and retry.")
+
+      # check for update
+      params.put("UpdaterState", "checking...", block=True)
+      init_overlay()
+      if not updater.check_for_update():
+        exception = NO_INTERNET
+      else:
+        # download update
+        if request == UserRequest.FETCH and updater.update_available:
+          updater.fetch_update()
+          write_time_to_param(params, "UpdaterLastFetchTime")
+        update_failed_count = 0
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+      OVERLAY_INIT.unlink(missing_ok=True)
+      if network_unavailable(e):
+        updater._has_internet = False
+        exception = NO_INTERNET
+      else:
+        update_failed_count += 1
+        cloudlog.event("update process failed", cmd=e.cmd, output=e.output, returncode=getattr(e, "returncode", None))
+        exception = f"command failed: {e.cmd}\n{e.output}"
+    except Exception as e:
+      update_failed_count += 1
+      cloudlog.exception("manual update failed")
+      exception = str(e)
+      OVERLAY_INIT.unlink(missing_ok=True)
+
+    try:
+      params.put("UpdaterState", "idle", block=True)
+      updater.set_params(exception is None, update_failed_count, exception)
+    except Exception:
+      cloudlog.exception("uncaught updated exception while setting params, shouldn't happen")
 
 
 def main() -> None:
@@ -439,6 +542,11 @@ def main() -> None:
     updater = Updater()
     update_failed_count = 0 # TODO: Load from param?
     wait_helper = WaitTimeHelper()
+
+    if MANUAL_UPDATES:
+      # Asius: serve requests only. The periodic loop below is upstream code and never runs.
+      manual_update_loop(params, updater, wait_helper)
+      return
 
     # invalidate old finalized update
     set_consistent_flag(False)

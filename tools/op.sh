@@ -201,7 +201,7 @@ EOF
   # (pandacan, opendbc, msgq, ...) live in the submodule checkouts.
   echo "Getting git submodules..."
   st="$(date +%s)"
-  if ! retry 3 git submodule update --jobs 4 --init --recursive; then
+  if ! retry 3 git submodule update --jobs 4 --init --recursive --depth=1; then
     echo -e " ↳ [${RED}✗${NC}] Getting git submodules failed!"
     return 1
   fi
@@ -404,7 +404,7 @@ function op_switch() {
   git submodule deinit --all --force
   "${git_nolfs[@]}" reset --hard "${REMOTE}/${BRANCH}"
   git clean -df
-  git submodule update --init --recursive
+  git submodule update --init --recursive --depth=1
   git submodule foreach git reset --hard
   git submodule foreach git clean -df
 
