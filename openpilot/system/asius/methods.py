@@ -690,8 +690,9 @@ def _signal_updated(signal_name: str) -> dict[str, int | str]:
 
 
 def _network_capabilities() -> dict[str, bool]:
+  from openpilot.system.asius.local_video import HELPER
   supported = HARDWARE.get_device_type() in ("tici", "tizi", "mici")
-  return {"hotspot": supported, "cellular": supported}
+  return {"hotspot": supported, "cellular": supported, "localVideo": HELPER.is_file()}
 
 
 @dispatcher.add_method
@@ -877,10 +878,19 @@ def prepareLive(phoneOnline: bool = True) -> dict:
   return prepare_live(phoneOnline)
 
 
-@dispatcher.add_method(sdp=regex(r'[\x20-\x7e\r\n]*'), cameras=list_of(one_of("road", "wideRoad", "driver")),
-                       bridge_services_out=list_of(one_of(*messaging.SERVICE_LIST)), enabled=boolean, inCar=boolean, privateLive=one_of("h264", "jpeg"))
+STREAM_VALIDATORS = {"sdp": regex(r'[\x20-\x7e\r\n]*'), "cameras": list_of(one_of("road", "wideRoad", "driver")),
+                     "bridge_services_out": list_of(one_of(*messaging.SERVICE_LIST)), "enabled": boolean, "inCar": boolean,
+                     "privateLive": one_of("h264", "jpeg")}
+
+
+@dispatcher.add_method(**STREAM_VALIDATORS)
 def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
                 inCar: bool = False, privateLive: str | None = None) -> dict:
+  return start_stream(sdp, cameras, bridge_services_out, enabled, inCar, privateLive)
+
+
+def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
+                 inCar: bool = False, privateLive: str | None = None, local_address: str | None = None) -> dict:
   from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
   if len(set(cameras)) != len(cameras):
     raise ValueError("cameras must contain unique road, wideRoad or driver names")
@@ -896,7 +906,8 @@ def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], en
         bridge_services_in.append("testJoystick")
   # webrtcd owns the streaming lifetime, including ignition transitions.
   wait_for_webrtcd()
-  return post_stream_request(StreamRequestBody(sdp, cameras, enabled, bridge_services_in, bridge_services_out, in_car=inCar, private_live=privateLive))
+  return post_stream_request(StreamRequestBody(sdp, cameras, enabled, bridge_services_in, bridge_services_out, in_car=inCar,
+                                                private_live=privateLive, local_address=local_address))
 
 
 @dispatcher.add_method
@@ -1090,7 +1101,8 @@ clock_challenges = ClockChallenges()
 
 
 def dispatcher_for_peer(sender: str):
-  return dispatcher | NavigationRequests().methods(sender) | {
+  from openpilot.system.asius.local_video import methods as local_video_methods
+  return dispatcher | local_video_methods(sender) | NavigationRequests().methods(sender) | {
     "factoryReset": lambda: factory_reset(sender),
     "writeParamValue": lambda **kwargs: parameter_editor.write(sender, **kwargs),
     "getTimeChallenge": lambda: clock_challenges.challenge(sender),
@@ -1105,7 +1117,7 @@ def handle_rpc(sender: str, body: dict, connection: str, sid: str) -> None:
   room = relay_room
   if room is None:
     return
-  if body.get("method") not in BLOCKING_METHODS and body.get("method") not in {"prepareLive", "factoryReset"}:
+  if body.get("method") not in BLOCKING_METHODS and body.get("method") not in {"prepareLive", "factoryReset", "startLocalVideo", "startLocalStream"}:
     room.send(connection, json.loads(handle(body, dispatcher_for_peer(sender))), sid)
     return
   # Network preparation and search can block. Keep the relay receiver free.
