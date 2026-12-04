@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -33,69 +34,26 @@
 
 ExitHandler do_exit;
 
-struct OneCamRoute {
-  int csiphy;
-  int csid;
-  int vfe;
-  const char *sensor;
+// V0 camera routing in camera_num order: wide road, road, cabin.
+struct CameraRoute {
+  const char *csiphy, *csid, *vfe, *video, *sensor;
 };
-
-// Asius v0 camera routing: CSIPHY -> CSID PIX pad -> VFE PIX -> NV12 DMABUF.
-// camera_num 0 (wide road) = CAM3, 1 (road) = CAM2, 2 (driver) = CAM1.
-struct V0CamConfig {
-  uint32_t csiphy_entity;
-  uint32_t csid_entity;
-  uint32_t vfe_pix_entity;
-  int pix_video_dev;
-  const char *sensor_name;
-  int csiphy_subdev;
-  int csid_subdev;
-  int vfe_pix_subdev;
-  int sensor_subdev;
+static constexpr CameraRoute routes[] = {
+  {"msm_csiphy3", "msm_csid1", "msm_vfe1_pix", "msm_vfe1_video3", "os04c10 20-0036"},
+  {"msm_csiphy2", "msm_csid0", "msm_vfe0_pix", "msm_vfe0_video3", "os04c10 18-0036"},
+  {"msm_csiphy0", "msm_csid2", "msm_vfe2_pix", "msm_vfe2_video3", "os04c10 16-0036"},
 };
+static std::map<std::string, media_entity_desc> entities;
 
-// The Dragon exposes enough CAMSS entities that the third OS04 can land above v4l-subdev31.
-static int find_v4l_dev(const char *prefix, const char *name) {
-  for (int i = 0; i < 96; i++) {
-    auto path = util::string_format("/sys/class/video4linux/%s%d/name", prefix, i);
-    auto dev_name = util::read_file(path);
-    if (!dev_name.empty() && dev_name.find(name) == 0) return i;
+static int open_entity(const char *name, int flags = O_RDWR) {
+  auto it = entities.find(name);
+  if (it == entities.end() || !it->second.dev.major) {
+    errno = ENODEV;
+    return -1;
   }
-  return -1;
+  const auto &dev = it->second.dev;
+  return HANDLE_EINTR(open(util::string_format("/dev/char/%u:%u", dev.major, dev.minor).c_str(), flags));
 }
-
-static uint32_t find_media_entity(int media_fd, const char *name) {
-  struct media_entity_desc ent = {};
-  for (ent.id = 0 | MEDIA_ENT_ID_FLAG_NEXT; ; ent.id |= MEDIA_ENT_ID_FLAG_NEXT) {
-    if (ioctl(media_fd, MEDIA_IOC_ENUM_ENTITIES, &ent) < 0) break;
-    if (strcmp(ent.name, name) == 0) return ent.id;
-  }
-  return 0;
-}
-
-static V0CamConfig resolve_cam_config(int media_fd, int cam_idx) {
-  static const OneCamRoute routing[] = {
-    {3, 1, 1, "os04c10 20-0036"},
-    {2, 0, 0, "os04c10 18-0036"},
-    {0, 2, 2, "os04c10 16-0036"},
-  };
-  const auto *r = &routing[cam_idx];
-  V0CamConfig cfg = {};
-  cfg.sensor_name = r->sensor;
-  cfg.csiphy_entity = find_media_entity(media_fd, util::string_format("msm_csiphy%d", r->csiphy).c_str());
-  cfg.csid_entity = find_media_entity(media_fd, util::string_format("msm_csid%d", r->csid).c_str());
-  cfg.vfe_pix_entity = find_media_entity(media_fd, util::string_format("msm_vfe%d_pix", r->vfe).c_str());
-  cfg.pix_video_dev = find_v4l_dev("video", util::string_format("msm_vfe%d_video3", r->vfe).c_str());
-  cfg.vfe_pix_subdev = find_v4l_dev("v4l-subdev", util::string_format("msm_vfe%d_pix", r->vfe).c_str());
-
-  cfg.csiphy_subdev = find_v4l_dev("v4l-subdev", util::string_format("msm_csiphy%d", r->csiphy).c_str());
-  cfg.csid_subdev = find_v4l_dev("v4l-subdev", util::string_format("msm_csid%d", r->csid).c_str());
-  cfg.sensor_subdev = find_v4l_dev("v4l-subdev", r->sensor);
-  return cfg;
-}
-
-static V0CamConfig v0_cams[3];
-
 
 struct OneSensorRegWrite {
   uint16_t addr;
@@ -152,32 +110,23 @@ static bool frame_sync_enabled() {
 static constexpr uint32_t OS04_SYNC_BASE_VTS = OS04_20FPS_VTS - 4;
 static constexpr uint32_t OS04_DRIVER_VTS = 2360;  // comma's four-lane 20 FPS mode
 static constexpr uint32_t OS04_DRIVER_SYNC_BASE_VTS = OS04_DRIVER_VTS - 4;
-static uint32_t os04_road_vts() { return frame_sync_enabled() ? OS04_SYNC_BASE_VTS : OS04_20FPS_VTS; }
-static uint32_t os04_driver_vts() { return frame_sync_enabled() ? OS04_DRIVER_SYNC_BASE_VTS : OS04_DRIVER_VTS; }
 
-static const std::vector<i2c_random_wr_payload> &os04_default_init_regs(bool driver) {
+static std::vector<i2c_random_wr_payload> os04_default_init_regs(bool driver) {
   // Comma's documented 728 Mbps, four-lane, 20 FPS RAW12 mode.
   // Keep its PLL, MIPI and frame timing; use the existing Asius free-running
   // configuration because Dragon does not supply comma's external FSIN.
-  static const std::vector<i2c_random_wr_payload> driver_regs = [] {
-    std::vector<i2c_random_wr_payload> result(std::begin(init_array_os04c10), std::end(init_array_os04c10));
+  std::vector<i2c_random_wr_payload> result(std::begin(init_array_os04c10), std::end(init_array_os04c10));
+  if (driver) {
     // Free-run registers in place of comma's FSIN slave values.
     result.insert(result.end(), {
       {0x3002, 0x21}, {0x3663, 0x26}, {0x368a, 0x00}, {0x3822, 0x14},
       {0x3823, 0x08}, {0x3844, 0x08}, {0x382b, 0x00}, {0x3832, 0x00},
-    });
-    result.insert(result.end(), {
       // Match the Asius module orientation and Bayer crop used by the road cameras.
       // 0x3716 must match 0x3820's vertical orientation, as in os04c10_mirror_flip.
       {0x3716, 0x24},
       {0x3811, 0x09}, {0x3813, 0x09}, {0x3820, 0x88}, {0x3880, 0x25},
-      {0x5100, 0x04}, {0x5101, 0x00}, {0x5140, 0x04}, {0x5141, 0x00},
-      {0x5104, 0x04}, {0x5105, 0x00}, {0x5144, 0x04}, {0x5145, 0x00},
     });
-    return result;
-  }();
-  static const std::vector<i2c_random_wr_payload> regs = [] {
-    std::vector<i2c_random_wr_payload> result(std::begin(init_array_os04c10), std::end(init_array_os04c10));
+  } else {
     // Two-lane RAW12 mode: milkv-duo/duo-buildroot-sdk, 89f501af2a5c,
     // middleware/v2/component/isp/sensor/cv180x/ov_os04c10/os04c10_sensor_ctl.c.
     // Use the board's 24 MHz clock, 20 FPS timing, crop and VFE white balance.
@@ -197,13 +146,14 @@ static const std::vector<i2c_random_wr_payload> &os04_default_init_regs(bool dri
       {0x4837, 0x12}, {0x3c8c, 0x10}, {0x37e0, 0x00}, {0x37e1, 0x04},
       {0x37e2, 0x08}, {0x37e4, 0x18}, {0x37e3, 0x04}, {0x3002, 0x21},
       {0x3663, 0x26}, {0x368a, 0x00}, {0x3822, 0x14}, {0x3823, 0x08},
-      {0x3844, 0x08}, {0x382b, 0x00}, {0x5100, 0x04}, {0x5101, 0x00},
-      {0x5140, 0x04}, {0x5141, 0x00}, {0x5104, 0x04}, {0x5105, 0x00},
-      {0x5144, 0x04}, {0x5145, 0x00},
+      {0x3844, 0x08}, {0x382b, 0x00},
     });
-    return result;
-  }();
-  return driver ? driver_regs : regs;
+  }
+  result.insert(result.end(), {
+    {0x5100, 0x04}, {0x5101, 0x00}, {0x5140, 0x04}, {0x5141, 0x00},
+    {0x5104, 0x04}, {0x5105, 0x00}, {0x5144, 0x04}, {0x5145, 0x00},
+  });
+  return result;
 }
 
 static bool write_sensor_regs(int sensor_fd, const std::vector<i2c_random_wr_payload> &reg_array,
@@ -241,14 +191,6 @@ static bool write_sensor_regs(int sensor_fd, const std::vector<i2c_random_wr_pay
   }
 
   return flush_regs();
-}
-
-static bool apply_os04_20fps_timing(int sensor_fd, int cam_idx, bool driver) {
-  const uint32_t vts = driver ? os04_driver_vts() : os04_road_vts();
-  return write_sensor_regs(sensor_fd, {
-    {0x380e, (vts >> 8) & 0xff},
-    {0x380f, vts & 0xff},
-  }, "20fps timing", cam_idx);
 }
 
 static int64_t raw_clock_ns() {
@@ -570,76 +512,44 @@ public:
 };
 
 
-static void reset_all_media_links() {
-  int media_fd = open("/dev/media0", O_RDWR);
-  if (media_fd < 0) return;
+static void enable_media_link(int fd, const char *source, uint16_t pad, const char *sink) {
+  media_link_desc link = {};
+  link.source = {.entity = entities.at(source).id, .index = pad};
+  link.sink = {.entity = entities.at(sink).id, .index = 0};
+  link.flags = MEDIA_LNK_FL_ENABLED;
+  if (ioctl(fd, MEDIA_IOC_SETUP_LINK, &link) < 0) LOGE("%s -> %s link failed: %s", source, sink, strerror(errno));
+}
 
-  std::vector<uint32_t> csid_ents, vfe_ents, csiphy_ents;
-  struct media_entity_desc ent = {};
-  for (ent.id = 0 | MEDIA_ENT_ID_FLAG_NEXT; ; ent.id |= MEDIA_ENT_ID_FLAG_NEXT) {
-    if (ioctl(media_fd, MEDIA_IOC_ENUM_ENTITIES, &ent) < 0) break;
-    if (strncmp(ent.name, "msm_csiphy", 10) == 0) csiphy_ents.push_back(ent.id);
-    if (strncmp(ent.name, "msm_csid", 8) == 0) csid_ents.push_back(ent.id);
-    if (strncmp(ent.name, "msm_vfe", 7) == 0) vfe_ents.push_back(ent.id);
-  }
-  for (uint32_t csiphy : csiphy_ents) {
-    for (uint32_t csid : csid_ents) {
-      struct media_link_desc link = {};
-      link.source = {.entity = csiphy, .index = 1};
-      link.sink = {.entity = csid, .index = 0};
-      link.flags = 0;
-      ioctl(media_fd, MEDIA_IOC_SETUP_LINK, &link);
+static void reset_media_graph(int fd) {
+  media_entity_desc ent = {};
+  for (ent.id = MEDIA_ENT_ID_FLAG_NEXT; ioctl(fd, MEDIA_IOC_ENUM_ENTITIES, &ent) == 0; ent.id |= MEDIA_ENT_ID_FLAG_NEXT) {
+    entities[ent.name] = ent;
+    // On v0 these subdevices route PHY -> CSID -> VFE. The kernel lists outgoing links only.
+    if (strncmp(ent.name, "msm_csiphy", 10) && strncmp(ent.name, "msm_csid", 8)) continue;
+    std::vector<media_link_desc> links(ent.links);
+    media_links_enum desc = {.entity = ent.id, .links = links.data()};
+    if (ioctl(fd, MEDIA_IOC_ENUM_LINKS, &desc) < 0) {
+      LOGE("cannot read links for %s: %s", ent.name, strerror(errno));
+      continue;
+    }
+    for (auto &link : links) {
+      if ((link.flags & (MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE)) != MEDIA_LNK_FL_ENABLED) continue;
+      link.flags &= ~MEDIA_LNK_FL_ENABLED;
+      if (ioctl(fd, MEDIA_IOC_SETUP_LINK, &link) < 0) LOGE("cannot disable link from %s: %s", ent.name, strerror(errno));
     }
   }
-  for (uint32_t csid : csid_ents) {
-    for (uint32_t vfe : vfe_ents) {
-      for (int pad = 1; pad <= 4; pad++) {
-        struct media_link_desc link = {};
-        link.source = {.entity = csid, .index = (uint16_t)pad};
-        link.sink = {.entity = vfe, .index = 0};
-        link.flags = 0;
-        ioctl(media_fd, MEDIA_IOC_SETUP_LINK, &link);
-      }
-    }
-  }
-  close(media_fd);
-  LOG("reset all media links");
 }
 
 void OneCamera::setup_media_links() {
-  int media_fd = open("/dev/media0", O_RDWR);
-  if (media_fd < 0) {
-    LOGE("failed to open /dev/media0");
-    return;
-  }
-
-  int cam_idx = cc.camera_num;
-  auto &dcfg = v0_cams[cam_idx];
-
-  struct media_link_desc link = {};
-
-  // CSIPHY -> CSID (source pad 1 -> sink pad 0)
-  link.source = {.entity = (uint32_t)dcfg.csiphy_entity, .index = 1};
-  link.sink = {.entity = (uint32_t)dcfg.csid_entity, .index = 0};
-  link.flags = MEDIA_LNK_FL_ENABLED;
-  if (ioctl(media_fd, MEDIA_IOC_SETUP_LINK, &link) != 0)
-    LOGE("cam %d: csiphy->csid link FAILED: %d (%s)", cam_idx, errno, strerror(errno));
-  memset(&link, 0, sizeof(link));
-
-  // Mainline CAMSS exposes the PIX path on the CSID source pad selected here.
-  link.source = {.entity = (uint32_t)dcfg.csid_entity, .index = ONE_PIX_CSID_SOURCE_PAD};
-  link.sink = {.entity = (uint32_t)dcfg.vfe_pix_entity, .index = 0};
-  link.flags = MEDIA_LNK_FL_ENABLED;
-  if (ioctl(media_fd, MEDIA_IOC_SETUP_LINK, &link) != 0)
-    LOGE("cam %d: csid->vfe PIX link FAILED: %d (%s)", cam_idx, errno, strerror(errno));
-
-  close(media_fd);
-  LOG("cam %d: media links set up (VFE PIX mode)", cam_idx);
+  unique_fd fd(open("/dev/media0", O_RDWR));
+  const auto &route = routes[cc.camera_num];
+  enable_media_link(fd, route.csiphy, 1, route.csid);
+  enable_media_link(fd, route.csid, ONE_PIX_CSID_SOURCE_PAD, route.vfe);
 }
 
 bool OneCamera::set_formats() {
   int cam_idx = cc.camera_num;
-  auto &dcfg = v0_cams[cam_idx];
+  const auto &route = routes[cam_idx];
   const uint32_t media_bus_code = MEDIA_BUS_FMT_SBGGR12_1X12;
   const uint32_t w = sensor->frame_width, h = sensor->frame_height;
   bool valid = true;
@@ -662,17 +572,13 @@ bool OneCamera::set_formats() {
     }
     return true;
   };
-  const auto open_subdev = [](int index) {
-    return open(util::string_format("/dev/v4l-subdev%d", index).c_str(), O_RDWR);
-  };
-
-  int fd = open_subdev(dcfg.csiphy_subdev);
+  int fd = open_entity(route.csiphy);
   if (fd < 0) return false;
   valid &= set_format(fd, 0, w, h, media_bus_code, "CSIPHY");
   valid &= set_format(fd, 1, w, h, media_bus_code, "CSIPHY");
   close(fd);
 
-  fd = open_subdev(dcfg.csid_subdev);
+  fd = open_entity(route.csid);
   if (fd < 0) return false;
   valid &= set_format(fd, 0, w, h, media_bus_code, "CSID");
   valid &= set_format(fd, ONE_PIX_CSID_SOURCE_PAD, w, h, media_bus_code, "CSID");
@@ -681,7 +587,7 @@ bool OneCamera::set_formats() {
   if (sensor_fd < 0) return false;
   valid &= set_format(sensor_fd, 0, w, h, media_bus_code, "sensor");
 
-  fd = open_subdev(dcfg.vfe_pix_subdev);
+  fd = open_entity(route.vfe);
   if (fd < 0) return false;
   valid &= set_format(fd, 0, w, h, media_bus_code, "VFE PIX");
 
@@ -808,7 +714,7 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   stream_type = cc.stream_type;
 
   int cam_idx = cc.camera_num;
-  auto &dcfg = v0_cams[cam_idx];
+  const auto &route = routes[cam_idx];
   const bool driver = cam_idx == 2;
   const int lanes = driver ? 4 : 2;
   const int bus = driver ? 16 : (cam_idx == 1 ? 18 : 20);
@@ -828,19 +734,12 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   // RAW12: HTS=2140; PLL2=354 for driver and 340 for road cameras.
   // Scale EV by the exposure-line duration to retain the same metering policy.
   sensor->ev_scale = driver ? 150.0f : 150.0f * 354.0f / 340.0f;
-  sensor->exposure_time_max = (driver ? os04_driver_vts() : os04_road_vts()) - 8;
+  const uint32_t vts = (driver ? OS04_DRIVER_VTS : OS04_20FPS_VTS) - (frame_sync_enabled() ? 4 : 0);
+  sensor->exposure_time_max = vts - 8;
   // Measured CSID SOF-to-EOF intervals for the two sensor modes.
   sensor->readout_time_ns = driver ? 32934000 : 34234000;
   sensor->max_ev = sensor->exposure_time_max * sensor->dc_gain_factor *
                    sensor->sensor_analog_gains[sensor->analog_gain_max_idx];
-
-  if (dcfg.vfe_pix_entity == 0 || dcfg.pix_video_dev < 0 || dcfg.vfe_pix_subdev < 0) {
-    LOGE("cam %d: required VFE PIX path is unavailable "
-         "(entity=%u video=%d subdev=%d)",
-         cam_idx, dcfg.vfe_pix_entity, dcfg.pix_video_dev, dcfg.vfe_pix_subdev);
-    enabled = false;
-    return;
-  }
 
   const int output_scale = sensor->out_scale;
   output_width = std::max(2U, (sensor->frame_width / output_scale) & ~1U);
@@ -851,30 +750,26 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   vipc_yuv_size = yuv_size = sz;
   vipc_uv_offset = uv_offset = stride * y_height;
 
-  // open video device
-  int dev = dcfg.pix_video_dev;
-  std::string path = util::string_format("/dev/video%d", dev);
-  video_fd = open(path.c_str(), O_RDWR);
+  if (!entities.count(route.csiphy) || !entities.count(route.csid) || !entities.count(route.vfe)) {
+    LOGE("cam %d: required CAMSS route is unavailable", cam_idx);
+    enabled = false;
+    return;
+  }
+  video_fd = open_entity(route.video, O_RDWR | O_NONBLOCK);
   if (video_fd < 0) {
-    LOGE("cam %d: failed to open %s: %d", cam_idx, path.c_str(), errno);
+    LOGE("cam %d: failed to open %s: %s", cam_idx, route.video, strerror(errno));
     enabled = false;
     return;
   }
-  LOG("cam %d: opened %s (VFE PIX V4L2 DMABUF)", cam_idx, path.c_str());
-
-  if (dcfg.sensor_subdev >= 0) sensor_fd = open(util::string_format("/dev/v4l-subdev%d", dcfg.sensor_subdev).c_str(), O_RDWR);
+  sensor_fd = open_entity(route.sensor);
   if (sensor_fd < 0) {
-    LOGE("cam %d: sensor subdev '%s' not found, disabling", cam_idx, dcfg.sensor_name);
+    LOGE("cam %d: sensor subdev '%s' not found, disabling", cam_idx, route.sensor);
     enabled = false;
     return;
   }
 
-  if (!write_sensor_regs(sensor_fd, os04_default_init_regs(driver), "init file", cam_idx)) {
-    enabled = false;
-    return;
-  }
-
-  if (!apply_os04_20fps_timing(sensor_fd, cam_idx, driver)) {
+  if (!write_sensor_regs(sensor_fd, os04_default_init_regs(driver), "init file", cam_idx) ||
+      !write_sensor_regs(sensor_fd, {{0x380e, vts >> 8}, {0x380f, vts & 0xff}}, "20fps timing", cam_idx)) {
     enabled = false;
     return;
   }
@@ -984,12 +879,6 @@ void OneCamera::queue_frame(int index) {
 }
 
 int OneCamera::dequeue_frame(uint64_t *timestamp) {
-  struct pollfd pfd = {video_fd, POLLIN, 0};
-  int ret = poll(&pfd, 1, 0);
-  if (ret == 0) return -ETIMEDOUT;
-  if (ret < 0) return -errno;
-  if (!(pfd.revents & POLLIN)) return -EIO;
-
   struct v4l2_buffer dbuf = {};
   struct v4l2_plane planes[1] = {};
   dbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -1077,30 +966,6 @@ void CameraState::init(VisionIpcServer *v) {
   ae_xywh = get_exposure_rect(camera.cc.camera_num, fl_pix, camera.output_width, camera.output_height);
 }
 
-static float calculate_os04_grey_fraction(const uint8_t *base, int stride, Rect ae_xywh, int x_skip, int y_skip) {
-  int lum_med;
-  uint32_t lum_binning[256] = {0};
-
-  unsigned int lum_total = 0;
-
-  for (int y = ae_xywh.y; y < ae_xywh.y + ae_xywh.h; y += y_skip) {
-    for (int x = ae_xywh.x; x < ae_xywh.x + ae_xywh.w; x += x_skip) {
-      uint8_t lum = base[(y * stride) + x];
-      lum_binning[lum]++;
-      lum_total += 1;
-    }
-  }
-  if (lum_total == 0) return 0.5f;
-
-  unsigned int lum_cur = 0;
-  for (lum_med = 255; lum_med >= 0; lum_med--) {
-    lum_cur += lum_binning[lum_med];
-    if (lum_cur >= lum_total / 2) break;
-  }
-
-  return lum_med / 256.0f;
-}
-
 void CameraState::set_camera_exposure(float grey_frac) {
   if (!camera.enabled) return;
   const int old_exp_t = exposure_time;
@@ -1121,7 +986,11 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp) {
   VisionBuf *vb = camera.vipc_server->get_buffer(camera.stream_type, buf_idx);
   capture->sync(VISIONBUF_SYNC_FROM_DEVICE);
   const uint8_t *nv12 = (const uint8_t *)capture->addr;
-  set_camera_exposure(calculate_os04_grey_fraction(nv12, camera.stride, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4));
+  float grey = 0.5f;
+  if (ae_xywh.w > 0 && ae_xywh.h > 0) {
+    grey = calculate_exposure_value(nv12, camera.stride, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4);
+  }
+  set_camera_exposure(grey);
   if (!publish) return;
 
   uint8_t *published = (uint8_t *)vb->addr;
@@ -1165,18 +1034,8 @@ void camerad_thread() {
     LOGE("failed to open /dev/media0");
     return;
   }
-  for (const auto &config : ALL_CAMERA_CONFIGS) {
-    if (!config.enabled) continue;
-
-    const int i = config.camera_num;
-    v0_cams[i] = resolve_cam_config(media_fd, i);
-    LOG("cam %d: csiphy=%u csid=%u vfe_pix=%u pix_dev=%d pix_subdev=%d",
-        i, v0_cams[i].csiphy_entity, v0_cams[i].csid_entity,
-        v0_cams[i].vfe_pix_entity, v0_cams[i].pix_video_dev, v0_cams[i].vfe_pix_subdev);
-  }
+  reset_media_graph(media_fd);
   close(media_fd);
-
-  reset_all_media_links();
 
   std::vector<std::unique_ptr<CameraState>> cams;
   for (const auto &config : ALL_CAMERA_CONFIGS) {
@@ -1267,9 +1126,9 @@ void camerad_thread() {
       if (!cam->camera.enabled || !(poll_fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
 
       uint64_t timestamp;
-      int buf_idx = cam->camera.dequeue_frame(&timestamp);
+      int buf_idx = (poll_fds[i].revents & POLLIN) ? cam->camera.dequeue_frame(&timestamp) : -EIO;
       if (buf_idx < 0) {
-        if (buf_idx != -ETIMEDOUT) {
+        if (buf_idx != -EAGAIN && buf_idx != -ETIMEDOUT) {
           cloudlog_rl(2, 100, CLOUDLOG_WARNING, "cam %d: dequeue failed: %d (%s)", cam->camera.cc.camera_num, -buf_idx, strerror(-buf_idx));
           usleep(1000);
         }
