@@ -40,11 +40,12 @@ CONFIG = {
 }
 STALE_TIMEOUT = 1.5  # Leave headroom for reads and scheduling before the two-second consumer expiry.
 
-ASSIST_DIR = Path('/data/gnss')  # One file for each receiver. UBX frames: last position, then the navigation database
+ASSIST_DIR = Path('/data/gnss')  # For each receiver: the navigation database and the last position, as UBX frames
 CLOCK_STATE = Path('/run/vamos-clock.json')
 MGA_GPS, MGA_INI, MGA_ACK, MGA_DBD = b'\x13\x00', b'\x13\x40', b'\x13\x60', b'\x13\x80'
 FIRST_SAVE = 30.       # s after the first fix
 SAVE_INTERVAL = 300.   # s
+DOWNLOAD_SAVE = 60.    # s after a download, when the receiver has calculated its orbit predictions
 DUMP_TIMEOUT = 30.     # s
 POSITION_MAX_AGE = 7 * 24 * 3600.  # s
 POSITION_ACCURACY = 100_000 * 100  # cm
@@ -182,6 +183,7 @@ class Assistance:
   def __init__(self, tty: Serial, name: str):
     self.tty = tty
     self.path = ASSIST_DIR / f'{name}.ubx'  # A database is valid only for the receiver that made it.
+    self.position_path = ASSIST_DIR / f'{name}.position.ubx'
     self.pending: deque[bytes] = deque()
     self.started = False
     self.position: bytes | None = None
@@ -192,22 +194,22 @@ class Assistance:
     self.orbits = OrbitDownload()
 
   def load(self) -> None:
-    try:
-      data = self.path.read_bytes()
-      age = datetime.now(UTC).timestamp() - self.path.stat().st_mtime
-    except OSError:
-      return
-    # The framer drops damaged frames.
-    for frame in UbxFramer().add_data(0., data):
-      if frame[2:4] == MGA_DBD or (frame[2:4] == MGA_INI and age < POSITION_MAX_AGE):
-        self.pending.append(frame)
-    cloudlog.info(f'M10 restoring {len(self.pending)} assistance messages, {age:.0f} s old')
+    for path, kind, max_age in ((self.position_path, MGA_INI, POSITION_MAX_AGE), (self.path, MGA_DBD, math.inf)):
+      try:
+        data = path.read_bytes()
+        age = datetime.now(UTC).timestamp() - path.stat().st_mtime
+      except OSError:
+        continue
+      if age < max_age:
+        # The framer drops damaged frames.
+        self.pending.extend(f for f in UbxFramer().add_data(0., data) if f[2:4] == kind)
+    cloudlog.info(f'M10 restoring {len(self.pending)} assistance messages')
 
-  def save(self, frames: list[bytes]) -> None:
+  def save(self, path: Path, data: bytes) -> None:
     try:
-      self.path.parent.mkdir(parents=True, exist_ok=True)
-      with atomic_write(str(self.path), 'wb', overwrite=True) as f:
-        f.write(b''.join(frames))
+      path.parent.mkdir(parents=True, exist_ok=True)
+      with atomic_write(str(path), 'wb', overwrite=True) as f:
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
     except OSError:
@@ -221,8 +223,11 @@ class Assistance:
       self.dump.append(frame)
     elif kind == MGA_ACK and len(payload) == 8 and payload[3] == MGA_DBD[1] and self.dump is not None:
       # This acknowledgement ends a dump and holds its message count.
-      if self.dump and self.position is not None and struct.unpack_from('<I', payload, 4)[0] == len(self.dump):
-        self.save([self.position, *self.dump])
+      if self.dump and struct.unpack_from('<I', payload, 4)[0] == len(self.dump):
+        self.save(self.path, b''.join(self.dump))
+        if self.position is not None:
+          self.save(self.position_path, self.position)
+        cloudlog.info(f'M10 saved {len(self.dump)} assistance messages')
       self.dump = None
 
   def navigation(self, pvt: Ubx.NavPvt) -> None:
@@ -238,14 +243,15 @@ class Assistance:
         self.tty.write(msg)
 
     if pvt.flags & 1 and pvt.fix_type == 3 and not pvt.flags3 & 1:
-      self.position = position_packet(pvt)
-      if self.next_save is None:
+      if self.position is None:
         self.next_save = now + FIRST_SAVE
-      if now >= self.next_save and not self.pending:
-        self.next_save = now + SAVE_INTERVAL
-        self.request_dump()
+      self.position = position_packet(pvt)
     elif time_known:  # The receiver checks the age of orbits against its time.
       self.orbits.start()
+
+    if self.next_save is not None and now >= self.next_save and not self.pending:
+      self.next_save = now + SAVE_INTERVAL if self.position is not None else None
+      self.request_dump()
 
   def request_dump(self) -> None:
     self.dump, self.dump_start = [], time.monotonic()
@@ -253,7 +259,11 @@ class Assistance:
 
   def update(self) -> None:
     """Send a little at a time: the receiver has a small input buffer and no flow control."""
-    self.pending.extend(self.orbits.poll())
+    if orbits := self.orbits.poll():
+      self.pending.extend(orbits)
+      # Save them without a fix too: the next start can be in a car without internet.
+      if self.next_save is None:
+        self.next_save = time.monotonic() + DOWNLOAD_SAVE
     for _ in range(min(2, len(self.pending))):
       self.tty.write(self.pending.popleft())
     if self.dump is not None and time.monotonic() - self.dump_start > DUMP_TIMEOUT:
