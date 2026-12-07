@@ -110,7 +110,7 @@ class TestM10Assistance(OpenpilotTestCase):
   def test_old_position_is_not_restored(self):
     self.save()
     old = datetime.now(UTC).timestamp() - m10d.POSITION_MAX_AGE - 1
-    os.utime(self.assistance.path, (old, old))
+    os.utime(self.assistance.position_path, (old, old))
     assert self.restore() == self.orbits
 
   def test_running_receiver_is_not_restored(self):
@@ -193,3 +193,32 @@ class TestM10Assistance(OpenpilotTestCase):
       self.assistance.receive(pvt(valid=7))
       self.wait_for_download()
     assert self.get.call_count == 0 and self.tty.sent == []
+
+  def test_downloaded_orbits_are_saved_without_a_fix(self):
+    self.get.side_effect = [FakeResponse(packet(*MGA_GPS, bytes([1, 0, 1]) + bytes(65)))]
+    self.assistance.receive(pvt(valid=7))
+    self.wait_for_download()
+    self.assistance.update()
+    self.tty.sent.clear()
+    self.assistance.receive(pvt(valid=7))
+    assert self.tty.sent == []
+    self.assistance.next_save = 0.
+    self.assistance.receive(pvt(valid=7))
+    assert self.tty.sent == [packet(*MGA_DBD)]
+    for frame in self.orbits:
+      self.assistance.receive(frame)
+    self.assistance.receive(dump_end(len(self.orbits)))
+    assert self.assistance.next_save is None
+    assert not self.assistance.position_path.exists()
+    self.assistance = Assistance(self.tty, 'receiver')
+    self.tty.sent.clear()
+    assert self.restore() == self.orbits
+
+  def test_save_without_a_fix_keeps_the_old_position(self):
+    self.save()
+    before = self.assistance.position_path.read_bytes()
+    self.assistance.request_dump()
+    self.assistance.receive(self.orbits[0])
+    self.assistance.receive(dump_end(1))
+    assert self.assistance.position_path.read_bytes() == before
+    assert self.assistance.path.read_bytes() == self.orbits[0]
