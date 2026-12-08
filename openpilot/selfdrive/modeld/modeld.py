@@ -44,6 +44,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
+from openpilot.selfdrive.modeld.dragon_backend import backend
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -242,6 +243,16 @@ class ModelState:
     self.prev_desire[:] = 0
 
 
+def load_small_model(cam_w: int, cam_h: int):
+  if ASIUS_HARDWARE:
+    selected = backend(Params())
+    cloudlog.info("Dragon small driving model: %s", selected)
+    if selected == 'npu':
+      from openpilot.selfdrive.modeld.hexagon_model import HexagonModelState
+      return HexagonModelState(cam_w, cam_h)
+  return ModelState(cam_w, cam_h, False)
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -307,7 +318,7 @@ def main(demo=False):
     else:
       params.put_bool("ChestnutActive", model is not None)
 
-  small_model = ModelState(cam_w, cam_h, False) if model is None or CHESTNUT else None
+  small_model = load_small_model(cam_w, cam_h) if model is None or CHESTNUT else None
   if model is None:
     model = small_model
   assert model is not None
