@@ -4,6 +4,7 @@ import os
 from SCons.Script import Action, Value
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
 from openpilot.common.transformations.model import MEDMODEL_INPUT_SIZE, DM_INPUT_SIZE
+from openpilot.selfdrive.modeld.update_tinygrad import update_tinygrad
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 
@@ -19,8 +20,10 @@ lenv = env.Clone()
 lenv.PrependENVPath('PYTHONPATH', Dir('#tinygrad_repo').abspath)
 
 tinygrad_root = env.Dir("#").abspath
+if ASIUS_HARDWARE and arch == 'comma_arm64':
+  update_tinygrad(tinygrad_root)
 tinygrad_files = ["#"+x for x in glob.glob(env.Dir("#tinygrad_repo").relpath + "/**", recursive=True, root_dir=tinygrad_root)
-                  if 'pycache' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]
+                  if 'pycache' not in x and 'openpilot/hexagon' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]   # the NPU has its own targets
 
 camera_configs = [(c.width, c.height) for c in (_ar_ox_fisheye, _os_fisheye)]
 
@@ -53,6 +56,12 @@ def compile_model(onnx_path, pkl_path, flags=tg_flags):
 
 compile_model('models/dmonitoring_model.onnx', 'models/dmonitoring_model_tinygrad.pkl')
 compile_model('models/driving_supercombo.onnx', 'models/driving_tinygrad.pkl', driving_tg_flags)
+
+if ASIUS_HARDWARE and arch == 'comma_arm64':
+  for name, onnx in (('driving', 'driving_supercombo.onnx'), ('monitoring', 'dmonitoring_model.onnx')):
+    npu_sources = [f'{compiler}/hexagon/compile_npu.py', f'models/{onnx}', f'models/driving_npu/{name}-calibration.npz']
+    cmd = f'python3 ${{SOURCES[0]}} {name} ${{SOURCES[1]}} ${{SOURCES[2]}} ${{TARGETS[0]}}'
+    lenv.Command([f'models/driving_npu/{name}.bin', f'models/driving_npu/{name}.json'], npu_sources, Action(cmd, '  [NPU] $TARGET'))
 
 model_w, model_h = MEDMODEL_INPUT_SIZE
 for cam_w, cam_h in camera_configs:
