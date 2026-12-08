@@ -149,6 +149,20 @@ def get_known_car(params: Params, can_callbacks, obd_callback, alpha_long_allowe
   return CI, SavedFingerprintCheck(can_result[0], can_result[1], CI.CP.carFw, alpha_long_allowed, is_release)
 
 
+def apply_gas_override(CC: car.CarControl, CS: car.CarState) -> car.CarControl:
+  """Release longitudinal control in the cycle that sees the gas pedal. carControl is one cycle old,
+  and Panda drops each acceleration command that arrives with the pedal pressed. A pedal signal that
+  flickers then drops commands in a row, and a Tesla faults its cruise control."""
+  if not (CC.longActive and CS.gasPressed):
+    return CC
+  CC = CC.as_builder()
+  CC.longActive = False
+  CC.cruiseControl.override = CC.enabled
+  CC.actuators.accel = 0.
+  CC.actuators.longControlState = car.CarControl.Actuators.LongControlState.off
+  return CC.as_reader()
+
+
 class Car:
   CI: CarInterfaceBase
   RI: RadarInterfaceBase
@@ -351,7 +365,7 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos)
+      self.last_actuators_output, can_sends = self.CI.apply(apply_gas_override(CC, CS), now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
