@@ -111,8 +111,8 @@ PYTHON_FILES=()
 while IFS= read -r -d '' f; do
   if [[ -f $f ]]; then
     ALL_FILES+=("$f")
-    # Asius voice clips are kept in Git on purpose, not in LFS.
-    [[ $f == openpilot/selfdrive/assets/sounds/voice/*.wav ]] || SIZE_FILES+=("$f")
+    # Asius voice clips and NPU files are kept in Git on purpose, not in LFS.
+    [[ $f == openpilot/selfdrive/assets/sounds/voice/*.wav || $f == openpilot/selfdrive/modeld/models/driving_npu/* ]] || SIZE_FILES+=("$f")
     if [[ $f == *.py ]]; then
       PYTHON_FILES+=("$f")
     fi
