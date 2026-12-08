@@ -73,6 +73,9 @@ htmlcov
 # openpilot log files
 *.bz2
 *.zst
+openpilot/selfdrive/modeld/models/driving_npu/*
+!openpilot/selfdrive/modeld/models/driving_npu/*-calibration.npz
+!openpilot/selfdrive/modeld/models/driving_npu/fastrpc_shell_unsigned_3*
 *.rlog
 
 build/
