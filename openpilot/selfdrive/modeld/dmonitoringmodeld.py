@@ -72,7 +72,7 @@ class ModelState:
     return output, t2 - t1
 
 def load_model(cam_w: int, cam_h: int):
-  if ASIUS_HARDWARE and backend(Params()) == 'npu':
+  if ASIUS_HARDWARE and backend(Params()) != 'GPU':
     from openpilot.selfdrive.modeld.hexagon_model import HexagonMonitoringState
     return HexagonMonitoringState(cam_w, cam_h)
   return ModelState(cam_w, cam_h)
