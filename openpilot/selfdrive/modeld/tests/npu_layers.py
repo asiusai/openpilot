@@ -58,7 +58,7 @@ def compare(name, hexagon, rng):
   integer, model, wanted = calibrate.integer(name, graph, calibration), getattr(hexagon, name), []
   model.start()
   if name == 'driving':
-    images, transforms = np.empty((5, 2, 6, 128, 256), np.uint8), check_npu.driving_transforms().values()
+    images, transforms = np.empty((5, 2, 6, 128, 256), np.uint8), check_npu.driving_transforms(check_npu.RPY).values()
     for camera, transform in enumerate(transforms):
       for image in images:
         CameraSampler(WIDTH, HEIGHT).run(camera_frame(rng), transform, image[camera])
