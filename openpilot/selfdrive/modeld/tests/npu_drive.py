@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Simulated drives for the NPU on a Dragon: the real hexagond, modeld and dmonitoringmodeld with 20 Hz cameras and the onroad messages.
 
-Stop openpilot first. The test uses its own message prefix and log directory. It stops, kills and restarts every process, and turns
-CPUs 4-7 off while it is parked, as hardwared does. No frame may be missing, and the same driver image must always give the same output.
+Restart the device before this test, and stop openpilot. Each killed hexagond leaks memory until the next boot, also from an earlier test.
+The test uses its own message prefix, params and log directory. --backend selects the driving model in its params. It stops, kills and restarts
+every process, and turns CPUs 4-7 off while it is parked, as hardwared does. No frame may be missing, and the same driver image must always
+give the same output.
 """
 import argparse
 import os
@@ -20,6 +22,8 @@ from msgq.visionipc import VisionIpcServer
 
 from openpilot.cereal import messaging
 from openpilot.cereal.visionipc import VisionStreamType
+from openpilot.common.hardware import HARDWARE
+from openpilot.common.params import Params
 from openpilot.selfdrive.modeld.check_npu import HEIGHT, WIDTH, frames
 from openpilot.selfdrive.modeld.tests.npu_layers import camera_frame
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
@@ -141,12 +145,15 @@ def main():
   parser.add_argument('minutes', type=float)
   parser.add_argument('--segment', help='use the images of a recorded segment')
   parser.add_argument('--seed', type=int, default=0)
+  parser.add_argument('--backend', choices=('NPU', 'GPU', 'BIG_NPU'), default='NPU')
   args = parser.parse_args()
   if subprocess.run(['pgrep', '-f', 'manager.py'], stdout=subprocess.DEVNULL).returncode == 0:
     parser.exit(1, 'Stop openpilot first.\n')
   os.makedirs('/dev/shm/msgq_npu-test', exist_ok=True)
   signal.signal(signal.SIGINT, signal.default_int_handler)       # a background job ignores it, and so would the daemons
-  rng, end, drives, failed = random.Random(args.seed), time.monotonic() + 60 * args.minutes, 0, 0
+  rng, end, drives, failed, kills = random.Random(args.seed), time.monotonic() + 60 * args.minutes, 0, 0, 0
+  Params().put('DragonDrivingBackend', args.backend)
+  HARDWARE.set_power_save(False)          # as hardwared onroad: the GPU and CPU settings of a drive
   set_cpus(True)
   drive, hexagond = Drive(camera_images(args.segment)), start('hexagond')
   try:
@@ -156,7 +163,10 @@ def main():
         f.write(str(time.monotonic()))
       set_cpus(False)
       if rng.random() < .35:
-        hexagond.send_signal(rng.choice([signal.SIGTERM, signal.SIGINT, signal.SIGKILL]))
+        # Each SIGKILL on hexagond leaks the memory of its models until the next boot. Two are enough for one test.
+        number = rng.choice([signal.SIGTERM, signal.SIGINT, *[signal.SIGKILL] * (kills < 2)])
+        kills += number == signal.SIGKILL
+        hexagond.send_signal(number)
       time.sleep(rng.choice([1, 2, 5, 10, 30]) if args.minutes > 5 else 1)
       if hexagond.poll() is not None:
         time.sleep(5)                # as the manager
@@ -168,6 +178,7 @@ def main():
   finally:
     hexagond.send_signal(signal.SIGINT)
     hexagond.wait(30)
+    HARDWARE.set_power_save(True)
     set_cpus(False)
   print(f'{drives} drives, {failed} failed')
   sys.exit(failed > 0)

@@ -10,9 +10,9 @@ import numpy as np
 from msgq.visionipc import VisionBuf
 from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.selfdrive.modeld.dragon_backend import npu_model
+from openpilot.selfdrive.modeld.dragon_backend import driving_descriptions, npu_model
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR
-from openpilot.selfdrive.modeld.hexagond import DRIVING, MONITORING, HexagonClient
+from openpilot.selfdrive.modeld.hexagond import BIG_DRIVING, DRIVING, MONITORING, HexagonClient
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
@@ -89,16 +89,19 @@ class CameraSampler:
 
 
 class HexagonModelState:
+  """The driving model that hexagond loaded: the small or the big one"""
   chestnut = False
   vision_input_names = ('img', 'big_img')
 
   def __init__(self, cam_w: int, cam_h: int):
-    _, info = npu_model(MODELS_DIR, 'driving')
+    descriptions = driving_descriptions(MODELS_DIR)
+    self.model = HexagonClient('driving', {sha: BIG_DRIVING if name == 'big' else DRIVING for sha, (name, _) in descriptions.items()})
+    name, info = descriptions[self.model.model_sha256]
+    self.big = name == 'big'
     self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}
     self.samplers = [CameraSampler(cam_w, cam_h) for _ in self.vision_input_names]
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.parser = Parser()
-    self.model = HexagonClient('driving', DRIVING, info['model_sha256'])
     self.views = self.model.views
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
@@ -133,7 +136,7 @@ class HexagonMonitoringState:
     self.width, self.height, self.stride = cam_w, cam_h, get_nv12_info(cam_w, cam_h)[0]
     self.transform: bytes | None = None
     self.lines = slice(0)
-    self.model = HexagonClient('monitoring', MONITORING, info['model_sha256'])
+    self.model = HexagonClient('monitoring', {info['model_sha256']: MONITORING})
     self.views = self.model.views
 
   def calibrate(self, transform: np.ndarray) -> None:
