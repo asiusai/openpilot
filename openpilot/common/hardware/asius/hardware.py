@@ -5,6 +5,16 @@ from openpilot.common.hardware.base import ThermalConfig, ThermalZone
 from openpilot.common.hardware.asius.gpu import GpuUsage
 from openpilot.common.hardware.comma.hardware import HardwareComma, affine_irq
 
+# The NPU models wait on CPU 7 for the DSP, and the reply interrupt of the DSP (ipcc) runs on CPU 0. Deep idle states take
+# 1.4-2.4 ms to exit and made each model call 0.6 to 1 ms longer. Onroad these CPUs only use WFI: 100 us is above its exit latency.
+MODEL_CPU, DSP_IRQ_CPU = 7, 0
+
+
+def set_resume_latency(cpu: int, microseconds: int) -> None:
+  """0: no limit"""
+  path = f"/sys/devices/system/cpu/cpu{cpu}/power/pm_qos_resume_latency_us"
+  subprocess.run(["sudo", "tee", path], input=str(microseconds).encode(), stdout=subprocess.DEVNULL, check=True)
+
 
 class HardwareAsius(HardwareComma):
   @cached_property
@@ -34,7 +44,10 @@ class HardwareAsius(HardwareComma):
   def set_power_save(self, powersave_enabled):
     subprocess.run(["sudo", "/usr/bin/vamos-hardware", "gpu-power-save", "on" if powersave_enabled else "off"], check=True)
     super().set_power_save(powersave_enabled)
+    for cpu in (DSP_IRQ_CPU, MODEL_CPU):
+      set_resume_latency(cpu, 0 if powersave_enabled else 100)
     if not powersave_enabled:
+      affine_irq(DSP_IRQ_CPU, "ipcc_0")
       # Mainline CAMSS uses different IRQ names from AGNOS. Keep camera work
       # on camerad's core after the big CPUs come online.
       for action in ("ac4a000.cci", "ac4b000.cci"):
