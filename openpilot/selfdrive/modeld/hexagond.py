@@ -21,8 +21,8 @@ import numpy as np
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.modeld import download_big_model
-from openpilot.selfdrive.modeld.dragon_backend import backend, npu_model, npu_program
+from openpilot.selfdrive.modeld import npu_models
+from openpilot.selfdrive.modeld.dragon_backend import backend, npu_program
 from openpilot.selfdrive.modeld.fastrpc import Session, SharedMemory, block_signals
 
 ADDRESS = '\0hexagond-{}' + os.environ.get('OPENPILOT_PREFIX', '')
@@ -243,7 +243,7 @@ def serve(services):
 
 
 class Download:
-  """The big driving model, in the background. After a failure it starts again after a minute."""
+  """The missing model files for the selected backend, in the background. After a failure it starts again after a minute."""
   def __init__(self):
     self.process: subprocess.Popen | None = None
     self.failed = -60.
@@ -251,11 +251,11 @@ class Download:
   def poll(self):
     if self.process is not None and self.process.poll() is not None:
       if self.process.returncode:
-        cloudlog.warning(f'The download of the big driving model stopped with {self.process.returncode}')
+        cloudlog.warning(f'The download of the NPU models stopped with {self.process.returncode}')
         self.failed = time.monotonic()
       self.process = None
     if self.process is None and time.monotonic() - self.failed > 60:
-      self.process = subprocess.Popen([sys.executable, download_big_model.__file__, '--background'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+      self.process = subprocess.Popen([sys.executable, npu_models.__file__, '--background'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
   def stop(self):
     if self.process is not None:
@@ -265,7 +265,7 @@ class Download:
 
 def load(models, big):
   """The DSP program with the driving model and driver monitoring, and the descriptions of both. Block the signals around it."""
-  files = [npu_model(models, name) for name in ('big' if big else 'driving', 'monitoring')]
+  files = [npu_models.npu_model(models, name) for name in ('big' if big else 'driving', 'monitoring')]
   shell, program, entry = npu_program(models, big)
   with files[0][0].open('rb') as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as driving:
     hexagon = Hexagon(shell.read_bytes(), program.read_bytes(), entry, driving, files[1][0].read_bytes(), big)
@@ -280,26 +280,26 @@ def main():
   for number in (signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
   models, params, download = Path(__file__).parent / 'models', Params(), Download()
-  path = download_big_model.big_model(models)[0]
-  hexagon, services, failed = None, [], False
+  path = npu_models.model_path('big', models)
+  hexagon, services, failed, selected = None, [], False, None
   try:
-    while (selected := backend(params)) == 'GPU':        # both models run on the GPU
+    # GPU: both models run on the GPU. Without the files of the small models they also do, until the download is complete.
+    while (selected := backend(params)) == 'GPU' or not npu_models.present(npu_models.SMALL, models):
+      if selected != 'GPU':
+        download.poll()
       time.sleep(2)
     big = selected == 'BIG_NPU' and path.is_file()
     with block_signals():
       try:
         hexagon, infos = load(models, big)
-      except (OSError, ValueError) as error:
+      except (OSError, ValueError):
         if not big:
           raise
+        # A wrong file is deleted and comes again. Without memory on the DSP the big model must wait for the next boot.
         cloudlog.exception('hexagond cannot load the big driving model: the small one drives')
-        if isinstance(error, ValueError):
-          path.unlink()          # a wrong file: download it again
-        else:
-          failed = True          # no memory on the DSP, until the next boot
+        failed = path.is_file()
         hexagon, infos = load(models, big := False)
-    if big:
-      download_big_model.remove_older(path)
+    npu_models.remove_older(models)
     services = [Service(name, model, info['model_sha256'])
                 for name, model, info in zip(('driving', 'monitoring'), (hexagon.driving, hexagon.monitoring), infos, strict=True)]
     cloudlog.info(f'hexagond loaded the {"big" if big else "small"} driving model and the driver monitoring model for {selected}')
@@ -318,7 +318,7 @@ def main():
   except KeyboardInterrupt:
     pass
   finally:
-    if backend(params) != 'BIG_NPU':
+    if backend(params) != selected:
       download.stop()
     for service in services:
       service.close()
