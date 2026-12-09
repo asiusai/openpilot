@@ -1,25 +1,20 @@
 """Select the driving model of a Dragon for its next drive.
 
 NPU: the small driving model on the DSP. GPU: the small driving model on the GPU. BIG_NPU: the big driving model on the DSP.
-Driver monitoring runs on the DSP, or on the GPU with GPU. hexagond loads the DSP models. Without a complete download of the big model,
-BIG_NPU drives with the small model, and hexagond downloads the big one.
+Driver monitoring runs on the DSP, or on the GPU with GPU. hexagond downloads and loads the DSP models: see npu_models.py.
+Until the files of the small models are there, the GPU runs both models. Until the big model is there, BIG_NPU drives with the small one.
 """
 import argparse
-import hashlib
-import json
 from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.modeld.download_big_model import big_model
+from openpilot.selfdrive.modeld.npu_models import MODELS, SMALL, description, present, wanted
 
-MODELS = Path(__file__).resolve().parent / 'models'
 PARAM = 'DragonDrivingBackend'
 BACKENDS = ('NPU', 'GPU', 'BIG_NPU')
-SOURCES = {'driving': 'driving_supercombo.onnx', 'monitoring': 'dmonitoring_model.onnx'}
-BIG_SOURCE = 'big_driving_tinygrad.pkl'
 GPU_MODELS = ('driving_tinygrad.pkl', 'dmonitoring_model_tinygrad.pkl')
 HEXAGON = Path(BASEDIR) / 'tinygrad_repo/examples/openpilot/hexagon'
 
@@ -32,30 +27,19 @@ def backend(params):
   return value
 
 
-def file_sha256(path):
-  with path.open('rb') as f:
-    return hashlib.file_digest(f, 'sha256').hexdigest()
-
-
-def npu_model(models, name):
-  """Return an NPU model file and its description. name: driving, monitoring or big.
-  The build converts the small driving model and driver monitoring. The big driving model is downloaded."""
-  if name == 'big':
-    path, info = big_model(models)
-  else:
-    path = models / f'driving_npu/{name}.bin'
-    info = json.loads(path.with_suffix('.json').read_bytes())
-    if file_sha256(models / SOURCES[name]) != info['source_sha256']:
-      raise ValueError(f'The NPU model was made from a different {SOURCES[name]}')
-  if file_sha256(path) != info['model_sha256']:
-    raise ValueError(f'{path.name} differs from its description')
-  return path, info
+def uses_npu(params):
+  """The models of this drive run on the DSP. Without the files of the small models they run on the GPU: hexagond downloads the files."""
+  if backend(params) == 'GPU':
+    return False
+  if not present(SMALL):
+    cloudlog.error('The NPU model files are missing: the GPU runs the models until hexagond has downloaded them')
+    return False
+  return True
 
 
 def driving_descriptions(models):
-  """The descriptions of both driving models by the hash of their file, without reading the files"""
-  infos = {'driving': json.loads((models / 'driving_npu/driving.json').read_bytes()), 'big': big_model(models)[1]}
-  return {info['model_sha256']: (name, info) for name, info in infos.items()}
+  """The descriptions of both driving models by the hash of their file"""
+  return {(info := description(name, models))['model_sha256']: (name, info) for name in ('driving', 'big')}
 
 
 def npu_program(models, big=False):
@@ -74,8 +58,7 @@ def main():
   selected = backend(params)
   target = selected if mode == 'status' else mode
   try:
-    paths = [MODELS / name for name in GPU_MODELS] if target == 'GPU' else [*npu_program(MODELS)[:2], *(npu_model(MODELS, n)[0] for n in SOURCES)]
-    for path in paths:
+    for path in [MODELS / name for name in GPU_MODELS] if target == 'GPU' else npu_program(MODELS, target == 'BIG_NPU')[:2]:
       if not path.is_file():
         raise FileNotFoundError(path)
     if mode != 'status':
@@ -84,8 +67,13 @@ def main():
       params.put(PARAM, target, block=True)
   except (OSError, ValueError, KeyError) as error:
     parser.exit(1, f'Selected {selected}. {target} unavailable: {error}\n')
-  big = target == 'BIG_NPU' and not big_model(MODELS)[0].is_file()
-  print(f'{target} selected for the next drive' + ('. It drives with NPU until hexagond has downloaded the big model' if big else ''))
+  missing = [name for name in wanted(target) if not present([name])]
+  note = ''
+  if set(missing) & set(SMALL):
+    note = '. The GPU runs the models until hexagond has downloaded the files of the small models'
+  elif missing:
+    note = '. It drives with NPU until hexagond has downloaded the big model'
+  print(f'{target} selected for the next drive{note}')
 
 
 if __name__ == '__main__':

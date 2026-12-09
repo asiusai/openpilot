@@ -1,0 +1,80 @@
+{
+  "driving": {
+    "source_sha256": "962396e7909556af6a9c7bfb7ad6db01a8d2c8da0760379eb71efda004cb3548",
+    "url": "https://huggingface.co/karelnagel/openpilot-npu/resolve/main/driving-4a5e220f8fb1.bin",
+    "size": 49469440,
+    "model_sha256": "4a5e220f8fb153e736951453cbe32c4884e777093bc00c0cb038ec8d6598a54b",
+    "calibration_url": "https://huggingface.co/karelnagel/openpilot-npu/resolve/main/driving-calibration-188a43fe8ffc.npz",
+    "calibration_size": 20312200,
+    "calibration_sha256": "188a43fe8ffcec5c04e9c96723f297e98143f043c2c35f8e07b10a1139a3c8fa",
+    "output_slices": {
+      "lane_lines": [0, 528],
+      "lane_lines_prob": [528, 536],
+      "road_edges": [536, 800],
+      "meta": [800, 855],
+      "desire_pred": [855, 887],
+      "pose": [887, 899],
+      "wide_from_device_euler": [899, 905],
+      "road_transform": [905, 917],
+      "plan": [917, 1907],
+      "lead": [1907, 2051],
+      "lead_prob": [2051, 2054],
+      "desire_state": [2054, 2062],
+      "action": [2062, 2066],
+      "hidden_state": [2066, 2578],
+      "pad": [2578, 2580]
+    }
+  },
+  "monitoring": {
+    "source_sha256": "107163fb8f7846310db4e4b1a2354dd9cd19ef707647463225c8049c3b5c2af0",
+    "url": "https://huggingface.co/karelnagel/openpilot-npu/resolve/main/monitoring-a16a5c7c4f4f.bin",
+    "size": 9336320,
+    "model_sha256": "a16a5c7c4f4f5e626dfe67b830abb2dc9a47f99ac5c1ec7c6a65021fe50da82b",
+    "calibration_url": "https://huggingface.co/karelnagel/openpilot-npu/resolve/main/monitoring-calibration-536fe1f50775.npz",
+    "calibration_size": 302911,
+    "calibration_sha256": "536fe1f50775c1a3632592637915ef21faba961ceaa28067ca505818193b9422",
+    "output_slices": {
+      "face_descs_lhd": [0, 12],
+      "face_prob_lhd": [12, 13],
+      "left_eye_prob_lhd": [13, 14],
+      "right_eye_prob_lhd": [14, 15],
+      "sunglasses_prob_lhd": [15, 16],
+      "left_blink_prob_lhd": [16, 17],
+      "right_blink_prob_lhd": [17, 18],
+      "using_phone_prob_lhd": [18, 19],
+      "sleep_prob_lhd": [19, 20],
+      "face_descs_rhd": [20, 32],
+      "face_prob_rhd": [32, 33],
+      "left_eye_prob_rhd": [33, 34],
+      "right_eye_prob_rhd": [34, 35],
+      "sunglasses_prob_rhd": [35, 36],
+      "left_blink_prob_rhd": [36, 37],
+      "right_blink_prob_rhd": [37, 38],
+      "using_phone_prob_rhd": [38, 39],
+      "sleep_prob_rhd": [39, 40],
+      "wheel_on_right": [40, 41],
+      "features": [41, 553]
+    }
+  },
+  "big": {
+    "source_sha256": "165e00a350b6361bf8fb06c296fb8e5f1f5b65464b48836bb88080f32d2b1ed0",
+    "url": "https://huggingface.co/karelnagel/openpilot-npu/resolve/main/big-8ffa54a99edd.bin",
+    "size": 422159360,
+    "model_sha256": "8ffa54a99edd11c92363c3b992887e7da01d8b7b9e4627d8b72945450bb6829b",
+    "output_slices": {
+      "lane_lines": [0, 528],
+      "lane_lines_prob": [528, 536],
+      "road_edges": [536, 800],
+      "meta": [800, 855],
+      "desire_pred": [855, 887],
+      "pose": [887, 899],
+      "wide_from_device_euler": [899, 905],
+      "road_transform": [905, 917],
+      "plan": [917, 1907],
+      "lead": [1907, 2051],
+      "lead_prob": [2051, 2054],
+      "desire_state": [2054, 2062],
+      "action": [2062, 2066]
+    }
+  }
+}
