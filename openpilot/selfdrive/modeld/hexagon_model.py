@@ -10,7 +10,8 @@ import numpy as np
 from msgq.visionipc import VisionBuf
 from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.selfdrive.modeld.dragon_backend import driving_descriptions, npu_model
+from openpilot.selfdrive.modeld.dragon_backend import driving_descriptions
+from openpilot.selfdrive.modeld.npu_models import description
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR
 from openpilot.selfdrive.modeld.hexagond import BIG_DRIVING, DRIVING, MONITORING, HexagonClient
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -131,7 +132,7 @@ class HexagonModelState:
 class HexagonMonitoringState:
   """The DSP scales the camera image. The transform must only scale and shift it."""
   def __init__(self, cam_w: int, cam_h: int):
-    _, info = npu_model(MODELS_DIR, 'monitoring')
+    info = description('monitoring', MODELS_DIR)
     self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}
     self.width, self.height, self.stride = cam_w, cam_h, get_nv12_info(cam_w, cam_h)[0]
     self.transform: bytes | None = None

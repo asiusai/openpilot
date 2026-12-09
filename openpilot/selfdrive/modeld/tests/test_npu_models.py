@@ -1,10 +1,7 @@
 import hashlib
-import json
-
-import numpy as np
 
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.modeld.dragon_backend import BIG_SOURCE, MODELS, SOURCES
+from openpilot.selfdrive.modeld.npu_models import MODELS, SOURCES, description
 
 
 def source_sha256(source):
@@ -17,10 +14,7 @@ def source_sha256(source):
 
 class TestNpuModels(OpenpilotTestCase):
   """A new model file needs a new NPU conversion: see the README files in tinygrad_repo/examples/openpilot/hexagon."""
-  def test_calibration_belongs_to_model(self):
+  def test_npu_model_belongs_to_source(self):
     for name, source in SOURCES.items():
-      with self.subTest(source), np.load(MODELS / f'driving_npu/{name}-calibration.npz') as calibration:
-        self.assertEqual(str(calibration['source']), source_sha256(source))
-
-  def test_big_driving_model(self):
-    self.assertEqual(json.loads((MODELS / 'driving_npu/big.json').read_bytes())['source_sha256'], source_sha256(BIG_SOURCE))
+      with self.subTest(source):
+        self.assertEqual(description(name)['source_sha256'], source_sha256(source))
