@@ -158,7 +158,7 @@ class ParameterEditor:
         value = decode_value(pending.data.decode('utf-8'), entry['type']) if not clear else None
       except UnicodeDecodeError:
         raise ValueError('Value must be valid UTF-8 text.') from None
-      check_param_write(name)
+      check_param_write(name, value)
       # No partially received value reaches Params, even if Bluetooth disconnects.
       if clear:
         params.remove(name)

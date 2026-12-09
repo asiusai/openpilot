@@ -450,6 +450,11 @@ class Updater:
       lfs = os.path.join(OVERLAY_MERGED, "tools/lfs.sh")
       run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], OVERLAY_MERGED)
 
+    # Asius: the big driving model for the NPU is not in Git. With BIG_NPU selected, the new version gets it now.
+    big_model = os.path.join(OVERLAY_MERGED, "openpilot/selfdrive/modeld/download_big_model.py")
+    if os.path.isfile(big_model):
+      run(["python3", big_model, "--selected"], OVERLAY_MERGED)
+
     # TODO: show agnos download progress
     vamos_update_pending = False
     if AGNOS:
