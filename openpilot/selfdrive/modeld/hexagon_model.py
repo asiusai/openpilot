@@ -43,26 +43,42 @@ class CameraSampler:
     self.size = self.stride * (self.y_height + self.uv_height)
     self.transform: bytes | None = None
     w, h = MEDMODEL_INPUT_SIZE
-    # The model input has four luma planes, (y, x) offsets (0, 0), (1, 0), (0, 1), (1, 1), then U and V.
-    grid = np.stack(np.meshgrid(np.arange(w // 2), np.arange(h // 2))).astype(np.float32)
-    self.luma = np.stack([grid * 2 + np.array(o, np.float32)[:, None, None] for o in ((0, 0), (0, 1), (1, 0), (1, 1))], 1)
-    self.chroma = grid
+    # The model input has four luma planes, (y, x) offsets (0, 0), (1, 0), (0, 1), (1, 1), then U and V. Each plane has h/2 rows of w/2 pixels.
+    self.columns, self.rows = np.arange(w // 2, dtype=np.float32), np.arange(h // 2, dtype=np.float32)
     self.addresses = np.empty((6, h // 2, w // 2), np.intp)
+    # The calibration changes while driving. New large arrays would cost page faults inside the model time.
+    # The addresses are integers below 2^24, so float32 holds them exactly. It is faster than 64-bit integers.
+    assert self.size < 1 << 24
+    self.work = [np.empty((h // 2, w // 2), np.float32) for _ in range(3)]
 
-  @staticmethod
-  def source(m, grid, width, height):
-    x, y = grid
-    scale = m[2, 0] * x + m[2, 1] * y + m[2, 2]
-    return [np.clip(np.rint((row[0] * x + row[1] * y + row[2]) / scale), 0, size - 1).astype(np.intp)
-            for row, size in ((m[0], width), (m[1], height))]
+  def source(self, m, x, y, width, height):
+    """The nearest source pixel of each pixel of a plane. x: the grid column of each column, y: the grid row of each row."""
+    scale, xs, ys = self.work
+    # The float32 operations of the whole grid in the same order. Each product is computed once per column or row.
+    np.add.outer(np.multiply(y, m[2, 1]), np.multiply(x, m[2, 0]), out=scale)
+    scale += m[2, 2]
+    for row, size, out in ((m[0], width, xs), (m[1], height, ys)):
+      np.add.outer(np.multiply(y, row[1]), np.multiply(x, row[0]), out=out)
+      out += row[2]
+      out /= scale
+      np.rint(out, out=out)
+      np.clip(out, np.float32(0), np.float32(size - 1), out=out)
+    return xs, ys
 
   def calibrate(self, transform):
-    m = transform.astype(np.float32)
-    x, y = self.source(m, self.luma, self.width, self.height)
-    self.addresses[:4] = y * self.stride + x
-    x, y = self.source(m * np.array([[1, 1, .5], [1, 1, .5], [2, 2, 1]], np.float32), self.chroma, self.width // 2, self.height // 2)
-    self.addresses[4] = self.stride * (self.y_height + y) + 2 * x
-    self.addresses[5] = self.addresses[4] + 1
+    m, a = transform.astype(np.float32), self.addresses
+    for plane, (dx, dy) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+      x, y = self.source(m, self.columns * 2 + dx, self.rows * 2 + dy, self.width, self.height)
+      y *= self.stride
+      y += x
+      a[plane] = y
+    x, y = self.source(m * np.array([[1, 1, .5], [1, 1, .5], [2, 2, 1]], np.float32), self.columns, self.rows, self.width // 2, self.height // 2)
+    y += self.y_height
+    y *= self.stride
+    y += x
+    y += x
+    a[4] = y
+    np.add(a[4], 1, out=a[5])
 
   def run(self, frame: VisionBuf | np.ndarray, transform: np.ndarray, out: np.ndarray) -> None:
     if self.transform != (key := transform.tobytes()):
