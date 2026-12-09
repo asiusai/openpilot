@@ -6,6 +6,7 @@ With BIG_NPU, hexagond serves the big driving model. It has no ONNX file: --outp
 tinygrad's examples/openpilot/hexagon/big/convert compares them with full precision. The check then only compares driver monitoring.
 --stats also measures time and power with both models at 20 Hz, and writes all results to a file. The power needs a Panda.
 --export writes camera images for tinygrad's examples/openpilot/hexagon/calibrate.py instead. That works on a PC too.
+--sequences writes the driving model's input of 100 consecutive frames of each drive, for quantize_policy.py.
 """
 import argparse
 import dataclasses
@@ -288,6 +289,7 @@ def monitoring_planes(frame):
 def export(name, segments, directory, count):
   """The input planes of the first layer: for driving, each camera four frames ago and now"""
   samplers, transforms = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)], list(driving_transforms().values())
+  directory.mkdir(parents=True, exist_ok=True)
   for segment in segments:
     wanted, history, found = {int(i) for i in np.linspace(4, 1190, count)}, [], []
     for i, images in enumerate(zip(*(frames(segment / f'{c}.mp4', 1200) for c in CAMERAS[name]), strict=False)):
@@ -307,15 +309,35 @@ def export(name, segments, directory, count):
       print(segment.name, len(found), 'images', flush=True)
 
 
+def sequences(segments, directory, count=100):
+  """The input planes of consecutive frames of the driving model, as modeld makes them: (count, 2, 6, 128, 256)"""
+  samplers, transforms = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)], list(driving_transforms().values())
+  directory.mkdir(parents=True, exist_ok=True)
+  for segment in segments:
+    found = []
+    for images in zip(*(frames(segment / f'{c}.mp4', count) for c in CAMERAS['driving']), strict=False):
+      planes = np.empty((2, 6, 128, 256), np.uint8)
+      for camera, (sampler, transform, image) in enumerate(zip(samplers, transforms, images, strict=True)):
+        sampler.run(image, transform, planes[camera])
+      found.append(planes)
+    if len(found) == count:
+      np.save(directory / f'{segment.name}.npy', np.array(found))
+      print(segment.name, count, 'frames', flush=True)
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument('segments', nargs='*', type=Path, help='recorded segments')
   parser.add_argument('--model', choices=tuple(CAMERAS), action='append')
   parser.add_argument('--frames', type=int, default=200)
   parser.add_argument('--export', type=Path, help='directory for calibration images')
+  parser.add_argument('--sequences', type=Path, help='directory for consecutive frames of the driving model, for quantize_policy.py')
   parser.add_argument('--outputs', type=Path, help='directory for the images and the outputs of the driving model on the NPU')
   parser.add_argument('--stats', type=Path, help='file for the results')
   args = parser.parse_args()
+  if args.sequences is not None:
+    sequences(args.segments, args.sequences)
+    return
   if args.export is None and not Params().get_bool('IsOffroad'):
     parser.exit(1, 'Run this check while offroad.\n')
   segments = {}
