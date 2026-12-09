@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Compare every integer layer of both NPU models on a Dragon with the exact arithmetic in tinygrad's calibrate.py. Stop openpilot first."""
+"""Compare the integer layers of the NPU models on a Dragon with their exact arithmetic. Stop openpilot first.
+
+npu_layers.py: the small driving model and driver monitoring, with tinygrad's examples/openpilot/hexagon/calibrate.py.
+npu_layers.py REFERENCE.npz: the big driving model with the file that hexagon/big/convert/reference.py made on a PC, and driver monitoring.
+"""
 import importlib
 import sys
 from pathlib import Path
@@ -81,11 +85,57 @@ def compare(name, hexagon, rng):
   return different == 0
 
 
+# Steps of the big model: (step, part) and the name of the result. Part 1 and 2 are inside a block, with the offset of the matrix engine.
+FEATURES = 150
+MAX_LAYER, MAX_OUTPUT = .6, 1.       # percent. One frame after eight empty ones is an extreme input for the output networks
+STAGES = [f'stages.{s}.blocks.{b}' for s, count in enumerate((3, 3, 27, 3)) for b in range(count)]
+VISION = {(100, 0): 'stem', **{(100 + s, 0): f'down{s}' for s in (1, 2, 3)}, **{(i, 0): name + '.x' for i, name in enumerate(STAGES, 1)},
+          **{(STAGES.index(f'stages.{s}.blocks.0') + 1, part): f'stages.{s}.blocks.0.{x}' for s in (2, 3) for part, x in ((1, 'n'), (2, 'h'))},
+          (FEATURES, 1): 'features'}
+POLICY = {(200 + 10 * k + i, 0): f'{side}.{i if i < 8 else "in"}' for k, side in enumerate(('off_policy', 'on_policy')) for i in (8, *range(8))}
+
+
+def compare_big(hexagon, path):
+  """The DSP computes the square roots of the norms in its own number format. Small differences grow from layer to layer."""
+  model, largest = hexagon.driving, 0.
+  with np.load(path) as data:
+    reference = dict(data)
+  model.views['pixels'][:] = reference['pixels']
+  model.views['desire'][:], model.views['traffic_convention'][:], model.views['action_t'][:] = 0, (1, 0), (.3, .5)
+
+  def start():                         # the model sees this frame and the one four frames before
+    model.start()
+    for _ in range(4):
+      model.run(FEATURES, bytearray(32 * 512 * 2))
+  start()
+  for (step, part), name in {**VISION, **POLICY}.items():
+    want = reference[name]
+    sites, channels = 288 if step >= 200 else len(want), want.shape[1]
+    if step >= 200:
+      start()
+    tensor = bytearray(sites * channels * 2)
+    model.run(step, tensor, part)
+    have = np.frombuffer(tensor, np.int16).reshape(sites // 32, channels // 32, 16, 32, 2).transpose(0, 2, 4, 1, 3).reshape(sites, channels)[-len(want):]
+    error = (have ^ (-32768 if part else 0)).astype(int) - want
+    relative = 100 * np.linalg.norm(error) / np.linalg.norm(want.astype(float))
+    largest = max(largest, relative)
+    print(f'  {name}: {np.count_nonzero(error)} of {error.size} values differ, by up to {np.abs(error).max()}, {relative:.3f} %')
+  start()
+  model.run()
+  error = 100 * np.linalg.norm(model.views['out'] - reference['outputs']) / np.linalg.norm(reference['outputs'])
+  passed = largest < MAX_LAYER and error < MAX_OUTPUT
+  verdict = 'passed' if passed else 'FAILED'
+  print(f'big driving: {len(VISION) + len(POLICY)} steps, largest difference {largest:.3f} %, outputs {error:.3f} %: {verdict}', flush=True)
+  return passed
+
+
 if __name__ == '__main__':
-  files = (*npu_program(MODELS_DIR), *(npu_model(MODELS_DIR, name)[0] for name in SOURCES))
-  dsp = Hexagon(*(path.read_bytes() for path in files))
+  big = len(sys.argv) > 1
+  shell, program, entry = npu_program(MODELS_DIR, big)
+  files = [npu_model(MODELS_DIR, name)[0] for name in ('big' if big else 'driving', 'monitoring')]
+  dsp = Hexagon(shell.read_bytes(), program.read_bytes(), entry, *(path.read_bytes() for path in files), big)
   try:
-    same = [compare(name, dsp, np.random.default_rng(1)) for name in SOURCES]
+    same = [compare('monitoring', dsp, np.random.default_rng(1)), compare_big(dsp, sys.argv[1]) if big else compare('driving', dsp, np.random.default_rng(1))]
   finally:
     dsp.close()
   sys.exit(0 if all(same) else 1)
