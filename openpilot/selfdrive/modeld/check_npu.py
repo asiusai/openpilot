@@ -7,6 +7,7 @@ tinygrad's examples/openpilot/hexagon/big/convert compares them with full precis
 --stats also measures time and power with both models at 20 Hz, and writes all results to a file. The power needs a Panda.
 --export writes camera images for tinygrad's examples/openpilot/hexagon/calibrate.py instead. That works on a PC too.
 --sequences writes the driving model's input of 100 consecutive frames of each drive, for quantize_policy.py.
+All of them warp the images with the camera calibration of each drive, from the log of the segment, as modeld does in the car.
 """
 import argparse
 import dataclasses
@@ -41,7 +42,7 @@ SYNC_WRITE = 2
 WIDTH, HEIGHT = _os_fisheye.width, _os_fisheye.height
 CAMERAS = {'driving': ('fcamera', 'ecamera'), 'monitoring': ('dcamera',)}
 MONITORING_TRANSFORM = np.linalg.inv(np.dot(dmonitoringmodel_intrinsics, np.linalg.inv(_os_fisheye.intrinsics))).astype(np.float32)
-RPY = np.array([0., .03, 0.], np.float32)        # all backends get the same typical calibration
+RPY = np.array([0., .03, 0.], np.float32)        # a typical calibration, for a segment without a log
 CONTROLS = {'desire_pulse': np.zeros(8, np.float32), 'traffic_convention': np.array([1, 0], np.float32), 'action_t': np.array([.3, .5], np.float32)}
 MAX_ERROR = .5                                   # percent of all outputs
 MAX_LATERAL, MAX_PROBABILITY = .05, .05          # m/s^2, and for driver monitoring
@@ -84,9 +85,25 @@ def recordings(name, count):
   return list(drives.values())[-count:]
 
 
-def driving_transforms():
+def calibration(segment):
+  """The camera calibration of a drive, as modeld gets it in the car: the last extrinsicsCalibration in the log of the segment.
+  The models see the road at another angle with a wrong calibration, and the NPU conversions have their ranges from correct images."""
+  from openpilot.tools.lib.logreader import LogReader
+  log = next((segment / n for n in ('rlog.zst', 'rlog', 'qlog.zst', 'qlog') if (segment / n).is_file()), None)
+  rpy = None
+  for m in LogReader(str(log)) if log else ():
+    try:
+      kind = m.which()
+    except Exception:          # a damaged event
+      continue
+    if kind == 'extrinsicsCalibration' and len(m.extrinsicsCalibration.rpyCalib) == 3:
+      rpy = np.array(m.extrinsicsCalibration.rpyCalib, np.float32)
+  return rpy if rpy is not None and 0 < np.abs(rpy).max() < .2 else RPY
+
+
+def driving_transforms(rpy):
   cameras = (_os_config.narrow_road, _os_config.wide_road)
-  return {name: get_warp_matrix(RPY, c.intrinsics, big).astype(np.float32) for name, c, big in zip(('img', 'big_img'), cameras, (False, True), strict=True)}
+  return {name: get_warp_matrix(rpy, c.intrinsics, big).astype(np.float32) for name, c, big in zip(('img', 'big_img'), cameras, (False, True), strict=True)}
 
 
 class FullPrecision:
@@ -126,8 +143,8 @@ class FullPrecision:
     return self.infer(), 0.
 
 
-def load(name: str, backend: str) -> Callable[[list[Any]], np.ndarray]:
-  """A function from camera images to the raw outputs"""
+def load(name: str, backend: str) -> Callable[[list[Any], np.ndarray], np.ndarray]:
+  """A function from camera images and the calibration to the raw outputs"""
   from openpilot.selfdrive.modeld import dmonitoringmodeld, modeld
   if backend == 'full':
     model = FullPrecision(name)
@@ -137,26 +154,35 @@ def load(name: str, backend: str) -> Callable[[list[Any]], np.ndarray]:
   else:
     run = cast(Any, HexagonMonitoringState(WIDTH, HEIGHT).run if backend == 'npu' else dmonitoringmodeld.ModelState(WIDTH, HEIGHT).run)
   if name == 'monitoring':
-    return lambda images: run(images[0], RPY, MONITORING_TRANSFORM)[0]
-  transforms = driving_transforms()
-  return lambda images: run(dict(zip(transforms, images, strict=True)), transforms, {k: v.copy() for k, v in CONTROLS.items()})['raw_pred']
+    return lambda images, rpy: run(images[0], rpy, MONITORING_TRANSFORM)[0]
+  transforms = {}
+
+  def driving(images, rpy):
+    if rpy.tobytes() not in transforms:      # the same tables as long as the calibration stays
+      transforms.clear()
+      transforms[rpy.tobytes()] = driving_transforms(rpy)
+    t = transforms[rpy.tobytes()]
+    return run(dict(zip(t, images, strict=True)), t, {k: v.copy() for k, v in CONTROLS.items()})['raw_pred']
+  return driving
 
 
 def replay(name, backend, segments, count):
   model, outputs, buffers = load(name, backend), [], [CameraBuffer() for _ in CAMERAS[name]]
   for segment in segments:
+    rpy = calibration(segment)
     for recorded in zip(*(frames(segment / f'{c}.mp4', count) for c in CAMERAS[name]), strict=False):
-      outputs.append(model([buffer.write(frame) for buffer, frame in zip(buffers, recorded, strict=True)]).copy())
+      outputs.append(model([buffer.write(frame) for buffer, frame in zip(buffers, recorded, strict=True)], rpy).copy())
   return np.array(outputs, np.float64)
 
 
 def record(segments, count, directory):
   """The images that the driving model on the NPU sees, and its outputs"""
-  transforms, buffers = driving_transforms(), [CameraBuffer() for _ in CAMERAS['driving']]
+  buffers = [CameraBuffer() for _ in CAMERAS['driving']]
   model = HexagonModelState(WIDTH, HEIGHT)
   directory.mkdir(parents=True, exist_ok=True)
   for segment in segments:
     model.model.reset()
+    transforms = driving_transforms(calibration(segment))
     pixels, outputs = [], []
     for recorded in zip(*(frames(segment / f'{c}.mp4', count) for c in CAMERAS['driving']), strict=False):
       images = [buffer.write(frame) for buffer, frame in zip(buffers, recorded, strict=True)]
@@ -201,16 +227,16 @@ def paced(name, backend, segment, ready, begin, results):
   images = []
   for recorded in zip(*(list(frames(segment / f'{c}.mp4', 160))[::20] for c in CAMERAS[name]), strict=True):
     images.append([CameraBuffer().write(frame) for frame in recorded])
-  model = load(name, backend)
+  model, rpy = load(name, backend), calibration(segment)
   os.sched_setaffinity(0, {7})
-  model(images[0])
+  model(images[0], rpy)
   ready.wait()
   begin.acquire()
   start, ms, late = time.monotonic() + (0 if name == 'driving' else .025), [], 0
   for i in range(WARM_FRAMES + MEASURED_FRAMES):
     time.sleep(max(0, start + i * .05 - time.monotonic()))
     t = time.monotonic()
-    model(images[i % len(images)])
+    model(images[i % len(images)], rpy)
     if i >= WARM_FRAMES:
       ms.append(1000 * (time.monotonic() - t))
       late += time.monotonic() > start + (i + 1) * .05
@@ -288,9 +314,10 @@ def monitoring_planes(frame):
 
 def export(name, segments, directory, count):
   """The input planes of the first layer: for driving, each camera four frames ago and now"""
-  samplers, transforms = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)], list(driving_transforms().values())
+  samplers = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)]
   directory.mkdir(parents=True, exist_ok=True)
   for segment in segments:
+    transforms = list(driving_transforms(calibration(segment)).values())
     wanted, history, found = {int(i) for i in np.linspace(4, 1190, count)}, [], []
     for i, images in enumerate(zip(*(frames(segment / f'{c}.mp4', 1200) for c in CAMERAS[name]), strict=False)):
       history = history[-4:] + [images]
@@ -311,10 +338,10 @@ def export(name, segments, directory, count):
 
 def sequences(segments, directory, count=100):
   """The input planes of consecutive frames of the driving model, as modeld makes them: (count, 2, 6, 128, 256)"""
-  samplers, transforms = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)], list(driving_transforms().values())
+  samplers = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)]
   directory.mkdir(parents=True, exist_ok=True)
   for segment in segments:
-    found = []
+    transforms, found = list(driving_transforms(calibration(segment)).values()), []
     for images in zip(*(frames(segment / f'{c}.mp4', count) for c in CAMERAS['driving']), strict=False):
       planes = np.empty((2, 6, 128, 256), np.uint8)
       for camera, (sampler, transform, image) in enumerate(zip(samplers, transforms, images, strict=True)):
