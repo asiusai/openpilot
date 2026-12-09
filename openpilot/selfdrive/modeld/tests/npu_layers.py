@@ -13,7 +13,8 @@ import numpy as np
 from openpilot.common.basedir import BASEDIR
 from openpilot.selfdrive.modeld import check_npu
 from openpilot.selfdrive.modeld.check_npu import HEIGHT, WIDTH
-from openpilot.selfdrive.modeld.dragon_backend import SOURCES, npu_model, npu_program
+from openpilot.selfdrive.modeld.dragon_backend import npu_program
+from openpilot.selfdrive.modeld import npu_models
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR
 from openpilot.selfdrive.modeld.hexagon_model import CameraSampler, HexagonMonitoringState
 from openpilot.selfdrive.modeld.hexagond import Hexagon
@@ -52,9 +53,9 @@ def camera_frame(rng):
 
 def compare(name, hexagon, rng):
   calibrate = importlib.import_module('calibrate')
-  with np.load(MODELS_DIR / f'driving_npu/{name}-calibration.npz') as data:
+  with np.load(npu_models.calibration(name)) as data:
     calibration = dict(data)
-  graph = calibrate.Graph(name, MODELS_DIR / SOURCES[name], calibration['names'])
+  graph = calibrate.Graph(name, MODELS_DIR / npu_models.SOURCES[name], calibration['names'])
   integer, model, wanted = calibrate.integer(name, graph, calibration), getattr(hexagon, name), []
   model.start()
   if name == 'driving':
@@ -132,7 +133,7 @@ def compare_big(hexagon, path):
 if __name__ == '__main__':
   big = len(sys.argv) > 1
   shell, program, entry = npu_program(MODELS_DIR, big)
-  files = [npu_model(MODELS_DIR, name)[0] for name in ('big' if big else 'driving', 'monitoring')]
+  files = [npu_models.npu_model(MODELS_DIR, name)[0] for name in ('big' if big else 'driving', 'monitoring')]
   dsp = Hexagon(shell.read_bytes(), program.read_bytes(), entry, *(path.read_bytes() for path in files), big)
   try:
     same = [compare('monitoring', dsp, np.random.default_rng(1)), compare_big(dsp, sys.argv[1]) if big else compare('driving', dsp, np.random.default_rng(1))]

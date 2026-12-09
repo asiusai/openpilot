@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Compare the NPU and the GPU models with the full-precision models on recorded drives. Run it offroad on a Dragon while openpilot runs.
 
-Run it for each new model before you publish its calibration. Without arguments it uses the newest recordings of the device.
-With BIG_NPU, hexagond serves the big driving model. It has no ONNX file: --outputs saves its images and outputs, and on a PC score.py in
-tinygrad's examples/openpilot/hexagon/big/convert compares them with full precision. The check then only compares driver monitoring.
+Run it for each new model before you publish its conversion. Without arguments it uses the newest recordings of the device.
+The images get the camera calibration of each drive, from the log of the segment, as modeld does in the car.
 --stats also measures time and power with both models at 20 Hz, and writes all results to a file. The power needs a Panda.
---export writes camera images for tinygrad's examples/openpilot/hexagon/calibrate.py instead. That works on a PC too.
---sequences writes the driving model's input of 100 consecutive frames of each drive, for quantize_policy.py.
-All of them warp the images with the camera calibration of each drive, from the log of the segment, as modeld does in the car.
+--drives runs the driving model that hexagond serves, small or big, on the drive files of tinygrad's examples/openpilot/hexagon/export_images.py,
+and saves its outputs. score.py there compares them with full precision on a PC: drives of other devices too, with desires and both traffic sides.
 """
 import argparse
 import dataclasses
@@ -31,10 +29,10 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.transformations.camera import _os_config, _os_fisheye
 from openpilot.common.transformations.model import DM_INPUT_SIZE, dmonitoringmodel_intrinsics, get_warp_matrix
-from openpilot.selfdrive.modeld.dragon_backend import SOURCES, npu_model
 from openpilot.selfdrive.modeld.fastrpc import SharedMemory
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR
 from openpilot.selfdrive.modeld.hexagon_model import DMA_BUF_SYNC, SYNC_END, CameraSampler, HexagonModelState, HexagonMonitoringState
+from openpilot.selfdrive.modeld.npu_models import SOURCES, description
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
@@ -86,19 +84,19 @@ def recordings(name, count):
 
 
 def calibration(segment):
-  """The camera calibration of a drive, as modeld gets it in the car: the last extrinsicsCalibration in the log of the segment.
+  """The camera calibration of a drive, as modeld gets it in the car: the first extrinsicsCalibration in the log of the segment.
   The models see the road at another angle with a wrong calibration, and the NPU conversions have their ranges from correct images."""
-  from openpilot.tools.lib.logreader import LogReader
-  log = next((segment / n for n in ('rlog.zst', 'rlog', 'qlog.zst', 'qlog') if (segment / n).is_file()), None)
-  rpy = None
-  for m in LogReader(str(log)) if log else ():
-    try:
-      kind = m.which()
-    except Exception:          # a damaged event
-      continue
-    if kind == 'extrinsicsCalibration' and len(m.extrinsicsCalibration.rpyCalib) == 3:
-      rpy = np.array(m.extrinsicsCalibration.rpyCalib, np.float32)
-  return rpy if rpy is not None and 0 < np.abs(rpy).max() < .2 else RPY
+  import zstandard
+  from openpilot.cereal import log
+  path = next((segment / n for n in ('rlog.zst', 'qlog.zst') if (segment / n).is_file()), None)
+  try:
+    for m in log.Event.read_multiple_bytes(zstandard.ZstdDecompressor().decompressobj().decompress(path.read_bytes())) if path else ():
+      if m.which() == 'extrinsicsCalibration' and len(m.extrinsicsCalibration.rpyCalib) == 3:
+        rpy = np.array(m.extrinsicsCalibration.rpyCalib, np.float32)
+        return rpy if 0 < np.abs(rpy).max() < .2 else RPY
+  except Exception:          # a damaged log
+    pass
+  return RPY
 
 
 def driving_transforms(rpy):
@@ -117,7 +115,7 @@ class FullPrecision:
     self.inputs = {k: np.zeros(v.shape, np.uint8 if v.dtype == dtypes.uint8 else np.float32) for k, v in runner.graph_inputs.items()}
     self.jit = TinyJit(lambda **inputs: {k: v.realize() for k, v in runner(inputs).items()})
     self.tensor, self.parser = Tensor, Parser()
-    self.slices = {k: slice(*v) for k, v in npu_model(MODELS_DIR, name)[1]['output_slices'].items()}
+    self.slices = {k: slice(*v) for k, v in description(name)['output_slices'].items()}
     self.samplers = [CameraSampler(WIDTH, HEIGHT) for _ in CAMERAS[name]]
 
   def infer(self):
@@ -175,22 +173,22 @@ def replay(name, backend, segments, count):
   return np.array(outputs, np.float64)
 
 
-def record(segments, count, directory):
-  """The images that the driving model on the NPU sees, and its outputs"""
-  buffers = [CameraBuffer() for _ in CAMERAS['driving']]
+def drives(files, directory):
+  """The outputs of the driving model that hexagond serves, for each frame of the drive files"""
   model = HexagonModelState(WIDTH, HEIGHT)
   directory.mkdir(parents=True, exist_ok=True)
-  for segment in segments:
+  for path in files:
+    with np.load(path) as data:
+      planes, desire, traffic, delays = (data[k] for k in ('planes', 'desire', 'traffic_convention', 'action_t'))
     model.model.reset()
-    transforms = driving_transforms(calibration(segment))
-    pixels, outputs = [], []
-    for recorded in zip(*(frames(segment / f'{c}.mp4', count) for c in CAMERAS['driving']), strict=False):
-      images = [buffer.write(frame) for buffer, frame in zip(buffers, recorded, strict=True)]
-      model.run(dict(zip(transforms, images, strict=True)), transforms, {k: v.copy() for k, v in CONTROLS.items()})
-      pixels.append(model.views['pixels'].copy())
+    model.views['traffic_convention'][:], model.views['action_t'][:] = traffic, delays
+    outputs = []
+    for image, pulse in zip(planes, desire, strict=True):
+      model.views['pixels'][:], model.views['desire'][:] = image, pulse
+      model.model.run()
       outputs.append(model.views['out'].copy())
-    np.savez(directory / f'{segment.name}.npz', pixels=np.array(pixels), outputs=np.array(outputs))
-    print(f'  {segment.name}: {len(outputs)} frames saved', flush=True)
+    np.save(directory / f'{path.stem}.npy', np.array(outputs))
+  print(f'{"big" if model.big else "small"} driving model: the outputs of {len(files)} drives are in {directory}', flush=True)
   model.model.close()
 
 
@@ -202,7 +200,7 @@ def serves_big_model():
 
 def check(name, segments, count):
   print(f'{name}: {len(segments)} drives, {count} frames each', flush=True)
-  slices, result = npu_model(MODELS_DIR, name)[1]['output_slices'], {}
+  slices, result = description(name)['output_slices'], {}
   full = replay(name, 'full', segments, count)
   for backend in ('gpu', 'npu'):
     output = replay(name, backend, segments, count)
@@ -301,7 +299,7 @@ def measure(segments):
   return result
 
 
-# ***** calibration images *****
+# ***** driver monitoring images *****
 
 def monitoring_planes(frame):
   """The scaled image as the 16 input planes of the first layer: the pixels of each 4 x 4 block"""
@@ -312,82 +310,34 @@ def monitoring_planes(frame):
   return image.reshape(height // 4, 4, width // 4, 4).transpose(1, 3, 0, 2).reshape(16, height // 4, width // 4)
 
 
-def export(name, segments, directory, count):
-  """The input planes of the first layer: for driving, each camera four frames ago and now"""
-  samplers = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)]
-  directory.mkdir(parents=True, exist_ok=True)
-  for segment in segments:
-    transforms = list(driving_transforms(calibration(segment)).values())
-    wanted, history, found = {int(i) for i in np.linspace(4, 1190, count)}, [], []
-    for i, images in enumerate(zip(*(frames(segment / f'{c}.mp4', 1200) for c in CAMERAS[name]), strict=False)):
-      history = history[-4:] + [images]
-      if i not in wanted:
-        continue
-      if name == 'monitoring':
-        found.append(monitoring_planes(images[0]))
-        continue
-      planes = np.empty((2, 2, 6, 128, 256), np.uint8)
-      for camera, (sampler, transform) in enumerate(zip(samplers, transforms, strict=True)):
-        for k, t in enumerate((0, 4)):
-          sampler.run(history[t][camera], transform, planes[camera, k])
-      found.append(planes.reshape(24, 128, 256))
-    if found:
-      np.save(directory / f'{name}-{segment.name}.npy', np.array(found))
-      print(segment.name, len(found), 'images', flush=True)
-
-
-def sequences(segments, directory, count=100):
-  """The input planes of consecutive frames of the driving model, as modeld makes them: (count, 2, 6, 128, 256)"""
-  samplers = [CameraSampler(WIDTH, HEIGHT) for _ in range(2)]
-  directory.mkdir(parents=True, exist_ok=True)
-  for segment in segments:
-    transforms, found = list(driving_transforms(calibration(segment)).values()), []
-    for images in zip(*(frames(segment / f'{c}.mp4', count) for c in CAMERAS['driving']), strict=False):
-      planes = np.empty((2, 6, 128, 256), np.uint8)
-      for camera, (sampler, transform, image) in enumerate(zip(samplers, transforms, images, strict=True)):
-        sampler.run(image, transform, planes[camera])
-      found.append(planes)
-    if len(found) == count:
-      np.save(directory / f'{segment.name}.npy', np.array(found))
-      print(segment.name, count, 'frames', flush=True)
-
-
 def main():
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-  parser.add_argument('segments', nargs='*', type=Path, help='recorded segments')
+  parser.add_argument('segments', nargs='*', type=Path, help='recorded segments, or drive files with --drives')
   parser.add_argument('--model', choices=tuple(CAMERAS), action='append')
   parser.add_argument('--frames', type=int, default=200)
-  parser.add_argument('--export', type=Path, help='directory for calibration images')
-  parser.add_argument('--sequences', type=Path, help='directory for consecutive frames of the driving model, for quantize_policy.py')
-  parser.add_argument('--outputs', type=Path, help='directory for the images and the outputs of the driving model on the NPU')
+  parser.add_argument('--drives', type=Path, help='directory for the outputs of the driving model on the NPU')
   parser.add_argument('--stats', type=Path, help='file for the results')
   args = parser.parse_args()
-  if args.sequences is not None:
-    sequences(args.segments, args.sequences)
-    return
-  if args.export is None and not Params().get_bool('IsOffroad'):
+  if not Params().get_bool('IsOffroad'):
     parser.exit(1, 'Run this check while offroad.\n')
+  if args.drives is not None:
+    drives(args.segments, args.drives)
+    return
   segments = {}
   for name in args.model or CAMERAS:
     segments[name] = [s for s in args.segments if all((s / f'{c}.mp4').is_file() for c in CAMERAS[name])] or recordings(name, 4)
     if not segments[name]:
       parser.exit(1, f'No recordings for the {name} model.\n')
-  if args.export is not None:
-    for name, found in segments.items():
-      export(name, found, args.export, min(args.frames, 40))
-    return
   if args.stats is not None and len(segments) < len(CAMERAS):
     parser.exit(1, 'The time and power test needs both models.\n')
   HARDWARE.set_power_save(False)        # the models use CPU 7
   try:
-    if 'driving' in segments and args.outputs is not None:
-      record(segments['driving'], args.frames, args.outputs)
     if big := 'driving' in segments and serves_big_model():
-      print('driving: hexagond serves the big model. Compare its outputs from --outputs on a PC with score.py', flush=True)
+      print('driving: hexagond serves the big model. It has no ONNX file: compare it with --drives and score.py', flush=True)
     results = {name: check(name, found, args.frames) for name, found in segments.items() if not (big and name == 'driving')}
     if args.stats is not None:
       print('time and power, both models at 20 Hz', flush=True)
-      sources = {name: npu_model(MODELS_DIR, 'big' if big and name == 'driving' else name)[1]['source_sha256'] for name in CAMERAS}
+      sources = {name: description('big' if big and name == 'driving' else name)['source_sha256'] for name in CAMERAS}
       load_result = measure({name: found[0] for name, found in segments.items()})
       args.stats.write_text(json.dumps({'models': sources, 'accuracy': results, 'load': load_result}, indent=2) + '\n')
   finally:
