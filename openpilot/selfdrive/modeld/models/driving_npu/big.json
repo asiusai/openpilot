@@ -1,0 +1,21 @@
+{
+  "source_sha256": "165e00a350b6361bf8fb06c296fb8e5f1f5b65464b48836bb88080f32d2b1ed0",
+  "url": "https://huggingface.co/karelnagel/openpilot-big-npu/resolve/d12e6ab546c04e5c21e791a1d7b3014509eb5312/big.bin",
+  "size": 422159360,
+  "model_sha256": "be75ec617879f3214f6f1986c241b984989b5ac66dc68a801b6bb619faaf1e64",
+  "output_slices": {
+    "lane_lines": [0, 528],
+    "lane_lines_prob": [528, 536],
+    "road_edges": [536, 800],
+    "meta": [800, 855],
+    "desire_pred": [855, 887],
+    "pose": [887, 899],
+    "wide_from_device_euler": [899, 905],
+    "road_transform": [905, 917],
+    "plan": [917, 1907],
+    "lead": [1907, 2051],
+    "lead_prob": [2051, 2054],
+    "desire_state": [2054, 2062],
+    "action": [2062, 2066]
+  }
+}
