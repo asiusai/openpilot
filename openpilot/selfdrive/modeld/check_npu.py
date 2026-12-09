@@ -2,6 +2,8 @@
 """Compare the NPU and the GPU models with the full-precision models on recorded drives. Run it offroad on a Dragon while openpilot runs.
 
 Run it for each new model before you publish its calibration. Without arguments it uses the newest recordings of the device.
+With BIG_NPU, hexagond serves the big driving model. It has no ONNX file: --outputs saves its images and outputs, and on a PC score.py in
+tinygrad's examples/openpilot/hexagon/big/convert compares them with full precision. The check then only compares driver monitoring.
 --stats also measures time and power with both models at 20 Hz, and writes all results to a file. The power needs a Panda.
 --export writes camera images for tinygrad's examples/openpilot/hexagon/calibrate.py instead. That works on a PC too.
 """
@@ -147,6 +149,30 @@ def replay(name, backend, segments, count):
   return np.array(outputs, np.float64)
 
 
+def record(segments, count, directory):
+  """The images that the driving model on the NPU sees, and its outputs"""
+  transforms, buffers = driving_transforms(), [CameraBuffer() for _ in CAMERAS['driving']]
+  model = HexagonModelState(WIDTH, HEIGHT)
+  directory.mkdir(parents=True, exist_ok=True)
+  for segment in segments:
+    model.model.reset()
+    pixels, outputs = [], []
+    for recorded in zip(*(frames(segment / f'{c}.mp4', count) for c in CAMERAS['driving']), strict=False):
+      images = [buffer.write(frame) for buffer, frame in zip(buffers, recorded, strict=True)]
+      model.run(dict(zip(transforms, images, strict=True)), transforms, {k: v.copy() for k, v in CONTROLS.items()})
+      pixels.append(model.views['pixels'].copy())
+      outputs.append(model.views['out'].copy())
+    np.savez(directory / f'{segment.name}.npz', pixels=np.array(pixels), outputs=np.array(outputs))
+    print(f'  {segment.name}: {len(outputs)} frames saved', flush=True)
+  model.model.close()
+
+
+def serves_big_model():
+  model = HexagonModelState(WIDTH, HEIGHT)
+  model.model.close()
+  return model.big
+
+
 def check(name, segments, count):
   print(f'{name}: {len(segments)} drives, {count} frames each', flush=True)
   slices, result = npu_model(MODELS_DIR, name)[1]['output_slices'], {}
@@ -287,6 +313,7 @@ def main():
   parser.add_argument('--model', choices=tuple(CAMERAS), action='append')
   parser.add_argument('--frames', type=int, default=200)
   parser.add_argument('--export', type=Path, help='directory for calibration images')
+  parser.add_argument('--outputs', type=Path, help='directory for the images and the outputs of the driving model on the NPU')
   parser.add_argument('--stats', type=Path, help='file for the results')
   args = parser.parse_args()
   if args.export is None and not Params().get_bool('IsOffroad'):
@@ -304,10 +331,14 @@ def main():
     parser.exit(1, 'The time and power test needs both models.\n')
   HARDWARE.set_power_save(False)        # the models use CPU 7
   try:
-    results = {name: check(name, found, args.frames) for name, found in segments.items()}
+    if 'driving' in segments and args.outputs is not None:
+      record(segments['driving'], args.frames, args.outputs)
+    if big := 'driving' in segments and serves_big_model():
+      print('driving: hexagond serves the big model. Compare its outputs from --outputs on a PC with score.py', flush=True)
+    results = {name: check(name, found, args.frames) for name, found in segments.items() if not (big and name == 'driving')}
     if args.stats is not None:
       print('time and power, both models at 20 Hz', flush=True)
-      sources = {name: npu_model(MODELS_DIR, name)[1]['source_sha256'] for name in CAMERAS}
+      sources = {name: npu_model(MODELS_DIR, 'big' if big and name == 'driving' else name)[1]['source_sha256'] for name in CAMERAS}
       load_result = measure({name: found[0] for name, found in segments.items()})
       args.stats.write_text(json.dumps({'models': sources, 'accuracy': results, 'load': load_result}, indent=2) + '\n')
   finally:
