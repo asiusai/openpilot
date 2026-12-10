@@ -32,7 +32,6 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
-from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.hardware.usb import cable_connected, usb_host_connected
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
@@ -44,7 +43,6 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
-from openpilot.selfdrive.modeld.dragon_backend import backend
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -243,17 +241,6 @@ class ModelState:
     self.prev_desire[:] = 0
 
 
-def load_small_model(cam_w: int, cam_h: int):
-  if ASIUS_HARDWARE:
-    params = Params()
-    cloudlog.info("Dragon driving backend: %s", backend(params))
-    from openpilot.selfdrive.modeld.hexagon_model import HexagonModelState
-    model = HexagonModelState(cam_w, cam_h)       # hexagond decides between the small and the big model
-    cloudlog.info("Dragon driving model on the NPU: %s", "big" if model.big else "small")
-    return model
-  return ModelState(cam_w, cam_h, False)
-
-
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -319,7 +306,7 @@ def main(demo=False):
     else:
       params.put_bool("ChestnutActive", model is not None)
 
-  small_model = load_small_model(cam_w, cam_h) if model is None or CHESTNUT else None
+  small_model = ModelState(cam_w, cam_h, False) if model is None or CHESTNUT else None
   if model is None:
     model = small_model
   assert model is not None
