@@ -27,19 +27,19 @@ Stage 2 runs at the rate of the engine, and stage 3 at the rate of the memory.
 ## Use
 
 A Dragon drives with this model while the param `BigModel` is on (the default).
-The model file is the Git LFS file [`../models/big.bin`](../models) (422 MB).
+The model file is [`../models/big.safetensors`](../models) (424 MB), a Git LFS file.
 
 | File | Use |
 | --- | --- |
 | `big.dsp`, `big.c` and the header files | The DSP program and its source. Driver monitoring comes from `../dsp` |
 | `build.sh` | Build the DSP program. It needs the tools of [`../dsp/build.sh`](../README.md#build-the-dsp-program) |
 | `../convert/big/` | Make the model file on a PC |
-| `../models/big.bin`, `../models/models.json` | The model file and its hash |
+| `../models/big.safetensors` | The model file |
 | `../tests/npu_layers.py`, `../tests/npu_drive.py`, `../check_npu.py` | Compare the layers with the exact arithmetic, run simulated drives, and run the test drives for `../convert/big/score.py` |
 
 ## A new model
 
-The model can come from any comma big model with the same structure, also from an open pull request: `models.json` records the SHA-256 of its `big_driving_tinygrad.pkl`.
+The model can come from any comma big model with the same structure, also from an open pull request: the metadata of the model file records the SHA-256 of its `big_driving_tinygrad.pkl`.
 You need PyTorch, a GPU with 24 GB, and the exports of [the small models](../README.md#a-new-model): about 800 windows files in `calibration`,
 150 in `test`, with uncalibrated ones in both. All scripts run in one work folder:
 

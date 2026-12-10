@@ -1,5 +1,6 @@
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.npu.model_files import MODELS, SMALL_SOURCES, SOURCES, description, sha256
+from openpilot.selfdrive.npu import layout
+from openpilot.selfdrive.npu.model_files import SMALL_SOURCES, SOURCES, description, path, sha256
 
 
 class TestNpuModels(OpenpilotTestCase):
@@ -9,7 +10,7 @@ class TestNpuModels(OpenpilotTestCase):
       with self.subTest(source):
         self.assertEqual(description(name)['source_sha256'], sha256(SOURCES / source))
 
-  def test_model_files_belong_to_models_json(self):
+  def test_model_files_give_their_dsp_bytes(self):
     for name in ('driving', 'monitoring', 'big'):
       with self.subTest(name):
-        self.assertEqual(description(name)['model_sha256'], sha256(MODELS / f'{name}.bin'))
+        layout.build(path(name))          # it checks the SHA-256 of the bytes
