@@ -5,10 +5,15 @@ set -e
 # copy in the checkout they switch to.
 cd "$(dirname "$0")/.."
 
-# Asius: a Dragon skips the LFS files that it does not drive with: comma's GPU models, comma's updater, and the calibration
-# files of the NPU models. lfs.py reads this setting; tests get a skipped file with npu_models.lfs_file().
-if [ -f /ASIUS ]; then
-  M=openpilot/selfdrive/modeld/models
-  git config --local lfs.fetchexclude "$M/big_driving_tinygrad.pkl,$M/big_driving_warp_*,$M/driving_supercombo.onnx,$M/dmonitoring_model.onnx,$M/driving_npu/*_calibration.npz,openpilot/common/hardware/comma/updater"
-fi
+# Asius: each device skips the LFS files of the other device. A Dragon (/ASIUS) runs its models on the NPU: it skips comma's model files,
+# comma's updater and the calibration files of the NPU models. A comma device (/AGNOS) skips the NPU models. A PC gets all files.
+# LFS_DEVICE=asius|comma|pc selects it for a checkout made elsewhere, for example a factory image. lfs.py reads lfs.fetchexclude.
+device=${LFS_DEVICE:-$(if [ -f /ASIUS ]; then echo asius; elif [ -f /AGNOS ]; then echo comma; else echo pc; fi)}
+M=openpilot/selfdrive/modeld/models
+case $device in
+  asius) git config --local lfs.fetchexclude "$M/*.onnx,$M/big_driving_*,openpilot/common/hardware/comma/updater,openpilot/selfdrive/npu/models/*_calibration.npz" ;;
+  comma) git config --local lfs.fetchexclude "openpilot/selfdrive/npu/models" ;;
+  pc) ;;
+  *) echo "LFS_DEVICE must be asius, comma or pc" >&2; exit 1 ;;
+esac
 exec ./lfs.py "$@"
