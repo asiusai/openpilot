@@ -8,7 +8,7 @@ from openpilot.selfdrive.npu.hexagon_model import HexagonModelState
 
 
 def main(demo=False):
-  modeld.ModelState = lambda cam_w, cam_h, chestnut: HexagonModelState(cam_w, cam_h)      # the stock loop makes its model with this name
+  modeld.ModelState = lambda cam_w, cam_h, chestnut: HexagonModelState(cam_w, cam_h)  # ty: ignore[invalid-assignment]  # the stock loop makes its model with this name
   modeld.main(demo)
 
 
