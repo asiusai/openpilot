@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 from openpilot.common.transformations.camera import _os_config, _os_fisheye
 from openpilot.common.transformations.model import get_warp_matrix
-from openpilot.selfdrive.modeld import check_npu
+from openpilot.selfdrive.npu import check_npu
 from openpilot.selfdrive.npu.hexagon_model import CameraSampler
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
