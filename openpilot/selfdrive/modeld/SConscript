@@ -1,7 +1,5 @@
 import ctypes.util
 import glob
-import hashlib
-import json
 import os
 from SCons.Script import Action, Value
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
@@ -11,6 +9,17 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 
 Import('env', 'arch', 'ASIUS_HARDWARE')
+
+# Asius: a Dragon runs both models on its NPU (models/driving_npu) and builds no tinygrad models. It skips the ONNX files (tools/lfs.sh):
+# their LFS pointers have the hashes. Each ONNX file needs its own conversion: see models/README.md.
+if ASIUS_HARDWARE and arch == 'comma_arm64':
+  from openpilot.selfdrive.modeld.npu_models import description, sha256
+  update_tinygrad(env.Dir("#").abspath)      # the DSP programs are in tinygrad_repo
+  for name, onnx in (('driving', 'driving_supercombo.onnx'), ('monitoring', 'dmonitoring_model.onnx')):
+    if sha256(File(f'models/{onnx}').abspath) != description(name)['source_sha256']:
+      print(f'There is no NPU conversion for this {onnx}. Make one: see selfdrive/modeld/models/README.md')
+      Exit(1)
+  Return()
 
 # TODO: add GCC support to tinygrad?
 # tinygrad's CPU:LLVM backend requires libLLVM, skip the build on PC if it's not available
@@ -22,8 +31,6 @@ lenv = env.Clone()
 lenv.PrependENVPath('PYTHONPATH', Dir('#tinygrad_repo').abspath)
 
 tinygrad_root = env.Dir("#").abspath
-if ASIUS_HARDWARE and arch == 'comma_arm64':
-  update_tinygrad(tinygrad_root)
 tinygrad_files = ["#"+x for x in glob.glob(env.Dir("#tinygrad_repo").relpath + "/**", recursive=True, root_dir=tinygrad_root)
                   if 'pycache' not in x and 'openpilot/hexagon' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]   # the NPU has its own targets
 
@@ -36,8 +43,6 @@ else:
   # Use Apple's clang for the CPU helper runtime without requiring libLLVM.
   tg_flags = 'DEV=METAL HCQ_RUNTIME_DEV=CPU:CLANG JIT=2' if arch == 'Darwin' else 'DEV=CPU:LLVM'
 
-driving_tg_flags = tg_flags.replace(' NOLOCALS=1', '') if ASIUS_HARDWARE else tg_flags
-
 # tinygrad calls brew which needs a $HOME in the env
 mac_brew_string = f'HOME={os.path.expanduser("~")}' if arch == 'Darwin' else ''
 
@@ -46,9 +51,9 @@ compiler = Dir('#tinygrad_repo/examples/openpilot').abspath
 # build on all cores
 taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
 
-def compile_model(onnx_path, pkl_path, flags=tg_flags):
+def compile_model(onnx_path, pkl_path):
   onnx_path, target_pkl_path = File(onnx_path).abspath, File(pkl_path).abspath
-  cmd = (f'{flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_onnx.py" '
+  cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_onnx.py" '
          f'"{onnx_path}" "{target_pkl_path}" --out-of-band --benchmark-runs 1')
   lenv.Command(
     target_pkl_path,
@@ -57,21 +62,13 @@ def compile_model(onnx_path, pkl_path, flags=tg_flags):
   )
 
 compile_model('models/dmonitoring_model.onnx', 'models/dmonitoring_model_tinygrad.pkl')
-compile_model('models/driving_supercombo.onnx', 'models/driving_tinygrad.pkl', driving_tg_flags)
-
-# The NPU models of a Dragon are in the submodule npu_models_repo. Each ONNX file needs its own conversion: see models/README.md.
-if ASIUS_HARDWARE and arch == 'comma_arm64':
-  npu_pins = json.loads(File('#npu_models_repo/models.json').get_contents())
-  for name, onnx in (('driving', 'driving_supercombo.onnx'), ('monitoring', 'dmonitoring_model.onnx')):
-    if hashlib.sha256(File(f'models/{onnx}').get_contents()).hexdigest() != npu_pins[name]['source_sha256']:
-      print(f'There is no NPU conversion for this {onnx}. Make one: see selfdrive/modeld/models/README.md')
-      Exit(1)
+compile_model('models/driving_supercombo.onnx', 'models/driving_tinygrad.pkl')
 
 model_w, model_h = MEDMODEL_INPUT_SIZE
 for cam_w, cam_h in camera_configs:
   warp_pkl_path = File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
   stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
-  cmd = (f'{driving_tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
+  cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
          f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{stride * (y_height + uv_height)} '
          f'--warp-to {model_w}x{model_h} --layout yuv420 --frames 2 '
          f'--output {warp_pkl_path}')

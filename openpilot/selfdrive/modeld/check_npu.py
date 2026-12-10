@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the NPU and the GPU models with the full-precision models on recorded drives. Run it offroad on a Dragon while openpilot runs.
+"""Compare the NPU models with the full-precision models on recorded drives. Run it offroad on a Dragon while openpilot runs.
 
 Run it for each new model before you publish its conversion. Without arguments it uses the newest recordings of the device.
 The images get the camera calibration of each drive, from the log of the segment, as modeld does in the car.
@@ -30,9 +30,8 @@ from openpilot.common.params import Params
 from openpilot.common.transformations.camera import _os_config, _os_fisheye
 from openpilot.common.transformations.model import DM_INPUT_SIZE, dmonitoringmodel_intrinsics, get_warp_matrix
 from openpilot.selfdrive.modeld.fastrpc import SharedMemory
-from openpilot.selfdrive.modeld.helpers import MODELS_DIR
 from openpilot.selfdrive.modeld.hexagon_model import DMA_BUF_SYNC, SYNC_END, CameraSampler, HexagonModelState, HexagonMonitoringState
-from openpilot.selfdrive.modeld.npu_models import SOURCES, description
+from openpilot.selfdrive.modeld.npu_models import description, source
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
@@ -105,11 +104,11 @@ def driving_transforms(rpy):
 
 
 class FullPrecision:
-  """The ONNX file in single precision, with the interfaces of the GPU models"""
+  """The ONNX file in single precision, with the interfaces of the NPU models"""
   def __init__(self, name):
     from tinygrad import Tensor, TinyJit, dtypes
     from tinygrad.nn.onnx import OnnxRunner
-    runner = OnnxRunner(MODELS_DIR / SOURCES[name])
+    runner = OnnxRunner(source(name))
     runner.graph_values = {k: v.float().realize() if isinstance(v, Tensor) and v.dtype == dtypes.float16 else v for k, v in runner.graph_values.items()}
     runner.graph_nodes = tuple(dataclasses.replace(n, opts={**n.opts, 'to': 1}) if n.op == 'Cast' and n.opts['to'] == 10 else n for n in runner.graph_nodes)
     self.inputs = {k: np.zeros(v.shape, np.uint8 if v.dtype == dtypes.uint8 else np.float32) for k, v in runner.graph_inputs.items()}
@@ -143,14 +142,11 @@ class FullPrecision:
 
 def load(name: str, backend: str) -> Callable[[list[Any], np.ndarray], np.ndarray]:
   """A function from camera images and the calibration to the raw outputs"""
-  from openpilot.selfdrive.modeld import dmonitoringmodeld, modeld
   if backend == 'full':
     model = FullPrecision(name)
     run = cast(Any, model.run_driving if name == 'driving' else model.run_monitoring)
-  elif name == 'driving':
-    run = cast(Any, HexagonModelState(WIDTH, HEIGHT).run if backend == 'npu' else modeld.ModelState(WIDTH, HEIGHT, False).run)
   else:
-    run = cast(Any, HexagonMonitoringState(WIDTH, HEIGHT).run if backend == 'npu' else dmonitoringmodeld.ModelState(WIDTH, HEIGHT).run)
+    run = cast(Any, HexagonModelState(WIDTH, HEIGHT).run if name == 'driving' else HexagonMonitoringState(WIDTH, HEIGHT).run)
   if name == 'monitoring':
     return lambda images, rpy: run(images[0], rpy, MONITORING_TRANSFORM)[0]
   transforms = {}
@@ -202,19 +198,17 @@ def check(name, segments, count):
   print(f'{name}: {len(segments)} drives, {count} frames each', flush=True)
   slices, result = description(name)['output_slices'], {}
   full = replay(name, 'full', segments, count)
-  for backend in ('gpu', 'npu'):
-    output = replay(name, backend, segments, count)
-    error = 100 * np.linalg.norm(output - full) / np.linalg.norm(full)
-    if name == 'driving':
-      largest, limit, text = np.abs(output - full)[:, slices['action'][0]].max(), MAX_LATERAL, 'largest lateral acceleration error {:.3f} m/s^2'
-    else:
-      columns = [limits[0] for key, limits in slices.items() if '_prob_' in key]
-      p, q = (1 / (1 + np.exp(-x[:, columns])) for x in (output, full))
-      largest, limit, text = np.abs(p - q).max(), MAX_PROBABILITY, 'largest probability error {:.3f}'
-    passed = len(full) > 0 and error < MAX_ERROR and largest < limit
-    verdict = f' (limits {MAX_ERROR} and {limit}): {"passed" if passed else "FAILED"}' if backend == 'npu' else ''
-    print(f'  {backend.upper()}: error of all outputs {error:.3f} %, {text.format(largest)}{verdict}', flush=True)
-    result[backend] = {'error_percent': float(error), 'largest': float(largest)}
+  output = replay(name, 'npu', segments, count)
+  error = 100 * np.linalg.norm(output - full) / np.linalg.norm(full)
+  if name == 'driving':
+    largest, limit, text = np.abs(output - full)[:, slices['action'][0]].max(), MAX_LATERAL, 'largest lateral acceleration error {:.3f} m/s^2'
+  else:
+    columns = [limits[0] for key, limits in slices.items() if '_prob_' in key]
+    p, q = (1 / (1 + np.exp(-x[:, columns])) for x in (output, full))
+    largest, limit, text = np.abs(p - q).max(), MAX_PROBABILITY, 'largest probability error {:.3f}'
+  passed = len(full) > 0 and error < MAX_ERROR and largest < limit
+  print(f'  NPU: error of all outputs {error:.3f} %, {text.format(largest)} (limits {MAX_ERROR} and {limit}): {"passed" if passed else "FAILED"}', flush=True)
+  result['npu'] = {'error_percent': float(error), 'largest': float(largest)}
   return {**result, 'frames': len(full), 'passed': bool(passed)}
 
 
@@ -262,9 +256,9 @@ def power(seconds):
 
 
 def measure(segments):
-  """Both models together on each backend, in a symmetrical order. The idle power depends on the temperature: measure it around each run."""
+  """Both models together, two runs. The idle power depends on the temperature: measure it around each run."""
   context, runs = multiprocessing.get_context('spawn'), []
-  for backend in ('idle', 'gpu', 'idle', 'npu', 'idle', 'npu', 'idle', 'gpu', 'idle'):
+  for backend in ('idle', 'npu', 'idle', 'npu', 'idle'):
     if backend == 'idle':
       time.sleep(20)
       runs.append({'backend': backend, 'watts': power(40)})
@@ -293,7 +287,7 @@ def measure(segments):
     values = [value(r) for r in runs if r['backend'] == backend]
     return None if None in values else float(np.mean(values))
   result = {'idle': {'watts': mean('idle', lambda r: r['watts'])}, 'late': sum(r.get('late', 0) for r in runs)}
-  for backend in ('gpu', 'npu'):
+  for backend in ('npu',):
     result[backend] = {'watts': mean(backend, lambda r: r['watts']), 'watts_over_idle': mean(backend, lambda r: r.get('over_idle')),
                        **{f'{name}_ms': mean(backend, lambda r, name=name: r['ms'][name]) for name in CAMERAS}}
   return result
