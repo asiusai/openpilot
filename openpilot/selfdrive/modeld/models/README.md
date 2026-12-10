@@ -10,10 +10,9 @@ On an Asius Dragon, the param `DragonDrivingBackend` selects the driving model f
 | `GPU` | The small model on the GPU | GPU |
 | `BIG_NPU` | The big model on the DSP | DSP |
 
-The NPU model files are not in Git. [`driving_npu/models.json`](driving_npu/models.json) has the address and the SHA-256 of each one
-on [Hugging Face](https://huggingface.co/karelnagel/openpilot-npu), and the SHA-256 of the model file that it was made from.
-`hexagond` downloads the files for the selected backend to `/data/npu_models`, and the updater gets the files of a new version before it installs it.
-Until the small models are there, the GPU runs both models. Until the big model is there, `BIG_NPU` drives with the small model on the DSP.
+The NPU model files are in the submodule `npu_models_repo`, a repository on [Hugging Face](https://huggingface.co/karelnagel/openpilot-npu):
+`driving.bin`, `monitoring.bin` and `big.bin`, and the calibration files of the small models for tests. Its `models.json` has the SHA-256
+of each model file, and the SHA-256 of the file that it was made from. The submodule needs `git-lfs`.
 
 A new model file needs a new conversion on a PC: [small models](https://github.com/asiusai/tinygrad/tree/master/examples/openpilot/hexagon#a-new-model),
 [big driving model](https://github.com/asiusai/tinygrad/tree/master/examples/openpilot/hexagon/big#a-new-model).

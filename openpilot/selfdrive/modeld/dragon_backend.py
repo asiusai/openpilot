@@ -1,8 +1,7 @@
 """Select the driving model of a Dragon for its next drive.
 
 NPU: the small driving model on the DSP. GPU: the small driving model on the GPU. BIG_NPU: the big driving model on the DSP.
-Driver monitoring runs on the DSP, or on the GPU with GPU. hexagond downloads and loads the DSP models: see npu_models.py.
-Until the files of the small models are there, the GPU runs both models. Until the big model is there, BIG_NPU drives with the small one.
+Driver monitoring runs on the DSP, or on the GPU with GPU. hexagond loads the DSP models: see npu_models.py.
 """
 import argparse
 from pathlib import Path
@@ -11,7 +10,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.modeld.npu_models import MODELS, SMALL, description, present, wanted
+from openpilot.selfdrive.modeld.npu_models import FILES, MODELS, description
 
 PARAM = 'DragonDrivingBackend'
 BACKENDS = ('NPU', 'GPU', 'BIG_NPU')
@@ -27,24 +26,14 @@ def backend(params):
   return value
 
 
-def uses_npu(params):
-  """The models of this drive run on the DSP. Without the files of the small models they run on the GPU: hexagond downloads the files."""
-  if backend(params) == 'GPU':
-    return False
-  if not present(SMALL):
-    cloudlog.error('The NPU model files are missing: the GPU runs the models until hexagond has downloaded them')
-    return False
-  return True
-
-
-def driving_descriptions(models):
+def driving_descriptions():
   """The descriptions of both driving models by the hash of their file"""
-  return {(info := description(name, models))['model_sha256']: (name, info) for name in ('driving', 'big')}
+  return {(info := description(name))['model_sha256']: (name, info) for name in ('driving', 'big')}
 
 
-def npu_program(models, big=False):
+def npu_program(big=False):
   """Return the DSP shell, the DSP program for a driving model and driver monitoring, and its entry. Its source is next to it."""
-  shell = models / 'driving_npu/fastrpc_shell_unsigned_3'
+  shell = MODELS / 'driving_npu/fastrpc_shell_unsigned_3'
   return (shell, HEXAGON / 'big/big.dsp', 'big_invoke') if big else (shell, HEXAGON / 'dsp/model.dsp', 'model_invoke')
 
 
@@ -58,7 +47,9 @@ def main():
   selected = backend(params)
   target = selected if mode == 'status' else mode
   try:
-    for path in [MODELS / name for name in GPU_MODELS] if target == 'GPU' else npu_program(MODELS, target == 'BIG_NPU')[:2]:
+    big = target == 'BIG_NPU'
+    npu = [*npu_program(big)[:2], FILES / ('big.bin' if big else 'driving.bin'), FILES / 'monitoring.bin']
+    for path in [MODELS / name for name in GPU_MODELS] if target == 'GPU' else npu:
       if not path.is_file():
         raise FileNotFoundError(path)
     if mode != 'status':
@@ -67,13 +58,7 @@ def main():
       params.put(PARAM, target, block=True)
   except (OSError, ValueError, KeyError) as error:
     parser.exit(1, f'Selected {selected}. {target} unavailable: {error}\n')
-  missing = [name for name in wanted(target) if not present([name])]
-  note = ''
-  if set(missing) & set(SMALL):
-    note = '. The GPU runs the models until hexagond has downloaded the files of the small models'
-  elif missing:
-    note = '. It drives with NPU until hexagond has downloaded the big model'
-  print(f'{target} selected for the next drive{note}')
+  print(f'{target} selected for the next drive')
 
 
 if __name__ == '__main__':
