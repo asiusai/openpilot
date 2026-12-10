@@ -6,16 +6,12 @@ while read -r hash submodule ref; do
     continue
   fi
 
-  branch=master
-  if [ "$submodule" = "npu_models_repo" ]; then  # Asius: a repository on Hugging Face
-    branch=main
-  fi
-  git -C "$submodule" fetch --depth 100 origin "$branch"
-  git -C "$submodule" branch -r --contains "$hash" | grep "origin/$branch"
+  git -C "$submodule" fetch --depth 100 origin master
+  git -C "$submodule" branch -r --contains "$hash" | grep "origin/master"
   if [ "$?" -eq 0 ]; then
     echo "$submodule ok"
   else
-    echo "$submodule: $hash is not on $branch"
+    echo "$submodule: $hash is not on master"
     exit 1
   fi
 done <<< $(git submodule status --recursive)
