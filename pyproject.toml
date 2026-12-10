@@ -165,6 +165,10 @@ replace-imports-with-any = ["capnp", "capnp.**"]
 # optional dependencies: the sim, the webcam, and UP-only tools
 allowed-unresolved-imports = ["metadrive.**", "panda3d.**", "av", "cv2", "evdev", "ultimate_provisioning"]
 
+[tool.ty.src]
+# Asius: the NPU conversion tools run on a PC, with the dynamic layer objects of their tinygrad origin
+exclude = ["openpilot/selfdrive/npu/convert", "openpilot/selfdrive/npu/dsp/probe"]
+
 [tool.ty.environment]
 extra-paths = ["opendbc_repo", "rednose_repo", "teleoprtc_repo", "tinygrad_repo"]
 
