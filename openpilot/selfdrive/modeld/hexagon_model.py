@@ -12,7 +12,6 @@ from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.dragon_backend import driving_descriptions
 from openpilot.selfdrive.modeld.npu_models import description
-from openpilot.selfdrive.modeld.helpers import MODELS_DIR
 from openpilot.selfdrive.modeld.hexagond import BIG_DRIVING, DRIVING, MONITORING, HexagonClient
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
@@ -95,7 +94,7 @@ class HexagonModelState:
   vision_input_names = ('img', 'big_img')
 
   def __init__(self, cam_w: int, cam_h: int):
-    descriptions = driving_descriptions(MODELS_DIR)
+    descriptions = driving_descriptions()
     self.model = HexagonClient('driving', {sha: BIG_DRIVING if name == 'big' else DRIVING for sha, (name, _) in descriptions.items()})
     name, info = descriptions[self.model.model_sha256]
     self.big = name == 'big'
@@ -132,7 +131,7 @@ class HexagonModelState:
 class HexagonMonitoringState:
   """The DSP scales the camera image. The transform must only scale and shift it."""
   def __init__(self, cam_w: int, cam_h: int):
-    info = description('monitoring', MODELS_DIR)
+    info = description('monitoring')
     self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}
     self.width, self.height, self.stride = cam_w, cam_h, get_nv12_info(cam_w, cam_h)[0]
     self.transform: bytes | None = None

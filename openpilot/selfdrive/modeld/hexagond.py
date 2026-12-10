@@ -2,7 +2,7 @@
 """Run a driving model and the driver monitoring model on the Hexagon DSP: the small or the big driving model, as DragonDrivingBackend selects.
 
 One process owns the DSP session and the loaded models from the manager start. modeld and dmonitoringmodeld connect for each drive.
-Between drives it stops when the selection changes, or when the download of the big model is complete. The manager then starts it again.
+Between drives it stops when the selection changes. The manager then starts it again.
 """
 import contextlib
 import mmap
@@ -11,10 +11,7 @@ import select
 import signal
 import socket
 import struct
-import subprocess
-import sys
 import time
-from pathlib import Path
 
 import numpy as np
 
@@ -242,31 +239,10 @@ def serve(services):
     service = wait(services)
 
 
-class Download:
-  """The missing model files for the selected backend, in the background. After a failure it starts again after a minute."""
-  def __init__(self):
-    self.process: subprocess.Popen | None = None
-    self.failed = -60.
-
-  def poll(self):
-    if self.process is not None and self.process.poll() is not None:
-      if self.process.returncode:
-        cloudlog.warning(f'The download of the NPU models stopped with {self.process.returncode}')
-        self.failed = time.monotonic()
-      self.process = None
-    if self.process is None and time.monotonic() - self.failed > 60:
-      self.process = subprocess.Popen([sys.executable, npu_models.__file__, '--background'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-  def stop(self):
-    if self.process is not None:
-      self.process.terminate()
-      self.process.wait()
-
-
-def load(models, big):
+def load(big):
   """The DSP program with the driving model and driver monitoring, and the descriptions of both. Block the signals around it."""
-  files = [npu_models.npu_model(models, name) for name in ('big' if big else 'driving', 'monitoring')]
-  shell, program, entry = npu_program(models, big)
+  files = [npu_models.npu_model(name) for name in ('big' if big else 'driving', 'monitoring')]
+  shell, program, entry = npu_program(big)
   with files[0][0].open('rb') as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as driving:
     hexagon = Hexagon(shell.read_bytes(), program.read_bytes(), entry, driving, files[1][0].read_bytes(), big)
   return hexagon, [info for _, info in files]
@@ -279,37 +255,28 @@ def stop(*_):
 def main():
   for number in (signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
-  models, params, download = Path(__file__).parent / 'models', Params(), Download()
-  path = npu_models.model_path('big', models)
-  hexagon, services, failed, selected = None, [], False, None
+  params = Params()
+  hexagon, services, selected = None, [], None
   try:
-    # GPU: both models run on the GPU. Without the files of the small models they also do, until the download is complete.
-    while (selected := backend(params)) == 'GPU' or not npu_models.present(npu_models.SMALL, models):
-      if selected != 'GPU':
-        download.poll()
+    while (selected := backend(params)) == 'GPU':         # both models run on the GPU
       time.sleep(2)
-    big = selected == 'BIG_NPU' and path.is_file()
+    big = selected == 'BIG_NPU'
     with block_signals():
       try:
-        hexagon, infos = load(models, big)
+        hexagon, infos = load(big)
       except (OSError, ValueError):
         if not big:
           raise
-        # A wrong file is deleted and comes again. Without memory on the DSP the big model must wait for the next boot.
+        # Without memory on the DSP the big model must wait for the next boot.
         cloudlog.exception('hexagond cannot load the big driving model: the small one drives')
-        failed = path.is_file()
-        hexagon, infos = load(models, big := False)
-    npu_models.remove_older(models)
+        hexagon, infos = load(big := False)
     services = [Service(name, model, info['model_sha256'])
                 for name, model, info in zip(('driving', 'monitoring'), (hexagon.driving, hexagon.monitoring), infos, strict=True)]
     cloudlog.info(f'hexagond loaded the {"big" if big else "small"} driving model and the driver monitoring model for {selected}')
     while True:
       if wait(services, 2.) is None:
-        # Between drives: stop for a new selection, or for the complete download of the big model.
-        if backend(params) != selected or (selected == 'BIG_NPU' and not big and not failed and path.is_file()):
+        if backend(params) != selected:         # between drives: stop for a new selection
           break
-        if selected == 'BIG_NPU' and not big and not failed:
-          download.poll()
         continue
       # msgq signals and a stop request wait until the clients disconnect.
       with block_signals():
@@ -318,8 +285,6 @@ def main():
   except KeyboardInterrupt:
     pass
   finally:
-    if backend(params) != selected:
-      download.stop()
     for service in services:
       service.close()
     if hexagon is not None:
