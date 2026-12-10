@@ -14,6 +14,8 @@ from openpilot.common.hardware import ASIUS_HARDWARE, BLUETOOTH_AVAILABLE, COMMA
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
+# Asius: a Dragon runs the stock loops of modeld and dmonitoringmodeld with its models on the NPU
+NPU_OR_MODELD = "npu" if ASIUS_HARDWARE else "modeld"
 
 def offroad_camera_ready() -> bool:
   # hardwared restores these CPUs asynchronously when a headless preview starts.
@@ -115,11 +117,11 @@ procs = [
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
 
   # The manager restarts only native processes after a crash.
-  NativeProcess("hexagond", ".", ["python3", "-m", "openpilot.selfdrive.modeld.hexagond"], always_run, enabled=ASIUS_HARDWARE, restart_delay=5.0),
-  PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", only_onroad),
+  NativeProcess("hexagond", ".", ["python3", "-m", "openpilot.selfdrive.npu.hexagond"], always_run, enabled=ASIUS_HARDWARE, restart_delay=5.0),
+  PythonProcess("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navd),
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
-  PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
+  PythonProcess("dmonitoringmodeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, enabled=not ASIUS_HARDWARE),

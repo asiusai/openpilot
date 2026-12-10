@@ -1,4 +1,4 @@
-"""The models on the Hexagon DSP, with the interfaces of the GPU models in modeld and dmonitoringmodeld."""
+"""The models on the Hexagon DSP, with the interfaces of the models of the stock modeld and dmonitoringmodeld."""
 import fcntl
 import os
 import struct
@@ -9,11 +9,11 @@ import numpy as np
 
 from msgq.visionipc import VisionBuf
 from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
+from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.selfdrive.modeld.dragon_backend import driving_descriptions
-from openpilot.selfdrive.modeld.npu_models import description
-from openpilot.selfdrive.modeld.hexagond import BIG_DRIVING, DRIVING, MONITORING, HexagonClient
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+from openpilot.selfdrive.npu.hexagond import BIG_DRIVING, DRIVING, MONITORING, HexagonClient
+from openpilot.selfdrive.npu.model_files import description, driving_descriptions
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 DMA_BUF_SYNC = 0x40086200
@@ -98,6 +98,7 @@ class HexagonModelState:
     self.model = HexagonClient('driving', {sha: BIG_DRIVING if name == 'big' else DRIVING for sha, (name, _) in descriptions.items()})
     name, info = descriptions[self.model.model_sha256]
     self.big = name == 'big'
+    cloudlog.info('driving model on the NPU: %s', name)
     self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}
     self.samplers = [CameraSampler(cam_w, cam_h) for _ in self.vision_input_names]
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
@@ -130,6 +131,8 @@ class HexagonModelState:
 
 class HexagonMonitoringState:
   """The DSP scales the camera image. The transform must only scale and shift it."""
+  numpy_inputs = {'calib': np.zeros(3, np.float32)}
+
   def __init__(self, cam_w: int, cam_h: int):
     info = description('monitoring')
     self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}

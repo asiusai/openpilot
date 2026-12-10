@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare the integer layers of the NPU models on a Dragon with their exact arithmetic. Stop openpilot first.
 
-npu_layers.py: the small driving model and driver monitoring, with tinygrad's examples/openpilot/hexagon/calibrate.py.
+npu_layers.py: the small driving model and driver monitoring, with convert/calibrate.py.
 npu_layers.py REFERENCE.npz: the big driving model with the file that hexagon/big/convert/reference.py made on a PC, and driver monitoring.
 """
 import importlib
@@ -10,16 +10,13 @@ from pathlib import Path
 
 import numpy as np
 
-from openpilot.common.basedir import BASEDIR
-from openpilot.selfdrive.modeld import check_npu
-from openpilot.selfdrive.modeld.check_npu import HEIGHT, WIDTH
-from openpilot.selfdrive.modeld.dragon_backend import npu_program
-from openpilot.selfdrive.modeld import npu_models
-from openpilot.selfdrive.modeld.hexagon_model import CameraSampler, HexagonMonitoringState
-from openpilot.selfdrive.modeld.hexagond import Hexagon
+from openpilot.selfdrive.npu import check_npu, model_files
+from openpilot.selfdrive.npu.check_npu import HEIGHT, WIDTH
+from openpilot.selfdrive.npu.hexagon_model import CameraSampler, HexagonMonitoringState
+from openpilot.selfdrive.npu.hexagond import Hexagon, npu_program
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
-sys.path.insert(0, str(Path(BASEDIR) / 'tinygrad_repo/examples/openpilot/hexagon'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'convert'))
 PADDED = {180: 192, 90: 96, 45: 48, 23: 24}        # the rows of some layers have unused sites
 
 
@@ -52,9 +49,9 @@ def camera_frame(rng):
 
 def compare(name, hexagon, rng):
   calibrate = importlib.import_module('calibrate')
-  with np.load(npu_models.calibration(name)) as data:
+  with np.load(model_files.calibration(name)) as data:
     calibration = dict(data)
-  graph = calibrate.Graph(name, npu_models.source(name), calibration['names'])
+  graph = calibrate.Graph(name, model_files.source(name), calibration['names'])
   integer, model, wanted = calibrate.integer(name, graph, calibration), getattr(hexagon, name), []
   model.start()
   if name == 'driving':
@@ -132,7 +129,7 @@ def compare_big(hexagon, path):
 if __name__ == '__main__':
   big = len(sys.argv) > 1
   shell, program, entry = npu_program(big)
-  files = [npu_models.npu_model(name)[0] for name in ('big' if big else 'driving', 'monitoring')]
+  files = [model_files.npu_model(name)[0] for name in ('big' if big else 'driving', 'monitoring')]
   dsp = Hexagon(shell.read_bytes(), program.read_bytes(), entry, *(path.read_bytes() for path in files), big)
   try:
     same = [compare('monitoring', dsp, np.random.default_rng(1)), compare_big(dsp, sys.argv[1]) if big else compare('driving', dsp, np.random.default_rng(1))]

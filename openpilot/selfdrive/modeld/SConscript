@@ -4,22 +4,10 @@ import os
 from SCons.Script import Action, Value
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
 from openpilot.common.transformations.model import MEDMODEL_INPUT_SIZE, DM_INPUT_SIZE
-from openpilot.selfdrive.modeld.update_tinygrad import update_tinygrad
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 
-Import('env', 'arch', 'ASIUS_HARDWARE')
-
-# Asius: a Dragon runs both models on its NPU (models/driving_npu) and builds no tinygrad models. It skips the ONNX files (tools/lfs.sh):
-# their LFS pointers have the hashes. Each ONNX file needs its own conversion: see models/README.md.
-if ASIUS_HARDWARE and arch == 'comma_arm64':
-  from openpilot.selfdrive.modeld.npu_models import description, sha256
-  update_tinygrad(env.Dir("#").abspath)      # the DSP programs are in tinygrad_repo
-  for name, onnx in (('driving', 'driving_supercombo.onnx'), ('monitoring', 'dmonitoring_model.onnx')):
-    if sha256(File(f'models/{onnx}').abspath) != description(name)['source_sha256']:
-      print(f'There is no NPU conversion for this {onnx}. Make one: see selfdrive/modeld/models/README.md')
-      Exit(1)
-  Return()
+Import('env', 'arch')
 
 # TODO: add GCC support to tinygrad?
 # tinygrad's CPU:LLVM backend requires libLLVM, skip the build on PC if it's not available
@@ -32,7 +20,7 @@ lenv.PrependENVPath('PYTHONPATH', Dir('#tinygrad_repo').abspath)
 
 tinygrad_root = env.Dir("#").abspath
 tinygrad_files = ["#"+x for x in glob.glob(env.Dir("#tinygrad_repo").relpath + "/**", recursive=True, root_dir=tinygrad_root)
-                  if 'pycache' not in x and 'openpilot/hexagon' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]   # the NPU has its own targets
+                  if 'pycache' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]
 
 camera_configs = [(c.width, c.height) for c in (_ar_ox_fisheye, _os_fisheye)]
 

@@ -3,7 +3,6 @@ import threading
 import time
 
 from openpilot.cereal import log, messaging
-from openpilot.selfdrive.modeld.dragon_backend import BACKENDS, PARAM as DRIVING_BACKEND
 
 IGNITION_RESTRICTED_PARAMS = {
   'SshEnabled', 'PhysicalPasswordLogin', 'AdbEnabled', 'JoystickDebugMode', 'LongitudinalManeuverMode', 'LateralManeuverMode',
@@ -35,12 +34,6 @@ def require_ignition_off() -> None:
     raise PermissionError('Turn ignition off before using this control. Ignition must be confirmed off.')
 
 
-# The app's parameter editor shows text fields. These params only take one of their values.
-PARAM_CHOICES = {DRIVING_BACKEND: BACKENDS}
-
-
-def check_param_write(name: str, value=None) -> None:
-  if value is not None and name in PARAM_CHOICES and value not in PARAM_CHOICES[name]:
-    raise ValueError(f'Use one of {", ".join(PARAM_CHOICES[name])}')
+def check_param_write(name: str) -> None:
   if name in IGNITION_RESTRICTED_PARAMS:
     require_ignition_off()
