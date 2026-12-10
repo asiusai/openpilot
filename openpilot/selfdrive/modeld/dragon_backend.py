@@ -1,7 +1,7 @@
 """Select the driving model of a Dragon for its next drive.
 
-NPU: the small driving model on the DSP. GPU: the small driving model on the GPU. BIG_NPU: the big driving model on the DSP.
-Driver monitoring runs on the DSP, or on the GPU with GPU. hexagond loads the DSP models: see npu_models.py.
+BIG_NPU (default): the big driving model on the DSP. NPU: the small driving model on the DSP.
+Driver monitoring always runs on the DSP. hexagond loads the DSP models: see npu_models.py.
 """
 import argparse
 from pathlib import Path
@@ -10,19 +10,18 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.modeld.npu_models import FILES, MODELS, description
+from openpilot.selfdrive.modeld.npu_models import FILES, description
 
 PARAM = 'DragonDrivingBackend'
-BACKENDS = ('NPU', 'GPU', 'BIG_NPU')
-GPU_MODELS = ('driving_tinygrad.pkl', 'dmonitoring_model_tinygrad.pkl')
+BACKENDS = ('BIG_NPU', 'NPU')         # the first one is the default
 HEXAGON = Path(BASEDIR) / 'tinygrad_repo/examples/openpilot/hexagon'
 
 
 def backend(params):
-  value = params.get(PARAM) or 'NPU'
+  value = params.get(PARAM) or BACKENDS[0]
   if value not in BACKENDS:
-    cloudlog.error(f'{PARAM} {value!r} is not one of {", ".join(BACKENDS)}: NPU')
-    return 'NPU'
+    cloudlog.error(f'{PARAM} {value!r} is not one of {", ".join(BACKENDS)}: {BACKENDS[0]}')
+    return BACKENDS[0]
   return value
 
 
@@ -33,7 +32,7 @@ def driving_descriptions():
 
 def npu_program(big=False):
   """Return the DSP shell, the DSP program for a driving model and driver monitoring, and its entry. Its source is next to it."""
-  shell = MODELS / 'driving_npu/fastrpc_shell_unsigned_3'
+  shell = FILES / 'fastrpc_shell_unsigned_3'
   return (shell, HEXAGON / 'big/big.dsp', 'big_invoke') if big else (shell, HEXAGON / 'dsp/model.dsp', 'model_invoke')
 
 
@@ -48,8 +47,7 @@ def main():
   target = selected if mode == 'status' else mode
   try:
     big = target == 'BIG_NPU'
-    npu = [*npu_program(big)[:2], FILES / ('big.bin' if big else 'driving.bin'), FILES / 'monitoring.bin']
-    for path in [MODELS / name for name in GPU_MODELS] if target == 'GPU' else npu:
+    for path in [*npu_program(big)[:2], FILES / ('big.bin' if big else 'driving.bin'), FILES / 'monitoring.bin']:
       if not path.is_file():
         raise FileNotFoundError(path)
     if mode != 'status':

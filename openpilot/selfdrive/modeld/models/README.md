@@ -2,17 +2,15 @@
 To view the architecture of the ONNX networks, you can use [netron](https://netron.app/)
 
 ## Hexagon DSP (NPU)
-On an Asius Dragon, the param `DragonDrivingBackend` selects the driving model for the next drive:
+On an Asius Dragon, both models run on the DSP. The param `DragonDrivingBackend` selects the driving model for the next drive:
+`BIG_NPU` (default) for the big model, `NPU` for the small model. A Dragon builds no tinygrad models.
 
-| Value | Driving model | Driver monitoring |
-| --- | --- | --- |
-| `NPU` (default) | The small model on the DSP | DSP |
-| `GPU` | The small model on the GPU | GPU |
-| `BIG_NPU` | The big model on the DSP | DSP |
+The NPU model files are Git LFS files in [`driving_npu`](driving_npu): `driving.bin`, `monitoring.bin` and `big.bin`, and the calibration
+files of the small models for tests. [`models.json`](driving_npu/models.json) has the SHA-256 of each model file, and the SHA-256 of the file
+that it was made from. This fork keeps all its LFS files in the Hugging Face bucket [`AsiusAI/openpilot-lfs`](https://huggingface.co/buckets/AsiusAI/openpilot-lfs).
 
-The NPU model files are in the submodule `npu_models_repo`, a repository on [Hugging Face](https://huggingface.co/karelnagel/openpilot-npu):
-`driving.bin`, `monitoring.bin` and `big.bin`, and the calibration files of the small models for tests. Its `models.json` has the SHA-256
-of each model file, and the SHA-256 of the file that it was made from. The submodule needs `git-lfs`.
+A Dragon skips the LFS files that it does not drive with: comma's GPU models and the calibration files ([`tools/lfs.sh`](../../../../tools/lfs.sh)).
+The build reads the hashes of the ONNX files from their LFS pointers. The tests download a skipped file when they need it.
 
 A new model file needs a new conversion on a PC: [small models](https://github.com/asiusai/tinygrad/tree/master/examples/openpilot/hexagon#a-new-model),
 [big driving model](https://github.com/asiusai/tinygrad/tree/master/examples/openpilot/hexagon/big#a-new-model).
