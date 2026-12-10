@@ -129,8 +129,8 @@ def compare_big(hexagon, path):
 if __name__ == '__main__':
   big = len(sys.argv) > 1
   shell, program, entry = npu_program(big)
-  files = [model_files.npu_model(name)[0] for name in ('big' if big else 'driving', 'monitoring')]
-  dsp = Hexagon(shell.read_bytes(), program.read_bytes(), entry, *(path.read_bytes() for path in files), big)
+  models = [model_files.npu_model(name)[0] for name in ('big' if big else 'driving', 'monitoring')]
+  dsp = Hexagon(shell.read_bytes(), program.read_bytes(), entry, *models, big)
   try:
     same = [compare('monitoring', dsp, np.random.default_rng(1)), compare_big(dsp, sys.argv[1]) if big else compare('driving', dsp, np.random.default_rng(1))]
   finally:

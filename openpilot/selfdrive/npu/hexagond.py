@@ -129,7 +129,7 @@ class Hexagon:
 
 class HexagonClient:
   """The connection of a daemon to its model. A new connection starts with empty histories.
-  arrays: the buffers of each model that hexagond can load, by the hash of the model file. model_sha256 is the loaded one."""
+  arrays: the buffers of each model that hexagond can load, by the hash of its DSP bytes. dsp_sha256 is the loaded one."""
   def __init__(self, name, arrays, timeout=20.):
     end = time.monotonic() + timeout
     while True:
@@ -144,12 +144,12 @@ class HexagonClient:
           raise
         time.sleep(.05)
     loaded, descriptors, _, _ = socket.recv_fds(self.socket, 128, 1)
-    self.model_sha256 = loaded.decode()
-    if self.model_sha256 not in arrays:
+    self.dsp_sha256 = loaded.decode()
+    if self.dsp_sha256 not in arrays:
       raise ValueError('hexagond loaded a different model. Restart openpilot')
-    self.memory = mmap.mmap(descriptors[0], arrays[self.model_sha256].size)
+    self.memory = mmap.mmap(descriptors[0], arrays[self.dsp_sha256].size)
     os.close(descriptors[0])
-    self.views = arrays[self.model_sha256].views(self.memory)
+    self.views = arrays[self.dsp_sha256].views(self.memory)
     self.socket.settimeout(1.)
 
   def close(self):
@@ -169,8 +169,8 @@ class HexagonClient:
 
 class Service:
   """A model with its listener and at most one client."""
-  def __init__(self, name, model, model_sha256):
-    self.model, self.model_sha256 = model, model_sha256
+  def __init__(self, name, model, dsp_sha256):
+    self.model, self.dsp_sha256 = model, dsp_sha256
     self.connection: socket.socket | None = None
     self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     self.listener.bind(ADDRESS.format(name))
@@ -188,7 +188,7 @@ class Service:
   def accept(self):
     self.connection, _ = self.listener.accept()
     self.model.start()
-    socket.send_fds(self.connection, [self.model_sha256.encode()], [self.model.memory.fd])
+    socket.send_fds(self.connection, [self.dsp_sha256.encode()], [self.model.memory.fd])
 
   def answer(self, connection):
     command = connection.recv(1)
@@ -251,8 +251,7 @@ def load(big):
   """The DSP program with the driving model and driver monitoring, and the descriptions of both. Block the signals around it."""
   files = [model_files.npu_model(name) for name in ('big' if big else 'driving', 'monitoring')]
   shell, program, entry = npu_program(big)
-  with files[0][0].open('rb') as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as driving:
-    hexagon = Hexagon(shell.read_bytes(), program.read_bytes(), entry, driving, files[1][0].read_bytes(), big)
+  hexagon = Hexagon(shell.read_bytes(), program.read_bytes(), entry, files[0][0], files[1][0], big)
   return hexagon, [info for _, info in files]
 
 
@@ -276,7 +275,7 @@ def main():
         # Without memory on the DSP the big model must wait for the next boot.
         cloudlog.exception('hexagond cannot load the big driving model: the small one drives')
         hexagon, infos = load(big := False)
-    services = [Service(name, model, info['model_sha256'])
+    services = [Service(name, model, info['dsp_sha256'])
                 for name, model, info in zip(('driving', 'monitoring'), (hexagon.driving, hexagon.monitoring), infos, strict=True)]
     cloudlog.info(f'hexagond loaded the {"big" if big else "small"} driving model and the driver monitoring model')
     while True:

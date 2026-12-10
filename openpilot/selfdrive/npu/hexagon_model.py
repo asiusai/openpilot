@@ -96,7 +96,7 @@ class HexagonModelState:
   def __init__(self, cam_w: int, cam_h: int):
     descriptions = driving_descriptions()
     self.model = HexagonClient('driving', {sha: BIG_DRIVING if name == 'big' else DRIVING for sha, (name, _) in descriptions.items()})
-    name, info = descriptions[self.model.model_sha256]
+    name, info = descriptions[self.model.dsp_sha256]
     self.big = name == 'big'
     cloudlog.info('driving model on the NPU: %s', name)
     self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}
@@ -139,7 +139,7 @@ class HexagonMonitoringState:
     self.width, self.height, self.stride = cam_w, cam_h, get_nv12_info(cam_w, cam_h)[0]
     self.transform: bytes | None = None
     self.lines = slice(0)
-    self.model = HexagonClient('monitoring', {info['model_sha256']: MONITORING})
+    self.model = HexagonClient('monitoring', {info['dsp_sha256']: MONITORING})
     self.views = self.model.views
 
   def calibrate(self, transform: np.ndarray) -> None:
