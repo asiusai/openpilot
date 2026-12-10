@@ -6,7 +6,7 @@ from openpilot.selfdrive.npu.hexagon_model import HexagonMonitoringState
 
 
 def main():
-  dmonitoringmodeld.ModelState = HexagonMonitoringState      # the stock loop makes its model with this name
+  dmonitoringmodeld.ModelState = HexagonMonitoringState  # ty: ignore[invalid-assignment]  # the stock loop makes its model with this name
   dmonitoringmodeld.main()
 
 
