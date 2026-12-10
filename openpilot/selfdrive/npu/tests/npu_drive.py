@@ -2,7 +2,7 @@
 """Simulated drives for the NPU on a Dragon: the real hexagond, modeld and dmonitoringmodeld with 20 Hz cameras and the onroad messages.
 
 Restart the device before this test, and stop openpilot. Each killed hexagond leaks memory until the next boot, also from an earlier test.
-The test uses its own message prefix, params and log directory. --backend selects the driving model in its params. It stops, kills and restarts
+The test uses its own message prefix, params and log directory. --small selects the small driving model in its params. It stops, kills and restarts
 every process, and turns CPUs 4-7 off while it is parked, as hardwared does. No frame may be missing, and the same driver image must always
 give the same output.
 """
@@ -24,11 +24,11 @@ from openpilot.cereal import messaging
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
-from openpilot.selfdrive.modeld.check_npu import HEIGHT, WIDTH, frames
-from openpilot.selfdrive.modeld.tests.npu_layers import camera_frame
+from openpilot.selfdrive.npu.check_npu import HEIGHT, WIDTH, frames
+from openpilot.selfdrive.npu.tests.npu_layers import camera_frame
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
-MODULE = 'openpilot.selfdrive.modeld.'
+MODULE = 'openpilot.selfdrive.npu.'
 SERVICES = {'modeld': 'modelV2', 'dmonitoringmodeld': 'driverStateV2'}
 STREAMS = {'fcamera': VisionStreamType.VISION_STREAM_NARROW_ROAD, 'ecamera': VisionStreamType.VISION_STREAM_WIDE_ROAD,
            'dcamera': VisionStreamType.VISION_STREAM_CABIN}
@@ -145,14 +145,14 @@ def main():
   parser.add_argument('minutes', type=float)
   parser.add_argument('--segment', help='use the images of a recorded segment')
   parser.add_argument('--seed', type=int, default=0)
-  parser.add_argument('--backend', choices=('NPU', 'BIG_NPU'), default='NPU')
+  parser.add_argument('--small', action='store_true', help='the small driving model instead of the big one')
   args = parser.parse_args()
   if subprocess.run(['pgrep', '-f', 'manager.py'], stdout=subprocess.DEVNULL).returncode == 0:
     parser.exit(1, 'Stop openpilot first.\n')
   os.makedirs('/dev/shm/msgq_npu-test', exist_ok=True)
   signal.signal(signal.SIGINT, signal.default_int_handler)       # a background job ignores it, and so would the daemons
   rng, end, drives, failed, kills = random.Random(args.seed), time.monotonic() + 60 * args.minutes, 0, 0, 0
-  Params().put('DragonDrivingBackend', args.backend)
+  Params().put_bool('BigModel', not args.small)
   HARDWARE.set_power_save(False)          # as hardwared onroad: the GPU and CPU settings of a drive
   set_cpus(True)
   drive, hexagond = Drive(camera_images(args.segment)), start('hexagond')

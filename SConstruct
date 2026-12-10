@@ -289,7 +289,7 @@ SConscript([
   'openpilot/selfdrive/pandad/SConscript',
   'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/SConscript',
   'openpilot/selfdrive/locationd/SConscript',
-  'openpilot/selfdrive/modeld/SConscript',
+  'openpilot/selfdrive/npu/SConscript' if ASIUS_HARDWARE else 'openpilot/selfdrive/modeld/SConscript',      # Asius: a Dragon runs the models on its NPU
   'openpilot/selfdrive/ui/SConscript',
 ])
 
