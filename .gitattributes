@@ -16,8 +16,8 @@ openpilot/selfdrive/assets/sounds/voice/*.wav -filter -diff -merge -text
 # Existing small QR fixtures remain regular Git objects.
 openpilot/common/tests/fixtures/qrcode_*.npz -filter -diff -merge -text
 # The models for the NPU of a Dragon
-openpilot/selfdrive/modeld/models/driving_npu/*.bin filter=lfs diff=lfs merge=lfs -text
-openpilot/selfdrive/modeld/models/driving_npu/fastrpc_shell_unsigned_3 -diff -merge -text
+openpilot/selfdrive/npu/models/*.bin filter=lfs diff=lfs merge=lfs -text
+openpilot/selfdrive/npu/models/fastrpc_shell_unsigned_3 -diff -merge -text
 
 openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs -text
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text

@@ -1,0 +1,7 @@
+# A Dragon runs both models on its NPU and builds no tinygrad models. Its ONNX files are LFS pointers (tools/lfs.sh): they have the hashes.
+from openpilot.selfdrive.npu.model_files import SMALL_SOURCES, SOURCES, description, sha256
+
+for name, onnx in SMALL_SOURCES.items():
+  if sha256(SOURCES / onnx) != description(name)['source_sha256']:
+    print(f'There is no NPU conversion for this {onnx}. Make one: see openpilot/selfdrive/npu/README.md')
+    Exit(1)

@@ -6,7 +6,6 @@ import os
 from SCons.Script import Action, Value
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
 from openpilot.common.transformations.model import MEDMODEL_INPUT_SIZE, DM_INPUT_SIZE
-from openpilot.selfdrive.modeld.update_tinygrad import update_tinygrad
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 
@@ -25,7 +24,7 @@ tinygrad_root = env.Dir("#").abspath
 if ASIUS_HARDWARE and arch == 'comma_arm64':
   update_tinygrad(tinygrad_root)
 tinygrad_files = ["#"+x for x in glob.glob(env.Dir("#tinygrad_repo").relpath + "/**", recursive=True, root_dir=tinygrad_root)
-                  if 'pycache' not in x and 'openpilot/hexagon' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]   # the NPU has its own targets
+                  if 'pycache' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]
 
 camera_configs = [(c.width, c.height) for c in (_ar_ox_fisheye, _os_fisheye)]
 

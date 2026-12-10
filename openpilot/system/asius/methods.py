@@ -250,7 +250,7 @@ def saveParams(params_to_update: dict[str, str | bool | int | float | dict | lis
       if key in SAVE_PARAMS_BLOCKED_KEYS:
         results[key] = "error: blocked"
         continue
-      check_param_write(key, value)
+      check_param_write(key)
       if value is None:
         params.remove(key)
         results[key] = "ok: removed"

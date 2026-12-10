@@ -1,6 +1,6 @@
-"""The model files of a Dragon's NPU: models/driving_npu/NAME.bin, Git LFS files, with their descriptions in models.json.
+"""The model files of a Dragon's NPU: models/NAME.bin, Git LFS files, with their descriptions in models/models.json.
 
-driving and monitoring are the small models, big is the big driving model. tinygrad's examples/openpilot/hexagon makes them on a PC.
+driving and monitoring are the small models, big is the big driving model. convert/ makes them on a PC.
 A Dragon skips the LFS files that it does not drive with (tools/lfs.sh): lfs_file() gets one of them when a test needs it.
 """
 import hashlib
@@ -12,14 +12,19 @@ from pathlib import Path
 from openpilot.common.basedir import BASEDIR
 
 MODELS = Path(__file__).resolve().parent / 'models'
-FILES = MODELS / 'driving_npu'
-SOURCES = {'driving': 'driving_supercombo.onnx', 'monitoring': 'dmonitoring_model.onnx', 'big': 'big_driving_tinygrad.pkl'}
+SOURCES = Path(BASEDIR) / 'openpilot/selfdrive/modeld/models'           # comma's models, for the comparisons
+SMALL_SOURCES = {'driving': 'driving_supercombo.onnx', 'monitoring': 'dmonitoring_model.onnx'}
 POINTER = b'version https://git-lfs.github.com/spec/v1\n'
 
 
 def description(name):
   """The hash of a model file, the hash of its source, and the places of its outputs"""
-  return json.loads((FILES / 'models.json').read_bytes())[name]
+  return json.loads((MODELS / 'models.json').read_bytes())[name]
+
+
+def driving_descriptions():
+  """The descriptions of both driving models by the hash of their file"""
+  return {(info := description(name))['model_sha256']: (name, info) for name in ('driving', 'big')}
 
 
 def pointer(path):
@@ -50,7 +55,7 @@ def lfs_file(path):
 
 def npu_model(name):
   """Return a model file and its description."""
-  path, info = FILES / f'{name}.bin', description(name)
+  path, info = MODELS / f'{name}.bin', description(name)
   if pointer(path) is not None or sha256(path) != info['model_sha256']:
     raise ValueError(f'{path} is not the file of models.json. Run tools/lfs.sh pull')
   return path, info
@@ -58,9 +63,9 @@ def npu_model(name):
 
 def calibration(name):
   """The calibration file of a small model, for tests: activation ranges and the exact layers of the DSP"""
-  return lfs_file(FILES / f'{name}_calibration.npz')
+  return lfs_file(MODELS / f'{name}_calibration.npz')
 
 
 def source(name):
   """The ONNX file of a small model, for tests"""
-  return lfs_file(MODELS / SOURCES[name])
+  return lfs_file(SOURCES / SMALL_SOURCES[name])

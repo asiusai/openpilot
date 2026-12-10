@@ -4,7 +4,7 @@
 Run it for each new model before you publish its conversion. Without arguments it uses the newest recordings of the device.
 The images get the camera calibration of each drive, from the log of the segment, as modeld does in the car.
 --stats also measures time and power with both models at 20 Hz, and writes all results to a file. The power needs a Panda.
---drives runs the driving model that hexagond serves, small or big, on the drive files of tinygrad's examples/openpilot/hexagon/export_images.py,
+--drives runs the driving model that hexagond serves, small or big, on the drive files of convert/export_images.py,
 and saves its outputs. score.py there compares them with full precision on a PC: drives of other devices too, with desires and both traffic sides.
 """
 import argparse
@@ -29,10 +29,10 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.transformations.camera import _os_config, _os_fisheye
 from openpilot.common.transformations.model import DM_INPUT_SIZE, dmonitoringmodel_intrinsics, get_warp_matrix
-from openpilot.selfdrive.modeld.fastrpc import SharedMemory
-from openpilot.selfdrive.modeld.hexagon_model import DMA_BUF_SYNC, SYNC_END, CameraSampler, HexagonModelState, HexagonMonitoringState
-from openpilot.selfdrive.modeld.npu_models import description, source
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+from openpilot.selfdrive.npu.fastrpc import SharedMemory
+from openpilot.selfdrive.npu.hexagon_model import DMA_BUF_SYNC, SYNC_END, CameraSampler, HexagonModelState, HexagonMonitoringState
+from openpilot.selfdrive.npu.model_files import description, source
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 SYNC_WRITE = 2
