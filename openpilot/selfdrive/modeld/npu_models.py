@@ -1,16 +1,20 @@
-"""The model files of a Dragon's NPU. They are in the submodule npu_models_repo, a repository on Hugging Face, with their descriptions in models.json.
+"""The model files of a Dragon's NPU: models/driving_npu/NAME.bin, Git LFS files, with their descriptions in models.json.
 
 driving and monitoring are the small models, big is the big driving model. tinygrad's examples/openpilot/hexagon makes them on a PC.
+A Dragon skips the LFS files that it does not drive with (tools/lfs.sh): lfs_file() gets one of them when a test needs it.
 """
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
 
-FILES = Path(BASEDIR) / 'npu_models_repo'
-MODELS = Path(__file__).resolve().parent / 'models'         # the sources
+MODELS = Path(__file__).resolve().parent / 'models'
+FILES = MODELS / 'driving_npu'
 SOURCES = {'driving': 'driving_supercombo.onnx', 'monitoring': 'dmonitoring_model.onnx', 'big': 'big_driving_tinygrad.pkl'}
+POINTER = b'version https://git-lfs.github.com/spec/v1\n'
 
 
 def description(name):
@@ -18,15 +22,45 @@ def description(name):
   return json.loads((FILES / 'models.json').read_bytes())[name]
 
 
+def pointer(path):
+  """(sha256, size) of an LFS file that is only a pointer, else None"""
+  with open(path, 'rb') as f:
+    start = f.read(200)
+  if not start.startswith(POINTER):
+    return None
+  fields = dict(line.split(' ', 1) for line in start.decode().splitlines()[1:])
+  return fields['oid'].removeprefix('sha256:'), int(fields['size'])
+
+
+def sha256(path):
+  """The SHA-256 of a file, also of one that is only an LFS pointer"""
+  if (found := pointer(path)) is not None:
+    return found[0]
+  with open(path, 'rb') as f:
+    return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def lfs_file(path):
+  """The content of an LFS file: the file, or for a pointer the downloaded object in the LFS store"""
+  if (found := pointer(path)) is None:
+    return Path(path)
+  code = 'import sys, lfs; print(lfs.download_one(sys.argv[1], int(sys.argv[2])))'
+  return Path(subprocess.run([sys.executable, '-c', code, *map(str, found)], cwd=BASEDIR, check=True, capture_output=True, text=True).stdout.strip())
+
+
 def npu_model(name):
   """Return a model file and its description."""
   path, info = FILES / f'{name}.bin', description(name)
-  with path.open('rb') as f:
-    if hashlib.file_digest(f, 'sha256').hexdigest() != info['model_sha256']:
-      raise ValueError(f'{path} is not the file of models.json. Run git submodule update --init, with git-lfs installed')
+  if pointer(path) is not None or sha256(path) != info['model_sha256']:
+    raise ValueError(f'{path} is not the file of models.json. Run tools/lfs.sh pull')
   return path, info
 
 
 def calibration(name):
   """The calibration file of a small model, for tests: activation ranges and the exact layers of the DSP"""
-  return FILES / f'{name}_calibration.npz'
+  return lfs_file(FILES / f'{name}_calibration.npz')
+
+
+def source(name):
+  """The ONNX file of a small model, for tests"""
+  return lfs_file(MODELS / SOURCES[name])

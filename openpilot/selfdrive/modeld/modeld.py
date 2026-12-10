@@ -247,11 +247,10 @@ def load_small_model(cam_w: int, cam_h: int):
   if ASIUS_HARDWARE:
     params = Params()
     cloudlog.info("Dragon driving backend: %s", backend(params))
-    if backend(params) != 'GPU':
-      from openpilot.selfdrive.modeld.hexagon_model import HexagonModelState
-      model = HexagonModelState(cam_w, cam_h)       # hexagond decides between the small and the big model
-      cloudlog.info("Dragon driving model on the NPU: %s", "big" if model.big else "small")
-      return model
+    from openpilot.selfdrive.modeld.hexagon_model import HexagonModelState
+    model = HexagonModelState(cam_w, cam_h)       # hexagond decides between the small and the big model
+    cloudlog.info("Dragon driving model on the NPU: %s", "big" if model.big else "small")
+    return model
   return ModelState(cam_w, cam_h, False)
 
 
