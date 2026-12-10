@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Run a driving model and the driver monitoring model on the Hexagon DSP: the small or the big driving model, as DragonDrivingBackend selects.
+"""Run a driving model and the driver monitoring model on the Hexagon DSP: the big driving model, or the small one when the param BigModel is off.
 
 One process owns the DSP session and the loaded models from the manager start. modeld and dmonitoringmodeld connect for each drive.
-Between drives it stops when the selection changes. The manager then starts it again.
+Between drives it stops when BigModel changes. The manager then starts it again.
 """
 import contextlib
 import mmap
@@ -12,15 +12,17 @@ import signal
 import socket
 import struct
 import time
+from pathlib import Path
 
 import numpy as np
 
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.modeld import npu_models
-from openpilot.selfdrive.modeld.dragon_backend import backend, npu_program
-from openpilot.selfdrive.modeld.fastrpc import Session, SharedMemory, block_signals
+from openpilot.selfdrive.npu import model_files
+from openpilot.selfdrive.npu.fastrpc import Session, SharedMemory, block_signals
+
+HERE = Path(__file__).resolve().parent
 
 ADDRESS = '\0hexagond-{}' + os.environ.get('OPENPILOT_PREFIX', '')
 RUN, RESET = b'r', b'0'
@@ -239,9 +241,15 @@ def serve(services):
     service = wait(services)
 
 
+def npu_program(big=False):
+  """Return the DSP shell, the DSP program for a driving model and driver monitoring, and its entry. Its source is next to it."""
+  shell = HERE / 'models/fastrpc_shell_unsigned_3'
+  return (shell, HERE / 'big/big.dsp', 'big_invoke') if big else (shell, HERE / 'dsp/model.dsp', 'model_invoke')
+
+
 def load(big):
   """The DSP program with the driving model and driver monitoring, and the descriptions of both. Block the signals around it."""
-  files = [npu_models.npu_model(name) for name in ('big' if big else 'driving', 'monitoring')]
+  files = [model_files.npu_model(name) for name in ('big' if big else 'driving', 'monitoring')]
   shell, program, entry = npu_program(big)
   with files[0][0].open('rb') as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as driving:
     hexagon = Hexagon(shell.read_bytes(), program.read_bytes(), entry, driving, files[1][0].read_bytes(), big)
@@ -256,10 +264,9 @@ def main():
   for number in (signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
   params = Params()
-  hexagon, services, selected = None, [], None
+  hexagon, services = None, []
   try:
-    selected = backend(params)
-    big = selected == 'BIG_NPU'
+    selected = big = params.get_bool('BigModel')
     with block_signals():
       try:
         hexagon, infos = load(big)
@@ -271,10 +278,10 @@ def main():
         hexagon, infos = load(big := False)
     services = [Service(name, model, info['model_sha256'])
                 for name, model, info in zip(('driving', 'monitoring'), (hexagon.driving, hexagon.monitoring), infos, strict=True)]
-    cloudlog.info(f'hexagond loaded the {"big" if big else "small"} driving model and the driver monitoring model for {selected}')
+    cloudlog.info(f'hexagond loaded the {"big" if big else "small"} driving model and the driver monitoring model')
     while True:
       if wait(services, 2.) is None:
-        if backend(params) != selected:         # between drives: stop for a new selection
+        if params.get_bool('BigModel') != selected:         # between drives: stop for a new selection
           break
         continue
       # msgq signals and a stop request wait until the clients disconnect.

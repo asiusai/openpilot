@@ -20,5 +20,5 @@
   shallow = true
 [submodule "tinygrad"]
   path = tinygrad_repo
-  url = ../../asiusai/tinygrad.git
-  shallow = true
+  url = https://github.com/tinygrad/tinygrad.git
+  branch = master
