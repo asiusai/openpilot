@@ -15,7 +15,6 @@ from openpilot.selfdrive.modeld import check_npu
 from openpilot.selfdrive.modeld.check_npu import HEIGHT, WIDTH
 from openpilot.selfdrive.modeld.dragon_backend import npu_program
 from openpilot.selfdrive.modeld import npu_models
-from openpilot.selfdrive.modeld.helpers import MODELS_DIR
 from openpilot.selfdrive.modeld.hexagon_model import CameraSampler, HexagonMonitoringState
 from openpilot.selfdrive.modeld.hexagond import Hexagon
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
@@ -55,7 +54,7 @@ def compare(name, hexagon, rng):
   calibrate = importlib.import_module('calibrate')
   with np.load(npu_models.calibration(name)) as data:
     calibration = dict(data)
-  graph = calibrate.Graph(name, MODELS_DIR / npu_models.SOURCES[name], calibration['names'])
+  graph = calibrate.Graph(name, npu_models.source(name), calibration['names'])
   integer, model, wanted = calibrate.integer(name, graph, calibration), getattr(hexagon, name), []
   model.start()
   if name == 'driving':

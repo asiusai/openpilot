@@ -258,8 +258,7 @@ def main():
   params = Params()
   hexagon, services, selected = None, [], None
   try:
-    while (selected := backend(params)) == 'GPU':         # both models run on the GPU
-      time.sleep(2)
+    selected = backend(params)
     big = selected == 'BIG_NPU'
     with block_signals():
       try:

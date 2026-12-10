@@ -22,7 +22,3 @@
   path = tinygrad_repo
   url = ../../asiusai/tinygrad.git
   shallow = true
-[submodule "npu_models_repo"]
-  path = npu_models_repo
-  url = https://huggingface.co/karelnagel/openpilot-npu
-  shallow = true

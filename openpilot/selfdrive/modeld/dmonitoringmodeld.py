@@ -12,13 +12,11 @@ from openpilot.cereal.messaging import PubMaster, SubMaster
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from openpilot.common.swaglog import cloudlog
-from openpilot.common.params import Params
 from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.transformations.model import dmonitoringmodel_intrinsics
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
-from openpilot.selfdrive.modeld.dragon_backend import backend
 from openpilot.selfdrive.modeld.parse_model_outputs import sigmoid, safe_exp
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -72,7 +70,7 @@ class ModelState:
     return output, t2 - t1
 
 def load_model(cam_w: int, cam_h: int):
-  if ASIUS_HARDWARE and backend(Params()) != 'GPU':
+  if ASIUS_HARDWARE:
     from openpilot.selfdrive.modeld.hexagon_model import HexagonMonitoringState
     return HexagonMonitoringState(cam_w, cam_h)
   return ModelState(cam_w, cam_h)

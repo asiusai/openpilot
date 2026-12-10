@@ -145,7 +145,7 @@ def main():
   parser.add_argument('minutes', type=float)
   parser.add_argument('--segment', help='use the images of a recorded segment')
   parser.add_argument('--seed', type=int, default=0)
-  parser.add_argument('--backend', choices=('NPU', 'GPU', 'BIG_NPU'), default='NPU')
+  parser.add_argument('--backend', choices=('NPU', 'BIG_NPU'), default='NPU')
   args = parser.parse_args()
   if subprocess.run(['pgrep', '-f', 'manager.py'], stdout=subprocess.DEVNULL).returncode == 0:
     parser.exit(1, 'Stop openpilot first.\n')
