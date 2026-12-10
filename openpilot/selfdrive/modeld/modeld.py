@@ -44,7 +44,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
-from openpilot.selfdrive.modeld.dragon_backend import backend, uses_npu
+from openpilot.selfdrive.modeld.dragon_backend import backend
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -247,7 +247,7 @@ def load_small_model(cam_w: int, cam_h: int):
   if ASIUS_HARDWARE:
     params = Params()
     cloudlog.info("Dragon driving backend: %s", backend(params))
-    if uses_npu(params):
+    if backend(params) != 'GPU':
       from openpilot.selfdrive.modeld.hexagon_model import HexagonModelState
       model = HexagonModelState(cam_w, cam_h)       # hexagond decides between the small and the big model
       cloudlog.info("Dragon driving model on the NPU: %s", "big" if model.big else "small")
