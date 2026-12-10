@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """Convert the stock ONNX models for the Hexagon DSP, on a PC: compile_npu.py driving|monitoring MODEL.onnx CALIBRATION.npz FOLDER
 
-The weights keep their values: they become 16-bit integers in the memory layout of the DSP program, or the 8-bit integers of quantize_policy.py.
+The weights keep their values: they become 16-bit integers, or the 8-bit integers of quantize_policy.py. The model file is a safetensors file
+with the named integer tensors; layout.py puts them into the memory layout of the DSP program.
 The calibration file has the activation ranges of each layer from recorded drives, and small offset corrections.
 It belongs to one ONNX file. Any other file is an error: each new model needs its own calibration and tests.
-FOLDER is openpilot/selfdrive/npu/models. It gets the model file, a copy of the calibration file, and the hashes in models.json.
+FOLDER is openpilot/selfdrive/npu/models. It gets the model file NAME.safetensors and a copy of the calibration file.
 """
 import argparse
+import sys
 import base64
 import hashlib
-import json
 import pickle
 import re
 from math import erfc, pi
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import layout
+from layout import halves
 
 # ***** ONNX *****
 
@@ -162,32 +167,10 @@ def curves():
 LOW_CENTER, LOW_CODES = 2**27, 8192      # the low bytes of the weights add a correction around this sum, but at most at this output code
 
 
-def halves(values):
-  """Channel parameters as halfword vectors: 32 channels, each for two sites"""
-  return np.repeat(values.reshape(-1, 32), 2, 1).astype(np.int64).astype(np.uint16)
-
-
 def hmx_scale(value):
   """Round a positive multiplier up to 2^e * (1 + m/1024), which the matrix engine applies exactly."""
   e = np.floor(np.log2(value))
   return 2.**e * (1 + np.ceil((value / 2.**e - 1) * 1024 - 1e-9) / 1024)
-
-
-def scale_word(value):
-  """out = floor(sum * 2^(e-15) * (1 + m/1024) / 512)"""
-  value = value * 512
-  e = np.floor(np.log2(value))
-  m = np.round((value / 2**e - 1) * 1024)
-  e, m = np.where(m == 1024, e + 1, e), np.where(m == 1024, 0, m)
-  if not np.all((m >= 0) & (e + 15 >= 0) & (e + 15 < 32)):
-    raise ValueError('A layer has a scale that the DSP cannot apply')
-  return ((e + 15).astype(np.uint32) << 10) | m.astype(np.uint32)
-
-
-def weight_tiles(w):
-  """(outputs, inputs) bytes to tiles: byte k/4*128 + c*4 + k%4 for input k and output c"""
-  out, inputs = w.shape
-  return w.astype(np.int8).reshape(out // 32, 32, inputs // 32, 8, 4).transpose(0, 2, 3, 1, 4).reshape(out // 32, inputs // 32, 1024)
 
 
 class Layers:
@@ -202,7 +185,18 @@ class Layers:
     self.step: dict[str, np.ndarray] = {}
     self.zero: dict[str, np.ndarray] = {}
     self.integer: dict[str, dict] = {}         # the parameters of each layer, for calibrate.py
-    self.parts = [segments(gelu, GELU_RANGE, GELU_UNIT)]
+    self.tensors: dict[str, np.ndarray] = {}   # the named tensors of the model file, and the layers that use them
+    self.program: list[tuple[str, str]] = []
+    self.raw('gelu_table', segments(gelu, GELU_RANGE, GELU_UNIT))
+
+  def raw(self, name, value):
+    """A block that the DSP reads as it is"""
+    self.tensors[name] = value
+    self.program.append(('raw', name))
+
+  def record(self, kind, name, **tensors):
+    self.tensors.update({f'{name}.{k}': v for k, v in tensors.items()})
+    self.program.append((kind, name))
 
   def channel(self, *names):
     return np.maximum(np.max([self.peak[n] for n in names], 0), 1e-3) * self.margin / 32767
@@ -236,20 +230,16 @@ class Layers:
     self.step[name] = step_out
     self.integer[name] = dict(high=high, low=low, b_high=b_high, b_low=b_low, multiplier=multiplier)
 
-    planes = []
-    for x in (high, low):
-      x = x.reshape(len(x), -1)
-      if order is not None:
-        x = np.where(order >= 0, x[:, order], 0)
-      planes.append(weight_tiles(np.pad(x, ((0, 0), (0, -x.shape[1] % 64)))))                   # each plane starts at a 2 KB boundary
-    words = [scale_word(multiplier * 256), b_high.astype(np.int64).astype(np.int32).view(np.uint32),
-             scale_word(multiplier), b_low.astype(np.int64).astype(np.int32).view(np.uint32)]
-    self.parts += [np.stack(words).reshape(4, -1, 32).transpose(1, 0, 2).astype(np.uint32), np.stack(planes, 1)]
+    if np.abs(q).max() > 32767:
+      raise ValueError(f'The weights of layer {name} do not fit in 16 bits')
+    extra = {} if order is None else {'order': np.asarray(order, np.int32)}
+    self.record('pointwise', name, weight=q.astype(np.int16), multiplier=multiplier.astype(np.float64),
+                offset_high=b_high.astype(np.int64).astype(np.int32), offset_low=b_low.astype(np.int64).astype(np.int32), **extra)
 
   def depthwise(self, name, source, step_in, zero_in, step_out, mean):
     """Returns the order of the output channels."""
     w, bias = self.weights(source)
-    channels, size = len(step_in), w.shape[-1]
+    channels = len(step_in)
     times = len(w) // channels
     k = w * np.repeat(step_in, times)[:, None, None, None] / step_out[:, None, None, None]      # output codes per input code
     # Each channel has its own shift. The products of 16-bit codes must fit in 32 bits.
@@ -262,19 +252,9 @@ class Layers:
     self.step[name] = step_out
     self.integer[name] = dict(q=q, bias=bias, shift=shift, zero=zero_in)
 
-    # Two outputs per channel: output tile 2c+m holds the outputs m of the input channels of tile c.
-    order = np.arange(len(q)) if times == 1 else np.arange(len(q)).reshape(-1, 32, times).transpose(0, 2, 1).reshape(-1)
-    q = q[order, 0].astype(np.int64)
-    zero = np.repeat(np.broadcast_to(np.asarray(zero_in, np.float64), channels) - 32768, times)[order]
-    bias = bias[order] - q.sum((1, 2)) * zero
-    if np.abs(bias).max() >= 2**31:
-      raise ValueError(f'The offset of layer {name} does not fit in 32 bits')
-    self.parts.append(np.stack([bias.reshape(-1, 32).astype(np.int32), shift[order].reshape(-1, 32).astype(np.int32), halves(zero).view(np.int32)], 1))
-    # Halfword pairs for an even and for an odd site. The filter of an even site starts at an even site only with an even number of columns on the left.
-    side = (1, 0) if size // 2 % 2 else (0, 1)
-    pairs = [np.pad(q, ((0, 0), (0, 0), s)).reshape(-1, 32, size, (size + 1) // 2, 2).transpose(0, 2, 3, 1, 4) for s in (side, side[::-1])]
-    self.parts.append(np.stack(pairs, 2).astype(np.int16))
-    return order
+    self.record('depthwise', name, weight=q[:, 0].astype(np.int16), bias=bias.astype(np.float64), shift=shift.astype(np.int32),
+                zero=np.broadcast_to(np.asarray(zero_in, np.float64), channels).copy())
+    return layout.depthwise_order(channels, len(q))
 
   def gelu(self, name):
     """gelu(x) = max(x, 0) - h(|x|). The output step is half of the input step. The zero code leaves room for the negative lobe."""
@@ -286,11 +266,9 @@ class Layers:
     limit = np.minimum(np.floor(32766 / ratio), 32767)
     values = (limit, shift, gain, np.round(GELU_UNIT / step * 32768), self.zero[name])
     self.integer[name + '.gelu'] = dict(zip(('limit', 'shift', 'gain', 'size', 'zero'), values, strict=True))
-    self.parts.append(np.stack([halves(v) for v in values], 1))
+    self.record('gelu', name + '_gelu', **{k: np.asarray(v).astype(np.int64) for k, v in zip(('limit', 'shift', 'gain', 'size', 'zero'), values, strict=True)})
     return step, self.zero[name], self.mean[name + '.gelu']
 
-  def tobytes(self):
-    return b''.join(p.tobytes() for p in self.parts)
 
 
 # ***** floating-point layers *****
@@ -299,55 +277,42 @@ SLOT = 512 << 10     # one memory slot of the weight stream in the DSP program
 
 
 class Stream:
-  """Weight matrices in the order in which the DSP uses them, and the other parameters"""
+  """Weight matrices in the order in which the DSP uses them, and the other parameters, as named tensors"""
   def __init__(self):
-    self.chunks: list[bytes] = []
-    self.params: list[np.ndarray] = []
+    self.tensors: dict[str, np.ndarray] = {}
+    self.program: list[tuple[str, str]] = []
 
-  def matrix(self, w, bias=None, q8=None):
+  def matrix(self, name, w, bias=None, q8=None):
     """w: (outputs, inputs). q8: (weights, step of each row) with 8 bits, from quantize_policy.py. Otherwise the weights get 16 bits.
     The DSP reads the number of weight planes from the parameters."""
     n, k = w.shape
     w = np.pad(w.astype(np.float64), ((0, -n % 32), (0, -k % 64)))
     bias = np.zeros(len(w), np.float32) if bias is None else np.pad(bias.astype(np.float32), (0, -n % 32))
-    nt, kt = w.shape[0] // 32, w.shape[1] // 32
     if q8 is None:
       step = np.maximum(np.abs(w).max(1), 1e-12) / 32639
-      q = np.round(w / step[:, None]).astype(np.int64)
-      low = (q + 128) % 256 - 128
-      high = (q - low) // 256
-      scale, planes = step * 256, [weight_tiles(high), weight_tiles(low)]
+      q = np.round(w / step[:, None]).astype(np.int16)
     else:
       # One pass of the matrix engine: the 8-bit weights take the place of the high bytes.
-      high = np.pad(q8[0].astype(np.int64), ((0, -n % 32), (0, -k % 64)))
-      low, scale = np.zeros_like(high), np.pad(q8[1].astype(np.float64), (0, -n % 32), constant_values=1.0)
-      planes = [weight_tiles(high)]
+      q = np.pad(q8[0].astype(np.int64), ((0, -n % 32), (0, -k % 64))).astype(np.int8)
+      step = np.pad(q8[1].astype(np.float64), (0, -n % 32), constant_values=1.0)
+    self.tensors.update({f'{name}.weight': q, f'{name}.step': step.astype(np.float32), f'{name}.bias': bias.astype(np.float32)})
+    self.program.append(('matrix', name))
 
-    def words(e, b):
-      return np.stack([np.full(len(w), e << 10, np.int64), b], 1).reshape(nt, 32, 2).transpose(0, 2, 1)
-    sets = [words(7, -128 * high.sum(1) + (1 << 24)), words(16, -128 * high.sum(1)), words(11, -128 * low.sum(1) + (1 << 20))]
-    tail = np.concatenate([np.concatenate(sets, 1).astype(np.int32).reshape(nt, -1).view(np.float32), scale.astype(np.float32).reshape(nt, 32),
-                           bias.reshape(nt, 32)], 1)
-    tiles = np.stack(planes, 1).reshape(nt, -1)
-    per = SLOT // (kt * 1024 * len(planes) + 1024)
-    self.chunks += [tiles[i:i + per].tobytes() + tail[i:i + per].tobytes() for i in range(0, nt, per)]
-    self.add([len(planes)])
-
-  def add(self, *values):
-    for v in values:
-      v = np.asarray(v, np.float32).reshape(-1)
-      self.params.append(np.pad(v, (0, -len(v) % 32)))
+  def add(self, name, *values):
+    self.tensors.update({f'{name}.{i}': np.asarray(v, np.float32).reshape(-1) for i, v in enumerate(values)})
+    self.program.append(('add', name))
 
 
-def pack(magic, layers, stream, *extra):
-  """Header: magic, sizes of the sections, number of chunks. Sections: layers, curves, parameters, extra, chunk sizes, chunks."""
-  sizes = np.array([len(c) for c in stream.chunks], np.uint32)
-  sections = [layers.tobytes(), curves().tobytes(), np.concatenate(stream.params).astype(np.float32).tobytes(), *extra]
-  table = np.pad(sizes, (0, -len(sizes) % 32)).tobytes()
-  header = np.zeros(32, np.uint32)
-  values = [magic, *map(len, sections), len(sizes), len(table)]
-  header[:len(values)] = values
-  return b''.join([header.tobytes(), *sections, table, *stream.chunks])
+def pack(kind, magic, layers, stream, extra=()):
+  """The named tensors and the metadata of a model file. layout.small() makes the bytes for the DSP from them."""
+  tensors = {**layers.tensors, **stream.tensors, 'curves': curves(), **dict(extra)}
+  groups = [name for kind_, name in layers.program + stream.program if kind_ != 'raw']
+  for name in groups:          # a name must not be the start of another one
+    if any(other != name and other.startswith(name + '.') for other in groups):
+      raise ValueError(f'The tensors of {name} would include the tensors of another layer')
+  meta = {'format': layout.FORMAT, 'kind': kind, 'magic': magic, 'slot': SLOT,
+          'program': {'layers': layers.program, 'stream': stream.program, 'extra': [k for k, _ in extra]}}
+  return tensors, meta
 
 
 # ***** driving model *****
@@ -407,16 +372,17 @@ def driving(w, calibration):
 
   def matrix(*names):
     """One product for the outputs of all names. With 8-bit weights, the bias takes the mean error of the rounding."""
+    common = names[0] if len(names) == 1 else names[0][:names[0].rindex('.') + 1] + '+'.join(n.rsplit('.', 1)[1] for n in names)
     rows = [weight(n) for n in names]
     bias = np.concatenate([w.get(n + '.bias', np.zeros(len(r), np.float32)) for n, r in zip(names, rows, strict=True)])
     q8 = None
     if all(re.match(EIGHT_BIT, n) for n in names) and 'q8.' + names[0] in calibration:        # calibrate.py has no 8-bit weights yet
       q8 = [np.concatenate([calibration[f'{k}.{n}'] for n in names]) for k in ('q8', 'step8')]
       bias = bias + np.concatenate([calibration[f'bias8.{n}'] for n in names])
-    stream.matrix(np.concatenate(rows), bias, q8)
+    stream.matrix(common, np.concatenate(rows), bias, q8)
 
   def norm(name):
-    stream.add(w[name + '.weight'], w[name + '.bias'])
+    stream.add(name, w[name + '.weight'], w[name + '.bias'])
 
   def mlp(name):
     norm(name + '.norm')
@@ -425,14 +391,14 @@ def driving(w, calibration):
 
   def pair(name):
     a = weight(name + '.net.0')
-    stream.add(a[:, 0], a[:, 1], w[name + '.net.0.bias'])
+    stream.add(name + '.net.0', a[:, 0], a[:, 1], w[name + '.net.0.bias'])
     matrix(name + '.net.2')
 
   def temporal(side, count, position):
     t = side + '.temporal_summarizer.'
     mlp(t + 'mlp1')
     mlp(t + 'mlp2')
-    stream.add(w[position])
+    stream.add(t + 'position', w[position])
     matrix(t + 'desire_encoder.net.0')
     matrix(t + 'desire_encoder.net.2')
     pair(t + 'traffic_encoder')
@@ -447,11 +413,11 @@ def driving(w, calibration):
       mlp(a + 'mlp')
 
   # The end of the vision network
-  stream.add(layers.step['final'][order])
+  stream.add('vision.final_step', layers.step['final'][order])
   fc1, fc2, head = (w[f'{e}{n}.weight'][:, :, 0, 0] for n in ('final_conv.se.fc1', 'final_conv.se.fc2', 'head.fc'))
-  stream.matrix(fc1[:, order], w[e + 'final_conv.se.fc1.bias'])
-  stream.matrix(fc2[order], w[e + 'final_conv.se.fc2.bias'][order])
-  stream.matrix(head[:, order], w[e + 'head.fc.bias'])
+  stream.matrix(e + 'final_conv.se.fc1', fc1[:, order], w[e + 'final_conv.se.fc1.bias'])
+  stream.matrix(e + 'final_conv.se.fc2', fc2[order], w[e + 'final_conv.se.fc2.bias'][order])
+  stream.matrix(e + 'head.fc', head[:, order], w[e + 'head.fc.bias'])
   # The three policy networks
   q = 'point_policy.'
   mlp(q + 'summarizer.mlp1')
@@ -459,14 +425,14 @@ def driving(w, calibration):
   matrix(*(q + 'hydra.final_layer.' + h for h in ('lane_lines', 'lane_lines_prob', 'road_edges', 'meta', 'desire_pred', 'wide_from_device_euler', 'road_transform')))
   mlp(q + 'hydra.head_mlp.pose')
   matrix(q + 'hydra.final_layer.pose')
-  stream.add(w[q + 'hydra.scale_layer.pose.scale'])
+  stream.add(q + 'hydra.scale_layer.pose', w[q + 'hydra.scale_layer.pose.scale'])
   temporal('off_policy', 4, 'view_9')
   h = 'off_policy.temporal_hydra.'
   for n in ('plan', 'lead', 'lead_prob', 'action', 'desire_state'):
     mlp(f'{h}head_mlp.{n}')
     matrix(f'{h}final_layer.{n}')
     if n in ('plan', 'lead', 'action'):
-      stream.add(w[f'{h}scale_layer.{n}.scale'])
+      stream.add(f'{h}scale_layer.{n}', w[f'{h}scale_layer.{n}.scale'])
   temporal('on_policy', 1, 'view_19')
   pair('on_policy.action_encoder')
   mlp('on_policy.residual_hydra.head_mlp.residual_action')
@@ -479,9 +445,9 @@ def driving(w, calibration):
       y = (x - x.mean()) / np.sqrt(x.var() + 1e-5) * w[name + '.norm.weight'].astype(np.float64) + w[name + '.norm.bias']
       y = weight(name + '.c_fc').astype(np.float64) @ y
       x = x + weight(name + '.c_proj').astype(np.float64) @ (np.maximum(y, 0) - gelu_tanh(np.abs(y)))
-    return x.astype(np.float32).tobytes()
+    return x.astype(np.float32)
 
-  return pack(0x314e5848, layers, stream, empty('off_policy') + empty('on_policy')), layers
+  return pack('driving', 0x314e5848, layers, stream, [('history_start', np.concatenate([empty('off_policy'), empty('on_policy')]))]), layers
 
 
 # ***** driver monitoring model *****
@@ -503,7 +469,7 @@ def monitoring_layers(layers):
     if name == 'a0':
       order = patch_order()
     elif shape[-1] == 3:
-      layers.parts.append(halves(z))
+      layers.raw(name + '_input_zero', halves(z))
       order = (np.arange(shape[1])[None] * 9 + np.arange(9)[:, None]).reshape(-1)      # the position in the filter first, then the channel
     layers.pointwise(name, n + source, s, z, layers.smooth(name), m, order=order)
     s, z, m = layers.gelu(name)
@@ -530,9 +496,9 @@ def monitoring(w, calibration):
   monitoring_layers(layers)
   # Two layers, then the small output networks side by side as four layers
   stream = Stream()
-  stream.add(layers.step['last'] / 2 / 96, layers.zero['last'], np.concatenate([w['unsqueeze'].reshape(-1), w['rsqrt'].reshape(-1)]))
-  stream.matrix(w[n + 'conv_head.weight'][:, :, 0, 0], w[n + 'conv_head.weight_bias'])
-  stream.matrix(w[n + 'classifier.weight'], w[n + 'classifier.bias'])
+  stream.add('head.inputs', layers.step['last'] / 2 / 96, layers.zero['last'], np.concatenate([w['unsqueeze'].reshape(-1), w['rsqrt'].reshape(-1)]))
+  stream.matrix(n + 'conv_head', w[n + 'conv_head.weight'][:, :, 0, 0], w[n + 'conv_head.weight_bias'])
+  stream.matrix(n + 'classifier', w[n + 'classifier.weight'], w[n + 'classifier.bias'])
   heads = ('pose', 'faceprob', 'eyeprob', 'eyeclosed', 'phone', 'sleep')
   names = [f'_driver_predictor_{side}.heads.{h}' for side in ('lhd', 'rhd') for h in heads] + ['_summary_predictor']
   for i, layer in enumerate(('0.1', '1.0', '2.0', '3')):
@@ -541,8 +507,8 @@ def monitoring(w, calibration):
     for a, b in blocks:
       full[row:row + len(b), col:col + a.shape[1]] = a
       row, col = row + len(b), col + a.shape[1] if i else 0
-    stream.matrix(full, np.concatenate([b for _, b in blocks]))
-  return pack(0x314d4448, layers, stream), layers
+    stream.matrix(f'heads.{layer}', full, np.concatenate([b for _, b in blocks]))
+  return pack('monitoring', 0x314d4448, layers, stream), layers
 
 
 def rename(weights, names):
@@ -550,28 +516,28 @@ def rename(weights, names):
 
 
 def convert(name, source, calibration):
-  """Returns the model file for the DSP, and its description."""
+  """Returns the named tensors of the model file and its metadata."""
   source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
   if source_sha256 != str(calibration['source']):
     raise ValueError(f'There is no NPU conversion for this {source.name} ({source_sha256[:16]}). Make one: see "A new model" in {Path(__file__).parents[1]}/README.md')
   if name == 'driving' and not any(k.startswith('q8.') for k in calibration):
     raise ValueError('The calibration file has no 8-bit weights for the policy: run quantize_policy.py')
   weights, _, _, metadata = read_onnx(source)
-  model, _ = {'driving': driving, 'monitoring': monitoring}[name](rename(weights, calibration['names']), calibration)
+  (tensors, meta), _ = {'driving': driving, 'monitoring': monitoring}[name](rename(weights, calibration['names']), calibration)
   slices = pickle.loads(base64.b64decode(metadata['output_slices']))
-  return model, {'source_sha256': source_sha256, 'model_sha256': hashlib.sha256(model).hexdigest(),
-                 'output_slices': {k: [v.start, v.stop] for k, v in slices.items()}}
+  meta |= {'source_sha256': source_sha256, 'output_slices': {k: [v.start, v.stop] for k, v in slices.items()}}
+  meta['dsp_sha256'] = hashlib.sha256(layout.small(tensors, meta)).hexdigest()
+  return tensors, meta
 
 
-def publish(folder, name, model, info, calibration=None):
-  """Write a model file (and its calibration file) to openpilot/selfdrive/npu/models, and its description to models.json."""
-  (folder / f'{name}.bin').write_bytes(model)
+def publish(folder, name, tensors, meta, calibration=None):
+  """Write a model file (and its calibration file) to openpilot/selfdrive/npu/models. It must give the bytes of its DSP program."""
+  path = Path(folder) / f'{name}.safetensors'
+  layout.write(path, tensors, meta)
+  layout.build(path)
   if calibration is not None:
-    (folder / f'{name}_calibration.npz').write_bytes(calibration)
-  pins = folder / 'models.json'
-  text = json.dumps({**(json.loads(pins.read_bytes()) if pins.is_file() else {}), name: info}, indent=2)
-  pins.write_text(re.sub(r'\[\s+(\d+),\s+(\d+)\s+\]', r'[\1, \2]', text) + '\n')
-  print(f'{folder / name}.bin: {len(model) / 1e6:.1f} MB')
+    (Path(folder) / f'{name}_calibration.npz').write_bytes(calibration)
+  print(f'{path}: {path.stat().st_size / 1e6:.1f} MB')
 
 
 if __name__ == '__main__':
@@ -582,7 +548,7 @@ if __name__ == '__main__':
   args = parser.parse_args()
   with np.load(args.calibration) as data:
     try:
-      model, info = convert(args.name, args.onnx, dict(data))
+      tensors, meta = convert(args.name, args.onnx, dict(data))
     except ValueError as error:
       parser.exit(1, f'{error}\n')
-  publish(args.folder, args.name, model, info, args.calibration.read_bytes())
+  publish(args.folder, args.name, tensors, meta, args.calibration.read_bytes())

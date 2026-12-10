@@ -21,9 +21,10 @@ import compile_npu as npu
 class Trace:
   """Records the layers that compile_npu.py builds: {name: weights}, and the scale of the pixels."""
   def __init__(self, w):
-    self.w, self.parts, self.sources, self.pixels = w, [], {}, None
+    self.w, self.sources, self.pixels = w, {}, None
     self.step, self.mean = defaultdict(float), defaultdict(float)
 
+  def raw(self, *_): pass
   def channel(self, *_): return 0.
   def smooth(self, _): return 0.
   def gelu(self, _): return 0., np.zeros(32), 0.

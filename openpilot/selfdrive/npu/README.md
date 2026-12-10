@@ -33,7 +33,11 @@ On a Dragon, the processes `modeld` and `dmonitoringmodeld` run [`modeld.py`](mo
 the stock loops of `selfdrive/modeld`, with the models on the DSP. `hexagond` owns the DSP session, and both connect to it.
 The param `BigModel` (on by default) selects the big driving model; off selects the small one. A Dragon builds no tinygrad models.
 
-The model files are Git LFS files in [`models`](models), with their hashes in `models.json`. `tools/lfs.sh` skips comma's model files
+The model files are safetensors files in [`models`](models), as Git LFS files: `driving`, `monitoring` and `big`. Each has named integer tensors:
+the weights of the matrices and filters in their natural order, int16 or int8, with their steps, multipliers and offsets, and the small parameter blocks
+as the DSP reads them. Its metadata has the SHA-256 of its source, the places of the outputs, and the program of [`layout.py`](layout.py).
+`layout.py` puts the tensors into the tiles of the matrix engine when `hexagond` loads them, and checks the SHA-256 of the result (`dsp_sha256`).
+Any safetensors reader opens the files, for example `safetensors` or tinygrad's `safe_load`. `tools/lfs.sh` skips comma's model files
 on a Dragon and these files on a comma device. The tests download a skipped file when they need it.
 
 The conversion runs on a PC, in [`convert`](convert):
@@ -43,7 +47,7 @@ The conversion runs on a PC, in [`convert`](convert):
 | `export_images.py` | Camera planes of recorded segments, as modeld makes them: windows for the calibrations, drives for the 8-bit weights and the tests. In openpilot's Python environment |
 | `calibrate.py` | Make a calibration file from the windows: activation ranges and offset corrections. It also computes the exact results of each DSP layer |
 | `quantize_policy.py` | Add the 8-bit weights of the policy to the calibration file. Needs onnx and onnxruntime |
-| `compile_npu.py` | Convert the ONNX file that belongs to a calibration file, and write the model file and its hashes to `models`. Needs only NumPy |
+| `compile_npu.py` | Convert the ONNX file that belongs to a calibration file, and write its model file to `models`. Needs only NumPy |
 | `score.py` | Compare the outputs of the DSP on test drives with full precision |
 | `dsp/model.dsp`, `dsp/` | The DSP program and its source |
 | `../check_npu.py` | On a device: compare the NPU with full precision on its recordings, measure time and power, and run the test drives for `score.py` |
@@ -76,7 +80,7 @@ Make the conversion for each new model in the same change that adds its ONNX fil
    ```bash
    python3 quantize_policy.py driving_supercombo.onnx driving-calibration.npz DRIVES/*.npz --test TEST/*/*.npz
    ```
-5. Convert. The model files, the calibration files and `models.json` go to `models`:
+5. Convert. The model files and the calibration files go to `models`:
 
    ```bash
    python3 compile_npu.py driving driving_supercombo.onnx driving-calibration.npz ../models
