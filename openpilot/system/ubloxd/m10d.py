@@ -1,0 +1,351 @@
+"""USB M10 receiver transport for Asius. Receiver configuration is RAM-only.
+
+The receiver forgets its time, position, and satellite orbits without power. Assistance saves them on the device and
+restores them at the next start, so the first fix does not wait for the slow satellite download.
+"""
+import json
+import math
+import os
+import queue
+import struct
+import threading
+import time
+from collections import deque
+from datetime import datetime, UTC
+from pathlib import Path
+
+from openpilot.cereal import messaging
+from openpilot.common.serial import Serial
+from openpilot.common.swaglog import cloudlog
+from openpilot.common.utils import atomic_write
+from openpilot.system.asius.service_hosts import api_origin
+from openpilot.system.ubloxd.ubloxd import UbloxMsgParser, UbxFramer
+from openpilot.system.ubloxd.ubx import Ubx
+
+
+# CP2102N bridges are candidates, not receiver identities. Verify MON-VER before configuring.
+PORT_PATTERN = 'usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_*-if00-port0'
+CONFIG = {
+  0x30210001: (2, 200),  # CFG-RATE-MEAS: 5 Hz. At 10 Hz the receiver drops epochs when it tracks many satellites.
+  0x30210002: (2, 1),    # CFG-RATE-NAV
+  0x20110021: (1, 4),    # CFG-NAVSPG-DYNMODEL: automotive
+  0x10110025: (1, 1),    # CFG-NAVSPG-ACKAIDING: confirm assistance messages and database dumps
+  0x10740001: (1, 1),    # CFG-UART1OUTPROT-UBX
+  0x10740002: (1, 0),    # CFG-UART1OUTPROT-NMEA
+  0x20910007: (1, 1),    # CFG-MSGOUT-UBX_NAV_PVT_UART1: every epoch
+  0x20910016: (1, 5),    # CFG-MSGOUT-UBX_NAV_SAT_UART1: 1 Hz
+  0x2091035a: (1, 5),    # CFG-MSGOUT-UBX_MON_RF_UART1: 1 Hz, noise and interference, only in ubloxRaw
+  0x1041000d: (1, 1),    # CFG-ITFM-ENABLE: interference detection
+  0x10230001: (1, 1),    # CFG-ANA-USE_ANA: predict orbits for about three days from received ones
+}
+STALE_TIMEOUT = 1.5  # Leave headroom for reads and scheduling before the two-second consumer expiry.
+
+ASSIST_DIR = Path('/data/gnss')  # For each receiver: the navigation database and the last position, as UBX frames
+CLOCK_STATE = Path('/run/vamos-clock.json')
+MGA_GPS, MGA_INI, MGA_ACK, MGA_DBD = b'\x13\x00', b'\x13\x40', b'\x13\x60', b'\x13\x80'
+FIRST_SAVE = 30.       # s after the first fix
+SAVE_INTERVAL = 300.   # s
+DOWNLOAD_SAVE = 60.    # s after a download, when the receiver has calculated its orbit predictions
+DUMP_TIMEOUT = 30.     # s
+POSITION_MAX_AGE = 7 * 24 * 3600.  # s
+POSITION_ACCURACY = 100_000 * 100  # cm
+ORBITS_PATH = '/v1/gnss/orbits'
+ORBITS_INTERVAL = 3600.  # s, while there is no fix
+ORBITS_RETRY = (10., 600.)  # s, first and longest wait after a failure
+ORBITS_MAX_BYTES = 16384
+
+
+def packet(cls: int, mid: int, payload: bytes = b'') -> bytes:
+  body = bytes((cls, mid)) + struct.pack('<H', len(payload)) + payload
+  a = b = 0
+  for value in body:
+    a = (a + value) & 255
+    b = (b + a) & 255
+  return b'\xb5\x62' + body + bytes((a, b))
+
+
+class M10:
+  def __init__(self, tty: Serial):
+    self.tty = tty
+    self.framer = UbxFramer()
+
+  def receive(self) -> list[bytes]:
+    return self.framer.add_data(time.monotonic(), self.tty.read(4096))
+
+  def request(self, cls: int, mid: int, payload: bytes = b'') -> bytes:
+    self.tty.write(packet(cls, mid, payload))
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+      for frame in self.receive():
+        if frame[2:4] == bytes((cls, mid)):
+          return frame[6:-2]
+        if frame[2:4] in (b'\x05\x00', b'\x05\x01') and frame[6:-2] == bytes((cls, mid)):
+          if frame[3] == 0:
+            raise ValueError('M10 rejected configuration')
+          return b''
+    raise TimeoutError('M10 response timeout')
+
+  def configure(self) -> None:
+    version = self.request(0x0a, 0x04)
+    if len(version) < 40 or version[30:40].rstrip(b'\0') != b'000A0000' or b'PROTVER=34.10' not in version:
+      raise ValueError('Unsupported USB GNSS receiver')
+    payload = b'\x00\x01\x00\x00'  # RAM layer only
+    for key, (size, value) in CONFIG.items():
+      payload += struct.pack('<I', key) + value.to_bytes(size, 'little')
+    self.request(0x06, 0x8a, payload)
+    for key, (size, value) in CONFIG.items():
+      reply = self.request(0x06, 0x8b, b'\x00\x00\x00\x00' + struct.pack('<I', key))
+      if len(reply) != 8 + size or reply[4:8] != struct.pack('<I', key) or int.from_bytes(reply[8:], 'little') != value:
+        raise ValueError('M10 configuration readback failed')
+    self.tty.reset_input_buffer()
+    self.framer.reset()
+
+
+def position_packet(pvt: Ubx.NavPvt) -> bytes:
+  return packet(*MGA_INI, struct.pack('<BB2xiiiI', 0x01, 0, pvt.lat, pvt.lon, pvt.height // 10, POSITION_ACCURACY))
+
+
+def time_packet() -> bytes | None:
+  """Current UTC, only after VamOS corrected the clock in this boot. The restored boot clock can be days old."""
+  try:
+    state = json.loads(CLOCK_STATE.read_text())
+    if 'source' not in state:
+      return None
+    # VamOS removes a negative offset slowly. Until then the clock is wrong by up to that offset.
+    pending = abs(float(state['offset'])) if state['correction'] == 'slew' else 0.
+    accuracy = math.ceil(2. + pending)
+  except (OSError, ValueError, KeyError, TypeError, OverflowError):
+    return None
+  if accuracy > 0xffff:
+    return None
+  now = datetime.now(UTC)
+  return packet(*MGA_INI, struct.pack('<BBBbHBBBBBxIHxxI', 0x10, 0, 0, -128, now.year, now.month, now.day, now.hour, now.minute, now.second,
+                                      now.microsecond * 1000, accuracy, 0))
+
+
+def download_orbits() -> list[bytes]:
+  import requests  # Slow import. Keep it out of the receiver start.
+
+  with requests.get(api_origin() + ORBITS_PATH, timeout=(5, 20), allow_redirects=False, stream=True) as response:
+    if response.status_code != 200:
+      raise ValueError(f'Orbit service returned {response.status_code}')
+    data = bytearray()
+    for chunk in response.iter_content(4096):
+      data.extend(chunk)
+      if len(data) > ORBITS_MAX_BYTES:
+        raise ValueError('Oversized orbit response')
+  # Pass only GPS ephemeris messages to the receiver.
+  frames = [f for f in UbxFramer().add_data(0., bytes(data)) if f[2:4] == MGA_GPS and len(f) == 76 and f[6] == 1]
+  if not frames:
+    raise ValueError('No orbits in the response')
+  return frames
+
+
+class OrbitDownload:
+  """Optional current orbits from the Asius API. A separate thread, so a slow or missing network never delays the receiver."""
+  def __init__(self):
+    self.results: queue.SimpleQueue[list[bytes] | None] = queue.SimpleQueue()
+    self.running = False
+    self.next_try = 0.
+    self.retry = ORBITS_RETRY[0]
+
+  def worker(self) -> None:
+    result = None
+    try:
+      result = download_orbits()
+    except Exception as e:  # No network, disabled API, or service failure. The receiver works without this data.
+      cloudlog.info(f'M10 orbit download failed: {type(e).__name__}')
+    finally:
+      self.results.put(result)
+
+  def start(self) -> None:
+    if not self.running and time.monotonic() >= self.next_try:
+      self.running = True
+      threading.Thread(target=self.worker, name='m10-orbits', daemon=True).start()
+
+  def poll(self) -> list[bytes]:
+    try:
+      result = self.results.get_nowait()
+    except queue.Empty:
+      return []
+    self.running = False
+    if result is None:
+      self.next_try = time.monotonic() + self.retry
+      self.retry = min(self.retry * 2, ORBITS_RETRY[1])
+      return []
+    self.next_try = time.monotonic() + ORBITS_INTERVAL
+    self.retry = ORBITS_RETRY[0]
+    cloudlog.info(f'M10 received {len(result)} orbits')
+    return result
+
+
+class Assistance:
+  def __init__(self, tty: Serial, name: str):
+    self.tty = tty
+    self.path = ASSIST_DIR / f'{name}.ubx'  # A database is valid only for the receiver that made it.
+    self.position_path = ASSIST_DIR / f'{name}.position.ubx'
+    self.pending: deque[bytes] = deque()
+    self.started = False
+    self.position: bytes | None = None
+    self.dump: list[bytes] | None = None
+    self.dump_start = 0.
+    self.next_save: float | None = None
+    self.next_time = 0.
+    self.orbits = OrbitDownload()
+
+  def load(self) -> None:
+    for path, kind, max_age in ((self.position_path, MGA_INI, POSITION_MAX_AGE), (self.path, MGA_DBD, math.inf)):
+      try:
+        data = path.read_bytes()
+        age = datetime.now(UTC).timestamp() - path.stat().st_mtime
+      except OSError:
+        continue
+      if age < max_age:
+        # The framer drops damaged frames.
+        self.pending.extend(f for f in UbxFramer().add_data(0., data) if f[2:4] == kind)
+    cloudlog.info(f'M10 restoring {len(self.pending)} assistance messages')
+
+  def save(self, path: Path, data: bytes) -> None:
+    try:
+      path.parent.mkdir(parents=True, exist_ok=True)
+      with atomic_write(str(path), 'wb', overwrite=True) as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    except OSError:
+      cloudlog.exception('M10 assistance save failed')
+
+  def receive(self, frame: bytes) -> None:
+    kind, payload = frame[2:4], frame[6:-2]
+    if kind == b'\x01\x07' and len(payload) == 92:
+      self.navigation(Ubx.NavPvt.from_bytes(payload))
+    elif kind == MGA_DBD and self.dump is not None:
+      self.dump.append(frame)
+    elif kind == MGA_ACK and len(payload) == 8 and payload[3] == MGA_DBD[1] and self.dump is not None:
+      # This acknowledgement ends a dump and holds its message count.
+      if self.dump and struct.unpack_from('<I', payload, 4)[0] == len(self.dump):
+        self.save(self.path, b''.join(self.dump))
+        if self.position is not None:
+          self.save(self.position_path, self.position)
+        cloudlog.info(f'M10 saved {len(self.dump)} assistance messages')
+      self.dump = None
+
+  def navigation(self, pvt: Ubx.NavPvt) -> None:
+    now = time.monotonic()
+    time_known = pvt.valid & 3 == 3
+    if not self.started:
+      self.started = True
+      if not time_known:  # A receiver that kept power still has newer data.
+        self.load()
+    if not time_known and now >= self.next_time:
+      self.next_time = now + 1.
+      if (msg := time_packet()) is not None:
+        self.tty.write(msg)
+
+    if pvt.flags & 1 and pvt.fix_type == 3 and not pvt.flags3 & 1:
+      if self.position is None:
+        self.next_save = now + FIRST_SAVE
+      self.position = position_packet(pvt)
+    elif time_known:  # The receiver checks the age of orbits against its time.
+      self.orbits.start()
+
+    if self.next_save is not None and now >= self.next_save and not self.pending:
+      self.next_save = now + SAVE_INTERVAL if self.position is not None else None
+      self.request_dump()
+
+  def request_dump(self) -> None:
+    self.dump, self.dump_start = [], time.monotonic()
+    self.tty.write(packet(*MGA_DBD))
+
+  def update(self) -> None:
+    """Send a little at a time: the receiver has a small input buffer and no flow control."""
+    if orbits := self.orbits.poll():
+      self.pending.extend(orbits)
+      # Save them without a fix too: the next start can be in a car without internet.
+      if self.next_save is None:
+        self.next_save = time.monotonic() + DOWNLOAD_SAVE
+    for _ in range(min(2, len(self.pending))):
+      self.tty.write(self.pending.popleft())
+    if self.dump is not None and time.monotonic() - self.dump_start > DUMP_TIMEOUT:
+      self.dump = None
+
+
+class Publisher:
+  def __init__(self, pm):
+    self.pm = pm
+    self.parser = UbloxMsgParser()
+    self.last_epoch: int | None = None
+    self.last_sample = time.monotonic()
+
+  def invalidate(self) -> None:
+    msg = messaging.new_message('gpsLocationExternal', valid=False)
+    msg.gpsLocationExternal.source = 'ublox'
+    self.pm.send('gpsLocationExternal', msg)
+
+  def publish(self, frame: bytes) -> None:
+    kind = frame[2:4]
+    if kind == b'\x01\x07':
+      if len(frame) != 100:
+        return
+      pvt = Ubx.NavPvt.from_bytes(frame[6:-2])
+      # iTOW wraps weekly. Duplicated or out-of-order epochs must not refresh a fix.
+      if self.last_epoch is not None and not 0 < (pvt.i_tow - self.last_epoch) % 604800000 < 302400000:
+        return
+      self.last_epoch = pvt.i_tow
+      self.last_sample = time.monotonic()
+      result = self.parser.parse_frame(frame)
+      if result is None:
+        return
+      _, msg = result
+      gps = msg.gpsLocationExternal
+      gps.hasFix = bool(pvt.flags & 1) and pvt.fix_type == 3 and not pvt.flags3 & 1
+      # Without a fix, the time can be our own assistance. Report it only after satellites confirm date and time.
+      confirmed = gps.hasFix or pvt.flags2 & 0xc0 == 0xc0
+      msg.valid = pvt.valid & 7 == 7 and gps.unixTimestampMillis > 0 and confirmed
+      gps.hasFix = gps.hasFix and msg.valid
+      if not msg.valid:
+        gps.unixTimestampMillis = 0
+      self.pm.send('gpsLocationExternal', msg)
+    elif kind == b'\x01\x35' and len(frame) >= 16 and len(frame) == 16 + frame[11] * 12:
+      result = self.parser.parse_frame(frame)
+      if result is not None:
+        self.pm.send(*result)
+
+
+def run_receiver(tty: Serial, pm, name: str) -> None:
+  receiver = M10(tty)
+  receiver.configure()
+  cloudlog.info('M10 USB GNSS configured at 5 Hz')
+  publisher = Publisher(pm)
+  assistance = Assistance(tty, name)
+  try:
+    while True:
+      frames = receiver.receive()
+      if frames:
+        raw = messaging.new_message(None, valid=True)
+        raw.ubloxRaw = b''.join(frames)
+        pm.send('ubloxRaw', raw)
+      for frame in frames:
+        publisher.publish(frame)
+        assistance.receive(frame)
+      assistance.update()
+      if time.monotonic() - publisher.last_sample > STALE_TIMEOUT:
+        raise TimeoutError('M10 navigation output stalled')
+  finally:
+    publisher.invalidate()
+
+
+def main() -> None:
+  pm = messaging.PubMaster(['gpsLocationExternal', 'ubloxGnss', 'ubloxRaw'])
+  while True:
+    for port in sorted(Path('/dev/serial/by-id').glob(PORT_PATTERN)):
+      try:
+        with Serial(str(port), baudrate=38400, timeout=0.1, exclusive=True) as tty:
+          run_receiver(tty, pm, port.name)
+      except (OSError, ValueError, TimeoutError):
+        cloudlog.exception('M10 USB GNSS disconnected or unavailable')
+    time.sleep(1)
+
+
+if __name__ == '__main__':
+  main()

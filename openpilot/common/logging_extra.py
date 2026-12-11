@@ -7,14 +7,16 @@ import uuid
 import socket
 import logging
 import traceback
-import numpy as np
 from threading import local
 from collections import OrderedDict
 from contextlib import contextmanager
 
 
 def json_handler(obj):
-  if isinstance(obj, np.bool_):
+  # A numpy value exists only in a process that loaded numpy. Do not load it for logging:
+  # the import takes 0.24 s of each process start.
+  np = sys.modules.get('numpy')
+  if np is not None and isinstance(obj, np.bool_):
     return bool(obj)
   # if isinstance(obj, (datetime.date, datetime.time)):
   #   return obj.isoformat()

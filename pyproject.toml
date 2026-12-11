@@ -28,7 +28,7 @@ dependencies = [
   # vendored native dependencies
   "comma-deps-capnproto",
   "comma-deps-acados",
-  "Cython",  # acados solver python bindings
+  "Cython==3.3.1",  # acados solver python bindings
   "comma-deps-ffmpeg",
   "comma-deps-zstd",
   "comma-deps-json11",
@@ -36,7 +36,9 @@ dependencies = [
 
   # athena
   "PyJWT[crypto]",
+  "cryptography==50.0.2",  # Asius ML-DSA and ML-KEM provider
   "websocket_client",
+  "dbus-fast==5.0.22",  # Asius Bluetooth transport
 
   # joystickd
   "inputs",
@@ -79,7 +81,7 @@ submodules = [
   "pandacan",
   "rednose",
   "teleoprtc",
-  "tinygrad",
+  "tinygrad[mesa]",
 ]
 
 [project.urls]
@@ -107,7 +109,7 @@ allow-direct-references = true
 [tool.codespell]
 quiet-level = 3
 # if you've got a short variable name that's getting flagged, add it here
-ignore-words-list = "bu,ro,te,ue,alo,hda,ois,nam,nams,ned,som,parm,setts,inout,warmup,bumb,nd,sie,preints,whit,indexIn,ws,uint,grey,deque,stdio,amin,BA,LITE,atEnd,UIs,errorString,arange,FocusIn,od,tim,relA,hist,copyable,jupyter,thead,TGE,abl,lite,ser"
+ignore-words-list = "bu,ro,te,ue,alo,hda,ois,nam,nams,ned,som,parm,setts,inout,warmup,bumb,nd,sie,preints,whit,indexIn,ws,uint,grey,deque,stdio,amin,BA,LITE,atEnd,UIs,errorString,arange,FocusIn,od,tim,relA,hist,copyable,jupyter,thead,TGE,abl,lite,ser,trun"
 builtin = "clear,rare,informal,code,names,en-GB_to_en-US"
 skip = "*.po, uv.lock, *.onnx, *.pem, */c_generated_code/*, docs/assets/*, openpilot/tools/plotjuggler/layouts/*, openpilot/selfdrive/assets/offroad/mici_fcc.html"
 
@@ -139,6 +141,10 @@ lint.ignore = [
 line-length = 160
 lint.flake8-implicit-str-concat.allow-multiline = false
 
+[tool.ruff.lint.per-file-ignores]
+# Asius: the NPU conversion tools run on a PC and keep the compact style of their tinygrad origin. A style change can change the converted bytes.
+"openpilot/selfdrive/npu/{convert,dsp/probe}/**" = ["E401", "E501", "E701", "E702", "E731", "B023", "B905", "C408"]
+
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "time.time".msg = "Use time.monotonic. time.time can skip due to its reference clock, you probably want a monotonic clock"
 "raylib_nb.measure_text_ex".msg = "Use openpilot.system.ui.lib.text_measure"
@@ -159,11 +165,16 @@ replace-imports-with-any = ["capnp", "capnp.**"]
 # optional dependencies: the sim, the webcam, and UP-only tools
 allowed-unresolved-imports = ["metadrive.**", "panda3d.**", "av", "cv2", "evdev", "ultimate_provisioning"]
 
+[tool.ty.src]
+# Asius: the NPU conversion tools run on a PC, with the dynamic layer objects of their tinygrad origin
+exclude = ["openpilot/selfdrive/npu/convert", "openpilot/selfdrive/npu/dsp/probe"]
+
 [tool.ty.environment]
 extra-paths = ["opendbc_repo", "rednose_repo", "teleoprtc_repo", "tinygrad_repo"]
 
 [tool.uv]
 python-preference = "only-managed"
+constraint-dependencies = ["pillow==13.0.0"]
 default-groups = ["standalone"]
 override-dependencies = [
   "opendbc",  # panda pins opendbc from git for standalone use; always use our submodule

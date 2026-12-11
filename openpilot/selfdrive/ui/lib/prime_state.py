@@ -1,15 +1,13 @@
 from enum import IntEnum
 import os
-import requests
 import threading
 import time
 
-from openpilot.common.api import Api, api_get
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
-from openpilot.selfdrive.ui.lib.api_helpers import get_token
+from openpilot.system.asius.relayd import pairing_url
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 
 
@@ -30,14 +28,12 @@ class Provider(str):
 
 class PrimeState:
   FETCH_INTERVAL = 5.0  # seconds between API calls
-  API_TIMEOUT = 10.0  # seconds for API requests
   SLEEP_INTERVAL = 0.5  # seconds to sleep between checks in the worker thread
   ONROAD_FETCH_WINDOW = 300  # seconds to also fetch onroad after the device panel is shown
 
   def __init__(self):
     self._params = Params()
     self._lock = threading.Lock()
-    self._session = requests.Session()  # reuse session to reduce SSL handshake overhead
     self.prime_type: PrimeType = self._load_initial_state()
     self._prime_trial_available = False
     pairing_provider = os.getenv("PAIRING_PROVIDER") or self._params.get("PairingProvider")
@@ -65,43 +61,9 @@ class PrimeState:
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
       return
 
-    try:
-      identity_token = get_token(dongle_id)
-      response = api_get(f"v1.1/devices/{dongle_id}", timeout=self.API_TIMEOUT, access_token=identity_token, session=self._session)
-      if response.status_code == 200:
-        data = response.json()
-        set_offroad_alert("Offroad_UploadsIgnored", bool(data.get("ignore_uploads")))
-
-        is_paired = data.get("is_paired", False)
-        prime_type = data.get("prime_type", 0)
-        self.set_type(PrimeType(prime_type) if is_paired else PrimeType.UNPAIRED)
-        if not is_paired:
-          self.set_provider(None, None)
-
-        prime_trial_available = data.get("trial_claimed") is False and data.get("eligible_features", {}).get("prime", False)
-        self.set_prime_trial_available(prime_trial_available)
-
-        commacare = data.get("commacare", False)
-        self.set_commacare(commacare)
-    except Exception as e:
-      cloudlog.error(f"Failed to fetch prime status: {e}")
-
-  def _fetch_pairing_provider(self) -> None:
-    dongle_id = self._params.get("DongleId")
-    if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
-      return
-
-    try:
-      identity_token = get_token(dongle_id)
-      response = api_get(f"v1/devices/{dongle_id}/owner", timeout=self.API_TIMEOUT, access_token=identity_token, session=self._session)
-      if response.status_code == 200:
-        data = response.json()
-        user_id = data.get("user_id", "")
-        provider = Provider(user_id.partition("_")[0])
-        email = data.get("email")
-        self.set_provider(provider, email)
-    except Exception as e:
-      cloudlog.error(f"Failed to fetch pairing provider: {e}")
+    paired = bool(self._params.get("AppAuthorizedKeys"))
+    self.set_type(PrimeType.NONE if paired else PrimeType.UNPAIRED)
+    self.set_provider(None, None)
 
   def start_onroad_fetch_window(self) -> None:
     self._onroad_fetch_window_start = time.monotonic()
@@ -109,11 +71,10 @@ class PrimeState:
   def get_pairing_url(self) -> str:
     try:
       dongle_id = self._params.get("DongleId") or ""
-      token = Api(dongle_id).get_token({'pair': True})
+      return pairing_url(dongle_id)
     except Exception:
       cloudlog.exception("Failed to get pairing token")
-      token = ""
-    return f"https://connect.comma.ai/?pair={token}"
+      return ""
 
   def set_type(self, prime_type: PrimeType) -> None:
     with self._lock:
@@ -166,7 +127,6 @@ class PrimeState:
       in_onroad_fetch_window = time.monotonic() - self._onroad_fetch_window_start < self.ONROAD_FETCH_WINDOW
       if device._awake and (not ui_state.started or in_onroad_fetch_window):
         self._fetch_prime_status()
-        self._fetch_pairing_provider()
 
       for _ in range(int(self.FETCH_INTERVAL / self.SLEEP_INTERVAL)):
         if not self._running:

@@ -2,6 +2,7 @@
 import os
 import time
 import threading
+from contextlib import contextmanager
 
 import openpilot.cereal.messaging as messaging
 
@@ -12,11 +13,13 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog, ForwardingHandler
 
-from opendbc.car import DT_CTRL, structs
+from opendbc.car import DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
 from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
+from opendbc.car import car_helpers
 from opendbc.car.car_helpers import get_car, interfaces
+from opendbc.car.vin import VIN_UNKNOWN
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
@@ -58,6 +61,108 @@ def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket
   return can_recv, can_send
 
 
+def fw_set(car_fw) -> set[tuple]:
+  """Firmware identity of a car: the same for capnp readers and opendbc structs."""
+  return {(str(fw.ecu), int(fw.address), int(fw.subAddress), bytes(fw.fwVersion), str(fw.brand), int(fw.bus), bool(fw.logging))
+          for fw in car_fw}
+
+
+@contextmanager
+def fingerprint_steps(skip_vin: bool, can_result: tuple | None = None):
+  """Optionally skip the VIN query (skip_vin) and replace the 2 s CAN survey (can_result); record the survey."""
+  record: dict = {}
+  get_vin, can_fingerprint = car_helpers.get_vin, car_helpers.can_fingerprint
+
+  def survey(can_recv):
+    if can_result is not None:
+      return can_result
+    record['can'] = can_fingerprint(can_recv)
+    return record['can']
+
+  if skip_vin:
+    car_helpers.get_vin = lambda *args, **kwargs: (-1, -1, VIN_UNKNOWN)
+  car_helpers.can_fingerprint = survey
+  try:
+    yield record
+  finally:
+    car_helpers.get_vin, car_helpers.can_fingerprint = get_vin, can_fingerprint
+
+
+def saved_can_result(params: Params, platform: str) -> tuple | None:
+  saved = params.get("CarFingerprintPersistent")
+  if not isinstance(saved, dict) or saved.get("platform") != platform:
+    return None
+  try:
+    return platform, {int(bus): {int(address): int(size) for address, size in messages.items()}
+                      for bus, messages in saved["fingerprint"].items()}
+  except (AttributeError, KeyError, TypeError, ValueError):
+    return None
+
+
+def save_fingerprint(params: Params, platform: str, fingerprint: dict[int, dict[int, int]]) -> None:
+  saved = {str(bus): {str(address): size for address, size in messages.items()} for bus, messages in fingerprint.items()}
+  params.put("CarFingerprintPersistent", {"platform": platform, "fingerprint": saved})
+
+
+class SavedFingerprintCheck:
+  """Compare a known car's saved CAN list with the first 2 s of live CAN: a car software update can change it."""
+  PACKETS = 200  # can_fingerprint's limit: about 2 s at 100 Hz
+
+  def __init__(self, platform: str, saved: dict[int, dict[int, int]], car_fw, alpha_long_allowed: bool, is_release: bool):
+    self.platform, self.saved, self.car_fw = platform, saved, list(car_fw)
+    self.alpha_long_allowed, self.is_release = alpha_long_allowed, is_release
+    self.live = gen_empty_fingerprint()
+    self.packets = 0
+
+  def add(self, can_list) -> bool:
+    """Add CAN packets. True once the check is complete."""
+    for _, messages in can_list:
+      for address, data, src in messages:
+        if src < 128:
+          self.live.setdefault(src, {})[address] = len(data)
+      self.packets += 1
+    return self.packets > self.PACKETS
+
+  def params_differ(self) -> bool:
+    CarInterface = interfaces[self.platform]
+    get = lambda fingerprint: CarInterface.get_params(self.platform, fingerprint, self.car_fw, self.alpha_long_allowed,  # noqa: E731
+                                                      self.is_release, docs=False)
+    return get(self.saved).to_dict() != get(self.live).to_dict()
+
+
+def get_known_car(params: Params, can_callbacks, obd_callback, alpha_long_allowed: bool, is_release: bool,
+                  previous) -> tuple[CarInterfaceBase, SavedFingerprintCheck | None] | None:
+  """Identify a known car without VIN by firmware and its saved CAN list; None means run the full fingerprint."""
+  if previous is None or previous.brand == "mock" or previous.carVin != VIN_UNKNOWN or len(previous.carFw) == 0:
+    return None
+  can_result = saved_can_result(params, previous.carFingerprint)
+  with fingerprint_steps(skip_vin=True, can_result=can_result) as record:
+    CI = get_car(*can_callbacks, obd_callback, alpha_long_allowed, is_release, None)
+  if CI.CP.carFingerprint != previous.carFingerprint or fw_set(CI.CP.carFw) != fw_set(previous.carFw):
+    cloudlog.warning("firmware differs from the last car: run the full fingerprint")
+    return None
+  cloudlog.warning(f"known car without VIN, saved CAN messages: {can_result is not None}")
+  if 'can' in record:
+    save_fingerprint(params, CI.CP.carFingerprint, record['can'][1])
+  if can_result is None:
+    return CI, None
+  return CI, SavedFingerprintCheck(can_result[0], can_result[1], CI.CP.carFw, alpha_long_allowed, is_release)
+
+
+def apply_gas_override(CC: car.CarControl, CS: car.CarState) -> car.CarControl:
+  """Release longitudinal control in the cycle that sees the gas pedal. carControl is one cycle old,
+  and Panda drops each acceleration command that arrives with the pedal pressed. A pedal signal that
+  flickers then drops commands in a row, and a Tesla faults its cruise control."""
+  if not (CC.longActive and CS.gasPressed):
+    return CC
+  CC = CC.as_builder()
+  CC.longActive = False
+  CC.cruiseControl.override = CC.enabled
+  CC.actuators.accel = 0.
+  CC.actuators.longControlState = car.CarControl.Actuators.LongControlState.off
+  return CC.as_reader()
+
+
 class Car:
   CI: CarInterfaceBase
   RI: RadarInterfaceBase
@@ -69,6 +174,7 @@ class Car:
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'])
 
     self.can_rcv_cum_timeout_counter = 0
+    self.fingerprint_check: SavedFingerprintCheck | None = None
 
     self.CC_prev = car.CarControl.new_message()
     self.CS_prev = car.CarState.new_message()
@@ -98,7 +204,21 @@ class Car:
         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
           cached_params = _cached_params
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+      previous_params = None
+      previous_params_raw = self.params.get("CarParamsPersistent")
+      if cached_params is None and previous_params_raw is not None:
+        with car.CarParams.from_bytes(previous_params_raw) as _previous_params:
+          previous_params = _previous_params
+
+      known = get_known_car(self.params, self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, previous_params)
+      if known is not None:
+        CI, self.fingerprint_check = known
+      else:
+        with fingerprint_steps(skip_vin=False) as record:
+          CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+        if 'can' in record:
+          save_fingerprint(self.params, CI.CP.carFingerprint, record['can'][1])
+      self.CI = CI
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
 
@@ -163,6 +283,15 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+
+    if self.fingerprint_check is not None and self.fingerprint_check.add(can_list):
+      check, self.fingerprint_check = self.fingerprint_check, None
+      if check.params_differ():
+        cloudlog.event("card.saved_fingerprint_outdated", platform=check.platform, error=True)
+        save_fingerprint(self.params, check.platform, check.live)
+        # Never cycle under engagement: the next start uses the live list.
+        if not self.sm['carControl'].enabled:
+          self.params.put_bool("OnroadCycleRequested", True)
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
@@ -236,7 +365,7 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos)
+      self.last_actuators_output, can_sends = self.CI.apply(apply_gas_override(CC, CS), now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
