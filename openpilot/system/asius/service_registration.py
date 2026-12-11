@@ -18,8 +18,12 @@ def registration_proof(challenge: str, terms: str, params=None) -> str:
     raise PermissionError('Accept the current openpilot terms before service registration')
   from openpilot.system.asius.identity import get_device_identity
   from openpilot.system.asius.relayd import sign_jwt
-  return sign_jwt({'type': 'service-registration', 'aud': 'asius-services', 'device': get_device_identity(),
-                   'challenge': challenge, 'terms': terms, 'openpilotTerms': terms_version}, expiry_seconds=300)
+  payload = {'type': 'service-registration', 'aud': 'asius-services', 'device': get_device_identity(),
+             'challenge': challenge, 'terms': terms, 'openpilotTerms': terms_version}
+  serial = (params.get('HardwareSerial') or '').strip()
+  if re.fullmatch('[A-Za-z0-9._-]{1,64}', serial):
+    payload['serial'] = serial
+  return sign_jwt(payload, expiry_seconds=300)
 
 
 def service_host(value: str, scheme: str) -> str:
