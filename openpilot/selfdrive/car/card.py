@@ -21,6 +21,7 @@ from opendbc.car import car_helpers
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.vin import VIN_UNKNOWN
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
+from opendbc.car.tesla.values import TeslaFlags
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 
@@ -214,6 +215,10 @@ class Car:
       assert RI is not None
       self.CI, self.CP = CI, CI.CP
       self.RI = RI
+
+    # Tesla cooperative steering: driver torque moves the steering angle. Read once per car start.
+    if self.CP.brand == "tesla" and self.params.get_bool("TeslaCoopSteering"):
+      self.CP.flags |= TeslaFlags.COOP_STEERING.value
 
     self.CP.alternativeExperience = 0
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
