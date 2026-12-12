@@ -7,7 +7,22 @@ import subprocess
 from openpilot.common.basedir import BASEDIR
 from openpilot.system.manager.build_cache import BuildCache
 
+def restore_boot_leds() -> None:
+  """Give the LEDs back to the kernel startup comet: ledd took them in the last run, and starts again after the build."""
+  from pathlib import Path
+  for led in Path('/sys/class/leds').glob('asius:cam*'):
+    try:
+      for node in (led / 'device' / 'of_node').glob('led@*'):
+        if (node / 'label').read_bytes().rstrip(b'\0').decode() == led.name:
+          (led / 'trigger').write_text((node / 'linux,default-trigger').read_bytes().rstrip(b'\0').decode())
+          break
+    except OSError:
+      pass
+
+
 def build() -> None:
+  if os.path.isfile('/ASIUS'):
+    restore_boot_leds()
   cache = BuildCache(BASEDIR) if os.path.isfile('/ASIUS') else None
   if cache is not None and cache.current():
     print('Source, dependencies, and build outputs are unchanged.')
