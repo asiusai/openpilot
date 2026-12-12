@@ -4,7 +4,7 @@
   shallow = true
 [submodule "opendbc"]
   path = opendbc_repo
-  url = ../../commaai/opendbc.git
+  url = ../../asiusai/opendbc.git
   shallow = true
 [submodule "msgq"]
   path = msgq_repo
