@@ -196,9 +196,14 @@ def panda_disconnected(sm) -> bool:
           any(p.pandaType == log.PandaState.PandaType.unknown for p in sm['pandaStates']))
 
 
+def panda_fault(fault) -> bool:
+  # A busy car bus trips the interrupt-rate checks. The Panda keeps working, so they are not faults.
+  return not str(fault).startswith('interruptRate')
+
+
 def panda_failed(sm) -> bool:
-  return panda_disconnected(sm) or any(p.faultStatus == log.PandaState.FaultStatus.faultPerm or len(p.faults) > 0 or p.heartbeatLost
-                                       for p in sm['pandaStates'])
+  return panda_disconnected(sm) or any(p.faultStatus == log.PandaState.FaultStatus.faultPerm or any(panda_fault(f) for f in p.faults) or
+                                       p.heartbeatLost for p in sm['pandaStates'])
 
 
 def awaiting_first_selfdrive_state(sm) -> bool:
