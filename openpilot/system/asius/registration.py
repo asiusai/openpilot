@@ -12,7 +12,7 @@ def register(show_spinner=False) -> str:
   params = Params()
   try:
     if AGNOS and provision_agnos_identity():
-      cloudlog.warning("created the device identity on /persist")
+      cloudlog.warning("created the device identity")
     dongle_id = get_device_identity()
   except Exception:
     dongle_id = UNREGISTERED_DONGLE_ID
