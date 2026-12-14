@@ -49,8 +49,23 @@ class SharedMemory:
       request = bytearray(struct.pack('=QIIQ', self.size, 0, os.O_RDWR | os.O_CLOEXEC, 0))
       fcntl.ioctl(heap, DMA_HEAP_ALLOC, request, True)
     self.fd = struct.unpack('=QIIQ', request)[1]
-    self.map = mmap.mmap(self.fd, self.size)
-    self.address = ctypes.addressof(ctypes.c_char.from_buffer(self.map))
+    self._closed = False
+    try:
+      self.map = mmap.mmap(self.fd, self.size)
+      self.address = ctypes.addressof(ctypes.c_char.from_buffer(self.map))
+    except BaseException:
+      os.close(self.fd)
+      self.fd = -1
+      self._closed = True
+      raise
+
+  def close(self):
+    if not self._closed:
+      self._closed = True
+      self.map.close()
+    if self.fd >= 0:
+      os.close(self.fd)
+      self.fd = -1
 
 
 class Session:
@@ -59,13 +74,23 @@ class Session:
     self.files: dict[int, tuple[bytes, int]] = {}
     self.images: dict[str, bytes] = {}
     self.fd = os.open('/dev/fastrpc-cdsp', os.O_RDWR | os.O_CLOEXEC)
-    memory = SharedMemory(len(shell))
-    memory.map[:len(shell)] = shell
-    with block_signals():
-      fcntl.ioctl(self.fd, CREATE, struct.pack('=IiIIQ', len(shell), memory.fd, UNSIGNED_PROCESS, 0, memory.address))
-      self.invoke(LISTENER, LISTENER_INIT)
-      self.listener = threading.Thread(target=self.listen, daemon=True)
-      self.listener.start()
+    self._shell_memory: SharedMemory | None = None
+    try:
+      self._shell_memory = SharedMemory(len(shell))
+      self._shell_memory.map[:len(shell)] = shell
+      with block_signals():
+        fcntl.ioctl(self.fd, CREATE, struct.pack('=IiIIQ', len(shell), self._shell_memory.fd, UNSIGNED_PROCESS, 0, self._shell_memory.address))
+        self.invoke(LISTENER, LISTENER_INIT)
+        self.listener = threading.Thread(target=self.listen, daemon=True)
+        self.listener.start()
+    except BaseException:
+      if self._shell_memory is not None:
+        self._shell_memory.close()
+        self._shell_memory = None
+      if self.fd >= 0:
+        os.close(self.fd)
+        self.fd = -1
+      raise
 
   def invoke(self, handle, method, ins=(), outs=()):
     """An argument is a writable buffer, or (shared memory, offset, size)."""
@@ -100,13 +125,18 @@ class Session:
 
   def close(self):
     """The DSP can freeze when the kernel releases a process that still exits. End the process first, and wait."""
-    try:
-      self.invoke(PROCESS, PROCESS_EXIT)
-    except OSError:
-      pass  # The call ends with its process.
-    self.listener.join(2)
-    time.sleep(.1)
-    os.close(self.fd)
+    if self.fd >= 0:
+      try:
+        self.invoke(PROCESS, PROCESS_EXIT)
+      except OSError:
+        pass  # The call ends with its process.
+      self.listener.join(2)
+      time.sleep(.1)
+      os.close(self.fd)
+      self.fd = -1
+    if self._shell_memory is not None:
+      self._shell_memory.close()
+      self._shell_memory = None
 
   def listen(self):
     """Serve the calls of the DSP process: its loader reads files and requests memory."""

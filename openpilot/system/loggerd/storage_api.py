@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from typing import Any, BinaryIO
+from urllib.parse import urlsplit
 
 import requests
 from cryptography.hazmat.primitives import hashes
@@ -76,7 +77,10 @@ def recover_state(private_key: RootIdentity, document: dict[str, Any], readers: 
   unsigned = {key: value for key, value in document.items() if key != "signature"}
   private_key.public_key().verify(unb64(document["signature"]), canonical(unsigned))
   recovered = []
+  previous_active_recipients: set[str] = set()
   for entry in document["keys"]:
+    if entry["id"] == document["activeKey"]:
+      previous_active_recipients = {grant["to"] for grant in entry["grants"] if grant.get("to") != owner}
     grant = next(grant for grant in entry["grants"] if grant["to"] == owner)
     if grant.get('v') != PROTOCOL_VERSION or grant.get('alg') != GRANT_ALGORITHM or grant.get('from') != owner or grant.get('keyId') != entry['id']:
       raise ValueError('Invalid recording grant')
@@ -88,7 +92,12 @@ def recover_state(private_key: RootIdentity, document: dict[str, Any], readers: 
     ciphertext = unb64(grant["ciphertext"])
     folder_key = AESGCM(wrap_key).decrypt(iv, ciphertext, canonical(aad))
     recovered.append({"id": entry["id"], "createdAt": entry["createdAt"], "key": b64url(folder_key)})
-  return {"version": document["version"] + 1, "grantAlgorithm": GRANT_ALGORITHM, "activeKey": document["activeKey"], "readers": readers,
+  active_key = document["activeKey"]
+  current_recipients = {reader["publicKey"] for reader in readers}
+  if previous_active_recipients - current_recipients or active_key not in {entry["id"] for entry in recovered}:
+    active_key = f"k_{b64url(os.urandom(18))}"
+    recovered.append({"id": active_key, "createdAt": int(wall_time() * 1000), "key": b64url(os.urandom(32))})
+  return {"version": document["version"] + 1, "grantAlgorithm": GRANT_ALGORITHM, "activeKey": active_key, "readers": readers,
           "authorizedApps": sorted(set(authorized_apps or [])), "keys": recovered}
 
 
@@ -161,7 +170,7 @@ class StorageApiClient:
   def request(self, method: str, path: str, body: Any = None) -> requests.Response:
     encoded, authorization = self.authorization(method, path, body)
     headers = {"Authorization": authorization, **({"Content-Type": "application/json"} if encoded else {})}
-    response = self.session.request(method, self.base_url + path, data=encoded or None, headers=headers, timeout=30)
+    response = self.session.request(method, self.base_url + path, data=encoded or None, headers=headers, timeout=30, allow_redirects=False)
     response.raise_for_status()
     return response
 
@@ -173,7 +182,7 @@ class StorageApiClient:
 
   def get_config(self) -> dict[str, Any]:
     if self._config is None:
-      response = self.session.get(f"{self.base_url}/v1/config", timeout=10)
+      response = self.session.get(f"{self.base_url}/v1/config", timeout=10, allow_redirects=False)
       response.raise_for_status()
       self._config = response.json()
     return self._config
@@ -206,8 +215,17 @@ class StorageApiClient:
       response.request = requests.PreparedRequest()
       response.request.prepare_headers({})
       return response
+    upload_url = signed.get("url")
+    expected_scheme = "https" if urlsplit(self.base_url).scheme == "https" else None
+    if not isinstance(upload_url, str):
+      raise RuntimeError("Storage server returned an invalid upload URL")
+    parsed_upload = urlsplit(upload_url)
+    if not parsed_upload.hostname or (
+      expected_scheme is not None and parsed_upload.scheme != expected_scheme
+    ) or parsed_upload.scheme not in ("http", "https"):
+      raise RuntimeError("Storage server returned an invalid upload URL")
     stream = ProgressReader(source, path, content_length)
-    response = self.session.put(signed["url"], data=stream, headers=signed["headers"], timeout=120)
+    response = self.session.put(upload_url, data=stream, headers=signed["headers"], timeout=120, allow_redirects=False)
     response.raise_for_status()
     self.complete_upload(path, checksum)
     stream.complete()

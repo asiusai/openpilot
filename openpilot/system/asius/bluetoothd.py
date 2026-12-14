@@ -380,6 +380,7 @@ class BlePeerEngine:
     self.active_peers.clear()
     self.sessions.clear()
     self.peer_devices.clear()
+    self.terminal_manager.close_all()
 
   def disconnect(self, device: str) -> None:
     self.sessions.pop(device, None)
@@ -388,19 +389,22 @@ class BlePeerEngine:
       if path == device:
         self.peer_devices.pop(peer, None)
         self.active_peers.pop(peer, None)
+        self.terminal_manager.close_peer(peer)
     if self.pairing_confirmation:
       self.pairing_confirmation.cancel(device)
 
-  async def send_body(self, recipient: str, body: dict[str, Any], expected_sid: str | None = None) -> bool:
+  async def send_body(self, recipient: str, body: dict[str, Any], expected_sid: str | None = None, *, allow_unauthorized: bool = False) -> bool:
     session = self.sessions.get(self.peer_devices.get(recipient, ''))
     if session is None or not session.ready(recipient):
       return False
-    if expected_sid is not None and (session.session_id(recipient) != expected_sid or recipient not in load_authorized_apps()):
+    if expected_sid is not None and session.session_id(recipient) != expected_sid:
+      return False
+    if not allow_unauthorized and recipient not in load_authorized_apps():
       return False
     return await self.tx.send_text(wrap_peer(session.encrypt(recipient, json.dumps(body), expected_sid=expected_sid)))
 
   async def send_error(self, recipient: str, message: str, request_id: Any = None) -> None:
-    await self.send_body(recipient, {"type": "ble-error", "requestId": request_id, "error": message})
+    await self.send_body(recipient, {"type": "ble-error", "requestId": request_id, "error": message}, allow_unauthorized=True)
 
   async def handle_hello(self) -> None:
     response = {
@@ -512,13 +516,14 @@ class BlePeerEngine:
       await self.handle_authenticated(sender, body, device)
     except Exception as error:
       if body.get('jsonrpc') == '2.0':
-        await self.send_body(sender, {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -32000, 'message': str(error)}})
+        await self.send_body(sender, {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -32000, 'message': str(error)}}, allow_unauthorized=True)
       else:
         await self.send_error(sender, str(error), body.get('requestId'))
     finally:
       if sender not in load_authorized_apps():
         session.forget(sender)
         self.peer_devices.pop(sender, None)
+        self.terminal_manager.close_peer(sender)
 
   async def handle_authenticated(self, sender: str, body: dict[str, Any], device: str) -> None:
     authorized = sender in load_authorized_apps()
@@ -547,6 +552,9 @@ class BlePeerEngine:
     while not stop.is_set():
       try:
         peer, body = await asyncio.wait_for(self.terminal_output.get(), timeout=0.5)
+        if peer not in load_authorized_apps():
+          self.terminal_manager.close_peer(peer)
+          continue
         await self.send_body(peer, body)
       except TimeoutError:
         pass

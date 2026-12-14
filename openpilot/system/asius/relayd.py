@@ -8,6 +8,7 @@ import time
 from openpilot.system.asius.pqc import verify_signature
 from websocket import create_connection
 
+from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.system.asius import pairing_invitation, xwing
 from openpilot.system.asius.access_policy import require_ignition_off
@@ -46,14 +47,18 @@ def authorized_apps_version(params: Params) -> tuple[int, int, int] | None:
     return None
 
 
-def load_authorized_apps() -> dict[str, dict[str, str | int]]:
+def load_authorized_apps(*, strict: bool = False) -> dict[str, dict[str, str | int]]:
   global _authorized_cache
   try:
     params = Params()
     version = authorized_apps_version(params)
-    if _authorized_cache is not None and _authorized_cache[0] == version:
+    if not strict and _authorized_cache is not None and _authorized_cache[0] == version:
       return {key: dict(record) for key, record in _authorized_cache[1].items()}
-    raw_apps = params.get(APP_AUTHORIZED_KEYS_PARAM) or {}
+    raw_apps = params.get(APP_AUTHORIZED_KEYS_PARAM)
+    if raw_apps is None:
+      raw_apps = {}
+    elif not isinstance(raw_apps, dict):
+      raise ValueError("Invalid authorized apps storage")
     apps = {}
     for public_key, app in raw_apps.items():
       if not is_identity(public_key):
@@ -61,7 +66,10 @@ def load_authorized_apps() -> dict[str, dict[str, str | int]]:
       record: dict[str, str | int] = {"publicKey": public_key}
       if isinstance(app, dict):
         if isinstance(app.get("storagePublicKey"), str):
-          decode_storage_public_key(app["storagePublicKey"])
+          try:
+            decode_storage_public_key(app["storagePublicKey"])
+          except ValueError:
+            continue
           record["storagePublicKey"] = app["storagePublicKey"]
         if isinstance(app.get("label"), str):
           record["label"] = app["label"]
@@ -71,6 +79,8 @@ def load_authorized_apps() -> dict[str, dict[str, str | int]]:
     _authorized_cache = (version, apps)
     return {key: dict(record) for key, record in apps.items()}
   except Exception:
+    if strict:
+      raise
     return {}
 
 
@@ -80,8 +90,9 @@ def save_authorized_apps(apps: dict[str, dict[str, str | int]]) -> None:
 
 @contextmanager
 def authorized_apps_lock():
-  fd = os.open('/dev/shm/asius-authorized-peers.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-  with os.fdopen(fd, 'w') as lock:
+  lock_dir = os.path.join(Paths.shm_path(), f"asius-{os.getuid()}")
+  os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+  with os.fdopen(os.open(os.path.join(lock_dir, 'authorized-peers.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     yield
 
@@ -94,7 +105,7 @@ def authorize_app(public_key: str, storage_public_key: str, label: str | None = 
   if label is not None and (not isinstance(label, str) or len(label) > 80):
     raise ValueError("Invalid app label")
   with authorized_apps_lock():
-    apps = load_authorized_apps()
+    apps = load_authorized_apps(strict=True)
     app = apps.get(public_key, {"publicKey": public_key, "createdAt": int(wall_time())})
     app['storagePublicKey'] = storage_public_key
     if label:
@@ -106,7 +117,7 @@ def authorize_app(public_key: str, storage_public_key: str, label: str | None = 
 
 def forget_app(public_key: str) -> bool:
   with authorized_apps_lock():
-    apps = load_authorized_apps()
+    apps = load_authorized_apps(strict=True)
     existed = public_key in apps
     apps.pop(public_key, None)
     if existed:

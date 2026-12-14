@@ -6,6 +6,7 @@ The RAM-backed database joins navd, relayd and bluetoothd without a new daemon.
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -40,16 +41,40 @@ def navigation_token(path):
                    'method': 'GET', 'path': path}, expiry_seconds=60)
 
 
+def _read_limited(response: requests.Response, max_bytes: int, error_cls=ValueError, message: str = "Navigation response is too large") -> bytes:
+  if not isinstance(response, requests.Response):
+    content = response.content
+    if len(content) > max_bytes:
+      raise error_cls(message)
+    return content
+  body = bytearray()
+  for chunk in response.iter_content(65536):
+    body.extend(chunk)
+    if len(body) > max_bytes:
+      raise error_cls(message)
+  return bytes(body)
+
+
 class NavigationRequests:
   def __init__(self, params=None, root=None):
     self.params = params if params is not None else Params()
     namespace = hashlib.sha256(self.params.get_param_path().encode()).hexdigest()[:16]
-    self.path = Path(root or Paths.shm_path()) / f"asius-navigation-{namespace}.sqlite3"
+    base = Path(root) if root is not None else (Path(Paths.shm_path()) / f"asius-{os.getuid()}")
+    self.path = base / f"asius-navigation-{namespace}.sqlite3"
 
   @contextmanager
   def database(self):
-    self.path.parent.mkdir(parents=True, exist_ok=True)
+    self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if self.path.parent.name == f"asius-{os.getuid()}":
+      try:
+        os.chmod(self.path.parent, 0o700)
+      except OSError:
+        pass
     db = sqlite3.connect(self.path, timeout=2)
+    try:
+      os.chmod(self.path, 0o600)
+    except OSError:
+      pass
     db.row_factory = sqlite3.Row
     try:
       db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, path TEXT, destination TEXT, expires REAL, " +
@@ -165,11 +190,16 @@ def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_RO
   if len(forwarded) > 4096:
     raise ValueError("Navigation request is too large")
   try:
-    response = requests.get(url, headers={"Authorization": f"Bearer {navigation_token(forwarded)}"}, timeout=(2, 8))
-    response.raise_for_status()
-    if len(response.content) > max_bytes:
-      raise ValueError("Navigation response is too large") from None
-    return response.json()
+    response = requests.get(url, headers={"Authorization": f"Bearer {navigation_token(forwarded)}"}, timeout=(2, 8),
+                            allow_redirects=False, stream=True)
+    try:
+      response.raise_for_status()
+      if isinstance(response, requests.Response):
+        return json.loads(_read_limited(response, max_bytes))
+      _read_limited(response, max_bytes)
+      return response.json()
+    finally:
+      response.close()
   except (requests.ConnectionError, requests.Timeout):
     # An HTTP error proves the server is reachable. Do not retry provider errors through every app.
     result = NavigationRequests(params).request(forwarded, destination, timeout=90 if path.startswith('/directions/') else 30)
@@ -194,11 +224,13 @@ class MapboxTiles:
     try:
       path = f'/v1/nav/maps/v4/mapbox.mapbox-streets-v8/{z}/{x}/{y}.vector.pbf'
       response = requests.get(api_origin() + path,
-                              headers={'Authorization': f'Bearer {navigation_token(path)}'}, timeout=10)
-      response.raise_for_status()
-      if len(response.content) > 4 * 1024 * 1024:
-        raise OSError('Oversized map tile')
-      return response.content
+                              headers={'Authorization': f'Bearer {navigation_token(path)}'}, timeout=10,
+                              allow_redirects=False, stream=True)
+      try:
+        response.raise_for_status()
+        return _read_limited(response, 4 * 1024 * 1024, OSError, 'Oversized map tile')
+      finally:
+        response.close()
     except requests.RequestException:
       # A requests exception can contain the token-bearing URL.
       raise OSError('Unable to fetch Mapbox tiles') from None
