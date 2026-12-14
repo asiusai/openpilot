@@ -10,7 +10,8 @@ import struct
 import subprocess
 import termios
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any
 from collections.abc import Callable
 
@@ -30,6 +31,8 @@ class TerminalSession:
   fd: int
   process: subprocess.Popen
   timeout: threading.Timer
+  fd_lock: threading.Lock = field(default_factory=threading.Lock)
+  closed: bool = False
 
 
 def _size(value: Any, default: int) -> int:
@@ -54,6 +57,7 @@ class TerminalManager:
     shell = account.pw_shell if os.path.exists(account.pw_shell) else "/bin/bash"
     env = {**os.environ, "HOME": account.pw_dir, "LOGNAME": account.pw_name, "SHELL": shell, "TERM": "xterm-256color", "USER": account.pw_name}
     master_fd, slave_fd = pty.openpty()
+    os.set_blocking(master_fd, False)
     fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", _size(rows, 24), _size(cols, 80), 0, 0))
     try:
       process = subprocess.Popen(
@@ -75,14 +79,17 @@ class TerminalManager:
     finally:
       os.close(slave_fd)
 
-  def _close(self, peer: str, session: TerminalSession) -> None:
+  def _close(self, peer: str, session: TerminalSession, *, notify: bool = True) -> None:
     with self.lock:
       if self.sessions.get(peer) is not session:
         return
       self.sessions.pop(peer)
     session.timeout.cancel()
-    with contextlib.suppress(OSError):
-      os.close(session.fd)
+    with session.fd_lock:
+      if not session.closed:
+        session.closed = True
+        with contextlib.suppress(OSError):
+          os.close(session.fd)
     if session.process.poll() is None:
       with contextlib.suppress(ProcessLookupError):
         os.killpg(session.process.pid, signal.SIGTERM)
@@ -92,14 +99,34 @@ class TerminalManager:
         with contextlib.suppress(ProcessLookupError):
           os.killpg(session.process.pid, signal.SIGKILL)
         session.process.wait(timeout=1)
-    self._send(peer, session.id, "closed", exitCode=session.process.poll())
+    if notify:
+      self._send(peer, session.id, "closed", exitCode=session.process.poll())
+
+  def close_peer(self, peer: str) -> None:
+    with self.lock:
+      session = self.sessions.get(peer)
+    if session is not None:
+      self._close(peer, session, notify=False)
+
+  def close_all(self) -> None:
+    with self.lock:
+      items = list(self.sessions.items())
+    for peer, session in items:
+      self._close(peer, session, notify=False)
 
   def _read(self, peer: str, session: TerminalSession) -> None:
     try:
       while self.params.get_bool("AppTerminalEnabled"):
-        if not select.select([session.fd], [], [], 0.25)[0]:
-          continue
-        data = os.read(session.fd, 4096)
+        with session.fd_lock:
+          if session.closed:
+            break
+          ready = bool(select.select([session.fd], [], [], 0.25)[0])
+          if not ready:
+            continue
+          try:
+            data = os.read(session.fd, 4096)
+          except BlockingIOError:
+            continue
         if not data:
           break
         self._send(peer, session.id, "data", data=base64.b64encode(data).decode())
@@ -115,7 +142,16 @@ class TerminalManager:
       if not self.params.get_bool("AppTerminalEnabled"):
         require_ignition_off()
       fd, process = self._spawn(cols, rows)
-      self.params.put_bool("AppTerminalEnabled", True, block=True)
+      try:
+        self.params.put_bool("AppTerminalEnabled", True, block=True)
+      except Exception:
+        with contextlib.suppress(OSError):
+          os.close(fd)
+        with contextlib.suppress(ProcessLookupError):
+          os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+          process.wait(timeout=1)
+        raise
       session = TerminalSession(session_id, fd, process, threading.Timer(SESSION_TIMEOUT_SECONDS, lambda: self._close(peer, session)))
       session.timeout.daemon = True
       self.sessions[peer] = session
@@ -147,9 +183,26 @@ class TerminalManager:
         data = base64.b64decode(encoded, validate=True)
         if len(data) > MAX_INPUT_BYTES:
           raise ValueError("terminal input is too large")
-        os.write(session.fd, data)
+        view = memoryview(data)
+        deadline = time.monotonic() + 1.0
+        while view:
+          with session.fd_lock:
+            if session.closed:
+              raise ValueError("terminal session closed")
+            try:
+              written = os.write(session.fd, view)
+              view = view[written:]
+              continue
+            except BlockingIOError:
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                raise TimeoutError("terminal input buffer is full") from None
+              select.select([], [session.fd], [], min(0.05, remaining))
       elif action == "resize":
-        fcntl.ioctl(session.fd, termios.TIOCSWINSZ, struct.pack("HHHH", _size(payload.get("rows"), 24), _size(payload.get("cols"), 80), 0, 0))
+        with session.fd_lock:
+          if session.closed:
+            raise ValueError("terminal session closed")
+          fcntl.ioctl(session.fd, termios.TIOCSWINSZ, struct.pack("HHHH", _size(payload.get("rows"), 24), _size(payload.get("cols"), 80), 0, 0))
       elif action == "close":
         self._close(peer, session)
       else:
