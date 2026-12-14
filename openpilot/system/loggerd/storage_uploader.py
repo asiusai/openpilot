@@ -35,7 +35,7 @@ from openpilot.system.loggerd.storage_api import (
   recover_state,
   update_state,
 )
-from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, package_mp4, embed_index
+from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, package_indexed_mp4
 from openpilot.system.loggerd.storage_upload_queue import (
   AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, UPLOAD_ATTR_NAME, attribute_set,
   clear_failure, publish_error, record_failure, upload_failure,
@@ -284,12 +284,12 @@ class StorageUploader(Uploader):
       cenc = derive_cenc_key(unb64(active["key"]), self.owner, active["id"], object_path) if active else None
       # Plain MP4s keep the signed seek index and fragment hashes. Samples stay unencrypted.
       with tempfile.NamedTemporaryFile(prefix=".asius-mp4-", suffix=".mp4", dir=os.path.dirname(os.path.abspath(self.root))) as temporary:
-        media = package_mp4(fn, temporary.name, cenc)
-        embed_index(temporary.name, media, self.owner, object_path, key_id, self.private_key)
-        checksum = b64url(hashlib.sha256(Path(temporary.name).read_bytes()).digest())
+        media, checksum, source_checksum, total_size = package_indexed_mp4(
+          fn, temporary.name, cenc, self.owner, object_path, key_id, self.private_key,
+        )
         with open(temporary.name, "rb") as source:
-          response = self.client.upload(object_path, source, os.path.getsize(temporary.name), checksum, content_type="video/mp4",
-                                        plaintext_length=os.path.getsize(fn), source_checksum=b64url(hashlib.sha256(Path(fn).read_bytes()).digest()),
+          response = self.client.upload(object_path, source, total_size, checksum, content_type="video/mp4",
+                                        plaintext_length=media["plaintextLength"], source_checksum=source_checksum,
                                         encryption=active is not None)
       cloudlog.event("storage_upload_cenc" if active else "storage_upload_plain", key=key, path=object_path, fragments=len(media["fragments"]))
       return response

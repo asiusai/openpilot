@@ -15,7 +15,7 @@ from openpilot.system.asius.pairing_confirmation import read_confirmation, send_
 
 STARTUP_GRACE = 30.
 OFFROAD_SLEEP_TIMEOUT = 30.
-RUNTIME_HZ = 60.
+RUNTIME_HZ = 20.
 STARTED_AT = time.monotonic()
 CAM_LED_RETRY_INTERVAL = 5.
 LED_FULL_SCALE_MA = 18.52
@@ -499,7 +499,7 @@ def main() -> None:
     'wideRoadCameraState',
   ], ignore_avg_freq=['managerState'])
   rk = Ratekeeper(RUNTIME_HZ)
-  # Settings and pairing state change rarely; Params reads cost most of a 60 Hz loop. Read them at 10 Hz.
+  # Settings and pairing state change rarely; read them at 5 Hz.
   pairing_active, confirmation, setup_complete = False, None, True
   next_state_read = 0.
   sleep = OffroadLedSleep()
@@ -516,10 +516,15 @@ def main() -> None:
         cloudlog.warning("asius.button.bluetooth_unavailable")
     offroad_asleep = sleep.update(sm, now, any(event.action == 'press' for event in events))
     if now >= next_state_read:
-      pairing_active = pairing_mode_active()
+      if fresh(sm, 'pandaStates'):
+        pandas = [p for p in sm['pandaStates'] if p.pandaType != log.PandaState.PandaType.unknown]
+        ignition = any(p.ignitionLine or p.ignitionCan for p in pandas) if pandas else None
+      else:
+        ignition = None
+      pairing_active = pairing_mode_active(ignition, check_ignition=False)
       confirmation = read_confirmation() if pairing_active else None
       setup_complete = onboarding_status(params)["complete"]
-      next_state_read = time.monotonic() + .1
+      next_state_read = time.monotonic() + .2
     limit = led_brightness_limit(sm)
     brightness = min(limit, camera_led_brightness(sm))
     pairing_channels = pairing_led_channels(brightness, pairing_active, confirmation)

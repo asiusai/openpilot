@@ -1,4 +1,4 @@
-Import('env', 'common', 'msgq')
+Import('env', 'arch', 'common', 'msgq')
 
 cereal_dir = Dir('.')
 gen_dir = Dir('gen')
@@ -11,7 +11,7 @@ env.Command([f'gen/cpp/{s}.c++' for s in all_output] + [f'gen/cpp/{s}.h' for s i
             schema_files + [car_capnp],
             f"capnpc --src-prefix={cereal_dir.path} --src-prefix=opendbc_repo/opendbc/car --import-path=opendbc_repo/opendbc/car $SOURCES -o c++:{gen_dir.path}/cpp/")
 
-cereal = env.Library('cereal', [f'gen/cpp/{s}.c++' for s in all_output])
+cereal = env.Library('cereal', [f'gen/cpp/{s}.c++' for s in all_output]) if GetOption('extras') and arch != "comma_arm64" else None
 
 # Build messaging
 services_h = env.Command(['services.h'], ['services.py'], 'python3 ' + cereal_dir.path + '/services.py > $TARGET')

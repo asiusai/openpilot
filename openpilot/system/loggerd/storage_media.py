@@ -470,9 +470,12 @@ def recording_start_offset(data, moov):
   return 0
 
 
-def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None) -> dict[str, Any]:
+def _build_mp4(source: str | Path, cenc: tuple[bytes, bytes] | None) -> tuple[bytearray, dict[str, Any], str]:
   source_path = Path(source)
-  clear = bytearray(source_path.read_bytes())
+  raw_bytes = source_path.read_bytes()
+  source_checksum = b64url(hashlib.sha256(raw_bytes).digest())
+  clear = bytearray(raw_bytes)
+  del raw_bytes
   top_level = recording_boxes(clear)
   moov = next((box for box in top_level if box.type == b"moov"), None)
   first_moof = next((box for box in top_level if box.type == b"moof"), None)
@@ -501,8 +504,6 @@ def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, 
     elif box.type != b"mfra":
       output += clear[box.start:box.end]
 
-  destination_path = Path(destination)
-  destination_path.write_bytes(output)
   output_boxes = read_boxes(output, 0, len(output))
   moof_starts = [box.start for box in output_boxes if box.type == b"moof"]
   if not moof_starts:
@@ -522,7 +523,7 @@ def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, 
   for fragment, (start_time, duration) in zip(fragments[1:], timings, strict=True):
     fragment["timeMs"] = round(start_time * 1000)
     fragment["durationMs"] = max(1, round(duration * 1000))
-  return {
+  media = {
     "v": 2,
     **({"alg": "CENC-A256CTR", "kid": b64url(cenc[1])} if cenc is not None else {"alg": "none"}),
     "codec": primary.codec,
@@ -534,6 +535,13 @@ def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, 
     "checksumSha256": b64url(hashlib.sha256(output).digest()),
     "fragments": fragments,
   }
+  return output, media, source_checksum
+
+
+def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None) -> dict[str, Any]:
+  output, media, _ = _build_mp4(source, cenc)
+  Path(destination).write_bytes(output)
+  return media
 
 
 # A bounded MP4 UUID box stores the signed seek index before the media payload.
@@ -542,20 +550,39 @@ INDEX_BYTES = 65536
 INDEX_UUID = b"ASIUS-INDEX-V001"
 
 
-def embed_index(filename: str, media: dict[str, Any], owner: str, path: str, key_id: str | None, private_key) -> dict[str, Any]:
-  """Sign the seek index. Plain recordings (alg none) have no key ID."""
+def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path: str, key_id: str | None, private_key) -> tuple[bytes, dict[str, Any]]:
   import json
   if (media["alg"] == "none") != (key_id is None):
     raise ValueError("MP4 index key ID does not match its encryption")
-  payload = Path(filename).read_bytes()
   indexed = media | {"owner": owner, "path": path, **({"keyId": key_id} if key_id is not None else {}),
                      "signingKey": b64url(private_key.public_key().public_bytes_raw()),
-                     "encryptedLength": len(payload) + INDEX_BYTES,
+                     "encryptedLength": payload_length + INDEX_BYTES,
                      "fragments": [fragment | {"offset": fragment["offset"] + INDEX_BYTES} for fragment in media["fragments"]]}
   indexed["signature"] = b64url(private_key.sign(canonical(indexed)))
   encoded = json.dumps(indexed, separators=(",", ":")).encode()
   if len(encoded) > INDEX_BYTES - 28:
     raise ValueError("MP4 index exceeds reserved space")
   box = struct.pack(">I4s", INDEX_BYTES, b"uuid") + INDEX_UUID + struct.pack(">I", len(encoded)) + encoded
-  Path(filename).write_bytes(box.ljust(INDEX_BYTES, b"\0") + payload)
+  return box.ljust(INDEX_BYTES, b"\0"), indexed
+
+
+def embed_index(filename: str, media: dict[str, Any], owner: str, path: str, key_id: str | None, private_key) -> dict[str, Any]:
+  """Sign the seek index. Plain recordings (alg none) have no key ID."""
+  payload = Path(filename).read_bytes()
+  header, indexed = _make_index_box(len(payload), media, owner, path, key_id, private_key)
+  Path(filename).write_bytes(header + payload)
   return indexed
+
+
+def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None,
+                        owner: str, path: str, key_id: str | None, private_key) -> tuple[dict[str, Any], str, str, int]:
+  """Package, sign, hash, and write an indexed MP4 in one pass without re-reading the file."""
+  output, media, source_checksum = _build_mp4(source, cenc)
+  header, indexed = _make_index_box(len(output), media, owner, path, key_id, private_key)
+  digest = hashlib.sha256()
+  digest.update(header)
+  digest.update(output)
+  with open(destination, "wb") as dest:
+    dest.write(header)
+    dest.write(output)
+  return indexed, b64url(digest.digest()), source_checksum, len(header) + len(output)

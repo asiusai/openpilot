@@ -1,12 +1,17 @@
 """Read-only driving UI snapshots for the live WebRTC data channel."""
 from __future__ import annotations
 
+import json
+import os
 import time
 
 from openpilot.cereal import messaging
+from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled
-from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
+
+with open(os.path.join(BASEDIR, "openpilot/selfdrive/selfdrived/alerts_offroad.json")) as _f:
+  OFFROAD_ALERTS = json.load(_f)
 
 CHESTNUT_ALERTS = tuple(k for k, a in OFFROAD_ALERTS.items() if k.startswith('Offroad_Chestnut') and a['severity'] >= 0)
 
