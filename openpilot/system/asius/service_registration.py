@@ -1,9 +1,10 @@
 """Device proofs and service selection for an already authorized app."""
 import re
-from urllib.parse import urlsplit
 
 from openpilot.common.params import Params
 from openpilot.common.version import terms_version
+from openpilot.system.asius.access_policy import require_ignition_off
+from openpilot.system.asius.service_hosts import service_host
 
 TERMS_VERSION = '2026-10-22'
 
@@ -26,23 +27,9 @@ def registration_proof(challenge: str, terms: str, params=None) -> str:
   return sign_jwt(payload, expiry_seconds=300)
 
 
-def service_host(value: str, scheme: str) -> str:
-  if not isinstance(value, str):
-    raise ValueError('Invalid service URL')
-  text = value.strip()
-  if not text:
-    return ''
-  url = urlsplit(text)
-  if (any(c.isspace() or c in '\\?#' for c in text) or url.scheme != scheme or not url.hostname or url.username is not None or url.password is not None
-      or url.path not in ('', '/') or not (-1 <= (url.port or -1) <= 65535)):
-    raise ValueError('Use a secure service URL without a path or credentials')
-  return text.rstrip('/')
-
-
 def set_service_hosts(api: str, storage: str, params=None) -> dict:
   params = params if params is not None else Params()
-  if not params.get_bool('IsOffroad'):
-    raise PermissionError('Turn ignition off before changing services')
+  require_ignition_off()
   api, storage = service_host(api, 'https'), service_host(storage, 'https')
   # Empty URL parameters resolve to defaults. Disable services before changing their hosts.
   params.put_bool('ApiEnabled', False, block=True)

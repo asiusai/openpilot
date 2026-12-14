@@ -7,6 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from openpilot.common.hardware.hw import Paths
 from openpilot.common.utils import atomic_write
 
 UPLOAD_ATTR_NAME = "user.asius_upload"
@@ -17,7 +18,19 @@ AUTO_UPLOAD_FILES = {"qlog", "qlog.zst", "qcamera.mp4"}
 ROUTE_FILES = AUTO_UPLOAD_FILES | {"rlog", "rlog.zst", "fcamera.mp4", "ecamera.mp4", "dcamera.mp4"}
 MAX_FILE_BYTES = 128 * 1024 * 1024
 ROUTE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+--[0-9]+$")
-STATUS_PATH = Path("/dev/shm/asius-upload-progress.json")
+
+
+def _private_shm_dir() -> Path:
+  path = Path(Paths.shm_path()) / f"asius-{os.getuid()}"
+  path.mkdir(mode=0o700, parents=True, exist_ok=True)
+  try:
+    os.chmod(path, 0o700)
+  except OSError:
+    pass
+  return path
+
+
+STATUS_PATH = Path(Paths.shm_path()) / f"asius-{os.getuid()}" / "upload-progress.json"
 
 
 def clear_stale_locks(root: str | Path) -> bool:
@@ -100,8 +113,13 @@ def request_uploads(root: str | Path, paths: list[str]) -> dict[str, list[str]]:
 
 def _write_progress(value: dict) -> None:
   try:
+    if STATUS_PATH.parent.name == f"asius-{os.getuid()}":
+      _private_shm_dir()
+    else:
+      STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
     with atomic_write(str(STATUS_PATH), overwrite=True) as stream:
       json.dump(value | {"updated": time.monotonic()}, stream)
+    os.chmod(STATUS_PATH, 0o600)
   except OSError:
     pass  # Progress reporting must not interrupt an upload.
 

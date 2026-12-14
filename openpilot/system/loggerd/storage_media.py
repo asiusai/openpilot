@@ -14,6 +14,10 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from openpilot.system.asius.session import b64 as b64url, canonical
 
 
+class InvalidRecordingError(ValueError):
+  """Raised when a local recording file is malformed or incomplete."""
+
+
 COMMON_PSSH_SYSTEM_ID = bytes.fromhex("1077efecc0b24d02ace33c1e52e2fb4b")
 CONTAINER_TYPES = {b"moov", b"trak", b"mdia", b"minf", b"stbl"}
 VIDEO_SAMPLE_TYPES = {b"avc1", b"avc3", b"hvc1", b"hev1"}
@@ -78,14 +82,14 @@ def read_boxes(data: bytes | bytearray, start: int, end: int, *, allow_truncated
     if end - cursor < 8:
       if allow_truncated:
         break
-      raise ValueError("truncated MP4 box header")
+      raise InvalidRecordingError("truncated MP4 box header")
     size = struct.unpack_from(">I", data, cursor)[0]
     header_size = 8
     if size == 1:
       if end - cursor < 16:
         if allow_truncated:
           break
-        raise ValueError("truncated extended MP4 box header")
+        raise InvalidRecordingError("truncated extended MP4 box header")
       size = struct.unpack_from(">Q", data, cursor + 8)[0]
       header_size = 16
     elif size == 0:
@@ -93,11 +97,11 @@ def read_boxes(data: bytes | bytearray, start: int, end: int, *, allow_truncated
     if allow_truncated and size >= header_size and cursor + size > end:
       break
     if size < header_size or cursor + size > end:
-      raise ValueError("invalid MP4 box size")
+      raise InvalidRecordingError("invalid MP4 box size")
     boxes.append(Box(cursor, size, bytes(data[cursor + 4:cursor + 8]), header_size))
     cursor += size
   if cursor != end and not allow_truncated:
-    raise ValueError("unaligned MP4 boxes")
+    raise InvalidRecordingError("unaligned MP4 boxes")
   return boxes
 
 
@@ -124,7 +128,7 @@ def make_box(box_type: bytes, payload: bytes) -> bytes:
 def child(data: bytes | bytearray, parent: Box, box_type: bytes) -> Box:
   box = next((box for box in read_boxes(data, parent.payload_start, parent.end) if box.type == box_type), None)
   if box is None:
-    raise ValueError(f"MP4 is missing {box_type.decode()} metadata")
+    raise InvalidRecordingError(f"MP4 is missing {box_type.decode()} metadata")
   return box
 
 
@@ -137,10 +141,10 @@ def descendant(data: bytes | bytearray, parent: Box, *types: bytes) -> Box:
 
 def sample_entries(data: bytes | bytearray, stsd: Box) -> list[Box]:
   if stsd.size < stsd.header_size + 8:
-    raise ValueError("invalid stsd box")
+    raise InvalidRecordingError("invalid stsd box")
   entries = read_boxes(data, stsd.payload_start + 8, stsd.end)
   if len(entries) != struct.unpack_from(">I", data, stsd.payload_start + 4)[0]:
-    raise ValueError("invalid stsd entry count")
+    raise InvalidRecordingError("invalid stsd entry count")
   return entries
 
 
@@ -152,7 +156,7 @@ def sample_entry_children(data: bytes | bytearray, entry: Box) -> list[Box]:
   else:
     return []
   if children_start > entry.end:
-    raise ValueError("invalid sample entry")
+    raise InvalidRecordingError("invalid sample entry")
   return read_boxes(data, children_start, entry.end)
 
 
@@ -162,7 +166,7 @@ def reverse_bits32(value: int) -> int:
 
 def hevc_codec(config: bytes, sample_type: bytes) -> str:
   if len(config) < 23 or config[0] != 1:
-    raise ValueError("invalid hvcC configuration")
+    raise InvalidRecordingError("invalid hvcC configuration")
   profile_space = (config[1] >> 6) & 3
   profile_prefix = "" if profile_space == 0 else "ABC"[profile_space - 1]
   profile_idc = config[1] & 0x1f
@@ -184,23 +188,23 @@ def parse_track(data: bytes | bytearray, trak: Box) -> Track | None:
   timescale_offset = mdhd.payload_start + (20 if data[mdhd.payload_start] == 1 else 12)
   timescale = struct.unpack_from(">I", data, timescale_offset)[0]
   if timescale <= 0:
-    raise ValueError("invalid media timescale")
+    raise InvalidRecordingError("invalid media timescale")
   stsd = descendant(data, trak, b"mdia", b"minf", b"stbl", b"stsd")
   entries = sample_entries(data, stsd)
   if len(entries) != 1:
-    raise ValueError("CENC packaging requires one sample description per track")
+    raise InvalidRecordingError("CENC packaging requires one sample description per track")
   entry = entries[0]
   children = {box.type: box for box in sample_entry_children(data, entry)}
   if entry.type in {b"hvc1", b"hev1"}:
     hvcc = children.get(b"hvcC")
     if hvcc is None:
-      raise ValueError("HEVC sample entry is missing hvcC")
+      raise InvalidRecordingError("HEVC sample entry is missing hvcC")
     config = bytes(data[hvcc.payload_start:hvcc.end])
     return Track(track_id, entry.type, hevc_codec(config, entry.type), (config[21] & 3) + 1, 2, timescale)
   if entry.type in {b"avc1", b"avc3"}:
     avcc = children.get(b"avcC")
     if avcc is None or avcc.size < avcc.header_size + 5:
-      raise ValueError("AVC sample entry is missing avcC")
+      raise InvalidRecordingError("AVC sample entry is missing avcC")
     config = bytes(data[avcc.payload_start:avcc.end])
     codec = f"{entry.type.decode()}.{config[1]:02X}{config[2]:02X}{config[3]:02X}"
     return Track(track_id, entry.type, codec, (config[4] & 3) + 1, 1, timescale)
@@ -252,7 +256,7 @@ def parse_tfhd(data: bytes | bytearray, box: Box, moof_start: int) -> tuple[int,
   elif flags & 0x020000:
     base_data_offset = moof_start
   else:
-    raise ValueError("CENC packaging requires default-base-is-moof fragments")
+    raise InvalidRecordingError("CENC packaging requires default-base-is-moof fragments")
   if flags & 0x000002:
     cursor += 4
   default_sample_duration = None
@@ -278,7 +282,7 @@ def parse_trun(data: bytes | bytearray, box: Box, default_sample_duration: int |
   elif previous_end is not None:
     data_offset = previous_end
   else:
-    raise ValueError("first trun must declare a data offset")
+    raise InvalidRecordingError("first trun must declare a data offset")
   if flags & 0x000004:
     cursor += 4
   sample_sizes: list[int] = []
@@ -290,7 +294,7 @@ def parse_trun(data: bytes | bytearray, box: Box, default_sample_duration: int |
     elif default_sample_duration is not None:
       sample_duration = default_sample_duration
     else:
-      raise ValueError("fragment does not declare sample durations")
+      raise InvalidRecordingError("fragment does not declare sample durations")
     sample_durations.append(sample_duration)
     if flags & 0x000200:
       sample_size = struct.unpack_from(">I", data, cursor)[0]
@@ -298,20 +302,20 @@ def parse_trun(data: bytes | bytearray, box: Box, default_sample_duration: int |
     elif default_sample_size is not None:
       sample_size = default_sample_size
     else:
-      raise ValueError("fragment does not declare sample sizes")
+      raise InvalidRecordingError("fragment does not declare sample sizes")
     sample_sizes.append(sample_size)
     if flags & 0x000400:
       cursor += 4
     if flags & 0x000800:
       cursor += 4
   if cursor != box.end:
-    raise ValueError("invalid trun box")
+    raise InvalidRecordingError("invalid trun box")
   return Run(data_offset, tuple(sample_sizes), tuple(sample_durations))
 
 
 def encrypt_sample(data: bytearray, offset: int, size: int, track: Track, key: bytes, iv: bytes) -> bytes:
   if offset < 0 or offset + size > len(data):
-    raise ValueError("sample is outside the MP4 file")
+    raise InvalidRecordingError("sample is outside the MP4 file")
   encryptor = Cipher(algorithms.AES(key), modes.CTR(iv)).encryptor()
   if track.nal_length_size is None or track.nal_header_size is None:
     data[offset:offset + size] = encryptor.update(bytes(data[offset:offset + size])) + encryptor.finalize()
@@ -323,10 +327,10 @@ def encrypt_sample(data: bytearray, offset: int, size: int, track: Track, key: b
   while cursor < end:
     length_end = cursor + track.nal_length_size
     if length_end > end:
-      raise ValueError("truncated NAL length")
+      raise InvalidRecordingError("truncated NAL length")
     nal_size = int.from_bytes(data[cursor:length_end], "big")
     if nal_size < track.nal_header_size or length_end + nal_size > end:
-      raise ValueError("invalid NAL size")
+      raise InvalidRecordingError("invalid NAL size")
     clear_size = track.nal_length_size + track.nal_header_size
     encrypted_size = nal_size - track.nal_header_size
     encrypted_start = cursor + clear_size
@@ -335,7 +339,7 @@ def encrypt_sample(data: bytearray, offset: int, size: int, track: Track, key: b
     cursor = length_end + nal_size
   encryptor.finalize()
   if len(subsamples) > 0xffff:
-    raise ValueError("too many CENC subsamples")
+    raise InvalidRecordingError("too many CENC subsamples")
   entry = bytearray(iv + struct.pack(">H", len(subsamples)))
   for clear_size, encrypted_size in subsamples:
     entry += struct.pack(">HI", clear_size, encrypted_size)
@@ -349,7 +353,7 @@ def fragment_auxiliary_info(data: bytearray, moof: Box, tracks: dict[int, Track]
     track_id, base_data_offset, default_sample_duration, default_sample_size = parse_tfhd(data, tfhd, moof.start)
     track = tracks.get(track_id)
     if track is None:
-      raise ValueError(f"unsupported track {track_id}")
+      raise InvalidRecordingError(f"unsupported track {track_id}")
     runs: list[Run] = []
     previous_end = None
     for trun in (box for box in read_boxes(data, traf.payload_start, traf.end) if box.type == b"trun"):
@@ -364,7 +368,7 @@ def fragment_auxiliary_info(data: bytearray, moof: Box, tracks: dict[int, Track]
         iv = os.urandom(16)
         entry = encrypt_sample(data, sample_offset, sample_size, track, key, iv)
         if len(entry) > 255:
-          raise ValueError("CENC auxiliary sample information is too large")
+          raise InvalidRecordingError("CENC auxiliary sample information is too large")
         entries.append(entry)
         sample_offset += sample_size
     result[traf.start] = AuxiliaryInfo(tuple(entries), track.nal_length_size is not None)
@@ -402,7 +406,7 @@ def transform_moof(data: bytes | bytearray, moof: Box, auxiliary: dict[int, Auxi
     payload += make_box(b"traf", bytes(traf_payload) + saiz + saio + senc)
   transformed = make_box(b"moof", bytes(payload))
   if len(transformed) != moof.size + added_size:
-    raise ValueError("unexpected CENC moof size")
+    raise InvalidRecordingError("unexpected CENC moof size")
   return transformed
 
 
@@ -421,7 +425,7 @@ def fragment_timing(data: bytes | bytearray, moof: Box, track: Track) -> tuple[f
       duration += sum(run.sample_durations)
       previous_end = run.data_offset + sum(run.sample_sizes)
     return decode_time / track.timescale, duration / track.timescale
-  raise ValueError("media fragment is missing the primary video track")
+  raise InvalidRecordingError("media fragment is missing the primary video track")
 
 
 def derive_cenc_key(folder_key: bytes, owner: str, key_id: str, path: str) -> tuple[bytes, bytes]:
@@ -461,7 +465,7 @@ def recording_start_offset(data, moov):
     value = child(data, item, b'data')
     offset = int(data[value.payload_start + 8:value.end])
     if not 0 <= offset <= 90000:
-      raise ValueError('invalid recording start offset')
+      raise InvalidRecordingError('invalid recording start offset')
     return offset
   return 0
 
@@ -473,7 +477,7 @@ def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, 
   moov = next((box for box in top_level if box.type == b"moov"), None)
   first_moof = next((box for box in top_level if box.type == b"moof"), None)
   if moov is None or first_moof is None or moov.start > first_moof.start:
-    raise ValueError("input must be a fast-start fragmented MP4")
+    raise InvalidRecordingError("input must be a fast-start fragmented MP4")
 
   tracks = {
     track.track_id: track
@@ -481,7 +485,7 @@ def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, 
     if (track := parse_track(clear, trak)) is not None
   }
   if not tracks or not any(track.sample_type in VIDEO_SAMPLE_TYPES for track in tracks.values()):
-    raise ValueError("MP4 has no supported video track")
+    raise InvalidRecordingError("MP4 has no supported video track")
 
   auxiliary = {
     box.start: fragment_auxiliary_info(clear, box, tracks, cenc[0])
@@ -502,7 +506,7 @@ def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, 
   output_boxes = read_boxes(output, 0, len(output))
   moof_starts = [box.start for box in output_boxes if box.type == b"moof"]
   if not moof_starts:
-    raise ValueError("packaged MP4 has no media fragments")
+    raise InvalidRecordingError("packaged MP4 has no media fragments")
   ranges = [(0, moof_starts[0]), *[(start, moof_starts[index + 1] if index + 1 < len(moof_starts) else len(output)) for index, start in enumerate(moof_starts)]]
   fragments = [
     {

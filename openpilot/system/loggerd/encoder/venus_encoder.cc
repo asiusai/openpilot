@@ -405,13 +405,18 @@ int VenusEncoder::encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) {
   buffer.timestamp.tv_sec = extra->timestamp_eof / 1000000000ULL;
   buffer.timestamp.tv_usec = (extra->timestamp_eof / 1000ULL) % 1000000ULL;
 
-  if (!ioctl_ok(fd, VIDIOC_QBUF, &buffer, "VIDIOC_QBUF input")) {
-    free_input_buffers.push(index);
-    return -1;
+  {
+    std::scoped_lock lk(extras_lock);
+    extras.push_back(*extra);
+    outstanding.fetch_add(1);
+    if (!ioctl_ok(fd, VIDIOC_QBUF, &buffer, "VIDIOC_QBUF input")) {
+      extras.pop_back();
+      outstanding.fetch_sub(1);
+      free_input_buffers.push(index);
+      return -1;
+    }
   }
-
-  outstanding.fetch_add(1);
-  extras.push(*extra);
+  extras_cv.notify_one();
   return counter++;
 }
 
@@ -444,7 +449,15 @@ void VenusEncoder::dequeue_handler() {
           stop_dequeue = true;
           break;
         }
-        const bool has_metadata = extras.try_pop(extra, 100);
+        bool has_metadata = false;
+        {
+          std::unique_lock lk(extras_lock);
+          if (extras_cv.wait_for(lk, std::chrono::milliseconds(100), [this] { return !extras.empty(); })) {
+            extra = extras.front();
+            extras.pop_front();
+            has_metadata = true;
+          }
+        }
         const bool valid_buffer = plane.data_offset <= plane.bytesused &&
                                   plane.bytesused <= capture_buffers[buffer.index].len;
         if (!valid_buffer) {
@@ -518,6 +531,7 @@ void VenusEncoder::encoder_close() {
                    free_input_buffers.size() < input_buffers.size());
        ++i)
     util::sleep_for(10);
+  bool timed_out = false;
   if (outstanding.load() > 0 ||
       free_input_buffers.size() < input_buffers.size()) {
     LOGE("Venus encoder %s close timed out with %u frames outstanding and "
@@ -525,9 +539,14 @@ void VenusEncoder::encoder_close() {
          encoder_info.publish_name, outstanding.load(),
          free_input_buffers.size(), input_buffers.size());
     outstanding = 0;
+    timed_out = true;
   }
   stop_dequeue = true;
   if (dequeue_thread.joinable())
     dequeue_thread.join();
+  if (timed_out) {
+    std::scoped_lock lk(extras_lock);
+    extras.clear();
+  }
   is_open = false;
 }

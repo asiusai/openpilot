@@ -23,6 +23,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import get_upload_stream
 from openpilot.system.asius.identity import get_device_private_key, is_identity
 from openpilot.system.asius.relayd import load_authorized_apps
+from openpilot.system.asius.service_hosts import service_host
 from openpilot.system.asius.session import unb64
 from openpilot.system.loggerd.storage_api import (
   StorageApiClient,
@@ -34,7 +35,7 @@ from openpilot.system.loggerd.storage_api import (
   recover_state,
   update_state,
 )
-from openpilot.system.loggerd.storage_media import derive_cenc_key, package_mp4, embed_index
+from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, package_mp4, embed_index
 from openpilot.system.loggerd.storage_upload_queue import (
   AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, UPLOAD_ATTR_NAME, attribute_set,
   clear_failure, publish_error, record_failure, upload_failure,
@@ -58,7 +59,10 @@ class StorageUploader(Uploader):
 
     super().__init__(dongle_id, root)
     self.immediate_priority = {"qlog": 0, "qlog.zst": 0, "qcamera.mp4": 1}
-    self.client = StorageApiClient(self.params.get("StorageHost", return_default=True), self.private_key)
+    storage_host = service_host(self.params.get("StorageHost", return_default=True) or "", "https")
+    if not storage_host:
+      raise RuntimeError("Storage host is not configured")
+    self.client = StorageApiClient(storage_host, self.private_key)
     self.retry_after: dict[str, float] = {}
     self.counter_conflict = None
     self.policy_retry_after = 0.0
@@ -126,10 +130,17 @@ class StorageUploader(Uploader):
         response = self.client.request('PUT', f'/v1/{self.owner}/routes/{route_id}', body)
         break
       except requests.HTTPError as error:
+        if error.response is None:
+          raise
         if error.response.status_code == 410:
           path.with_suffix('.deleted').touch()
           return
-        detail = error.response.json()
+        try:
+          detail = error.response.json()
+        except ValueError:
+          detail = {}
+        if not isinstance(detail, dict):
+          detail = {}
         if error.response.status_code == 409 and 'maxCounter' in detail:
           self.counter_conflict = (route_id, detail['maxCounter'])
         elif error.response.status_code == 409 and detail.get('encrypted') is True and 'summary' in body and attempt == 0:
@@ -222,7 +233,7 @@ class StorageUploader(Uploader):
       self.defer_storage_policy(error, f"routes/{route}/{segment}/{name}")
       if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code == 410:
         summary_path(self.root, route).with_suffix(".deleted").touch()
-      record_failure(fn, isinstance(error, ValueError))
+      record_failure(fn, isinstance(error, InvalidRecordingError))
       self.retry_after[fn] = time.monotonic() + 60
       raise
 
@@ -259,7 +270,7 @@ class StorageUploader(Uploader):
   def _upload_recording(self, key: str, fn: str) -> requests.Response:
     first_component = key.split("/", 1)[0]
     if not ROUTE_SEGMENT_RE.fullmatch(first_component):
-      raise ValueError("storage uploader only accepts route segments")
+      raise InvalidRecordingError("storage uploader only accepts route segments")
     route_id, segment_text = first_component.rsplit("--", 1)
     self.sync_summary(route_id)
     if summary_path(self.root, route_id).with_suffix(".deleted").exists():
@@ -310,8 +321,8 @@ def main(exit_event: threading.Event | None = None) -> None:
   uploader = StorageUploader(dongle_id, Paths.log_root())
   backoff = 0.1
   while not exit_event.is_set():
-    host = params.get("StorageHost", return_default=True)
-    if host.rstrip("/") != uploader.client.base_url:
+    host = service_host(params.get("StorageHost", return_default=True) or "", "https")
+    if host and host != uploader.client.base_url:
       uploader = StorageUploader(dongle_id, Paths.log_root())
     sm.update(0)
     network_type = sm["deviceState"].networkType.raw if not force_wifi else NetworkType.wifi

@@ -227,6 +227,8 @@ class StreamSession:
           self.outgoing_bridge.add_channel(channel)
           self.background_tasks.append(asyncio.create_task(self.outgoing_bridge.run()))
       if self.private_live:
+        if not self.stream.has_messaging_channel():
+          raise RuntimeError("Private Live requires a messaging data channel")
         channel = self.stream.get_messaging_channel()
         task = asyncio.create_task(self.private_live.stream_video(channel, self.video_tracks[0]))
         self.background_tasks.append(task)
@@ -371,8 +373,7 @@ async def handle_get_schema(state: ServerState, services_param: str) -> tuple[in
 async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, bytes, str]:
   for session in list(state.streams.values()):
     try:
-      ch = session.stream.get_messaging_channel()
-      ch.send(json.dumps(payload))
+      session.send_event(json.dumps(payload))
     except Exception:
       continue
 
@@ -382,8 +383,7 @@ async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, byt
 async def on_shutdown(state: ServerState):
   for session in list(state.streams.values()):
     try:
-      ch = session.stream.get_messaging_channel()
-      ch.send(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
+      session.send_event(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
     except Exception:
       pass
     await session.stop()

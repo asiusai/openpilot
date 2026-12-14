@@ -53,13 +53,18 @@ VAMOS_WIFI_COMMAND = Path("/usr/bin/vamos-wifi")
 FORK = "openpilot"  # Stable software identity for app controls.
 SAVE_PARAMS_BLOCKED_KEYS = {
   "AccessToken",
+  "ApiEnabled",
+  "ApiHost",
   "AppAuthorizedKeys",
   "AppTerminalEnabled",
   "HasAcceptedTerms",
   "CompletedTrainingVersion",
   "BluetoothPairingUntil",
   "AthenadUploadQueue",
+  "DeviceName",
   "DongleId",
+  "StorageHost",
+  "StorageUploadEnabled",
   "StorageUploadState",
   "GithubSshKeys",
   "GithubUsername",
@@ -172,7 +177,8 @@ def handle_long_poll(ws: WebSocket, relay_host: str) -> None:
   params = Params()
   owner = params.get("DongleId")
   relay_room = RelayRoom(get_device_private_key(), load_authorized_apps,
-                         lambda admission: permits_admission(admission, owner), handle_peer_message)
+                         lambda admission: permits_admission(admission, owner), handle_peer_message,
+                         on_remove=terminal_manager.close_peer)
   end_event = threading.Event()
 
   threads = [
@@ -197,6 +203,7 @@ def handle_long_poll(ws: WebSocket, relay_host: str) -> None:
       cloudlog.debug(f"relayd.joining {thread.name}")
       thread.join()
     relay_room.clear()
+    terminal_manager.close_all()
 
 
 @dispatcher.add_method
@@ -206,7 +213,8 @@ def getVersion() -> dict[str, str]:
 
 # These values already have dedicated read access. Their writes stay restricted.
 READ_PARAMS_BLOCKED_KEYS = SAVE_PARAMS_BLOCKED_KEYS - {
-  "HasAcceptedTerms", "CompletedTrainingVersion", "GithubUsername", "GithubSshKeys",
+  "ApiEnabled", "ApiHost", "DeviceName", "HasAcceptedTerms", "CompletedTrainingVersion",
+  "GithubUsername", "GithubSshKeys", "StorageHost", "StorageUploadEnabled",
 }
 
 
@@ -428,7 +436,7 @@ def _nmcli(args: list[str], sensitive: bool = False, input_text: str | None = No
     secrets = []
     if sensitive:
       for index in range(1, len(safe_args)):
-        if safe_args[index - 1] == "password":
+        if safe_args[index - 1] in ("password", "802-11-wireless-security.psk"):
           secrets.append(safe_args[index])
           safe_args[index] = "<redacted>"
     output = e.output if not sensitive or secrets else ""
@@ -511,7 +519,19 @@ def _vamos_wifi(args: list[str], password: str = "") -> bool:
   return True
 
 
+def _validate_ssid(ssid: str) -> None:
+  if not ssid or len(ssid.encode("utf-8")) > 32 or ssid.startswith("-") or any(c in "\n\r\0" for c in ssid):
+    raise ValueError("Invalid Wi-Fi network name")
+
+
+def _validate_wifi_password(password: str) -> None:
+  if any(c in "\n\r\0" for c in password):
+    raise ValueError("Wi-Fi passwords cannot contain line breaks")
+
+
 def _activate_new_wifi_connection(ssid: str, password: str, hidden: bool) -> None:
+  _validate_ssid(ssid)
+  _validate_wifi_password(password)
   if _vamos_wifi(["connect", ssid, *(["--hidden"] if hidden else [])], password):
     return
 
@@ -519,9 +539,6 @@ def _activate_new_wifi_connection(ssid: str, password: str, hidden: bool) -> Non
   _delete_wifi_connections(ssid)
 
   try:
-    if "\n" in password or "\r" in password:
-      raise Exception("Wi-Fi passwords cannot contain line breaks")
-
     # Give NetworkManager only the user intent. It completes the connection
     # from the selected AP's capabilities, including its security mode.
     args = [*(["--ask"] if password else []), "--wait", "45"]
@@ -736,8 +753,11 @@ def refreshNetworks() -> dict:
 
 @dispatcher.add_method(ssid=_string, password=_string, hidden=boolean)
 def connectNetwork(ssid: str, password: str = "", hidden: bool = False) -> dict[str, int | str]:
-  if not ssid:
-    return {"success": 0, "error": "SSID is required"}
+  try:
+    _validate_ssid(ssid)
+    _validate_wifi_password(password)
+  except ValueError as e:
+    return {"success": 0, "error": str(e)}
 
   def connect() -> None:
     if not password:
@@ -768,8 +788,10 @@ def disconnectNetwork(ssid: str = "") -> dict[str, int | str]:
 
 @dispatcher.add_method(ssid=_string)
 def forgetNetwork(ssid: str) -> dict[str, int | str]:
-  if not ssid:
-    return {"success": 0, "error": "SSID is required"}
+  try:
+    _validate_ssid(ssid)
+  except ValueError as e:
+    return {"success": 0, "error": str(e)}
 
   def forget() -> None:
     if not _vamos_wifi(["forget", ssid]):
@@ -793,7 +815,7 @@ def setTethering(enabled: bool) -> dict[str, int | str]:
 def setTetheringPassword(password: str) -> dict[str, int | str]:
   if not _network_capabilities()["hotspot"]:
     return {"success": 0, "error": "Hotspot is not supported on this device"}
-  if len(password) < 8:
+  if len(password) < 8 or any(c in "\n\r\0" for c in password):
     return {"success": 0, "error": "password must be at least 8 characters"}
   _nmcli(["connection", "modify", "Hotspot", "802-11-wireless-security.psk", password], sensitive=True)
   return {"success": 1}

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -48,7 +51,9 @@ private:
   std::atomic<bool> stop_dequeue = false;
   std::atomic<unsigned int> outstanding = 0;
   std::thread dequeue_thread;
-  SafeQueue<VisionIpcBufExtra> extras;
+  std::mutex extras_lock;
+  std::condition_variable extras_cv;
+  std::deque<VisionIpcBufExtra> extras;
   SafeQueue<unsigned int> free_input_buffers;
   std::vector<CaptureBuffer> capture_buffers;
   std::vector<VisionBuf> input_buffers;
