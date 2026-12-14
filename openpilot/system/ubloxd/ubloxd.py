@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 import math
+import struct
 import time
 import capnp
 import calendar
-import numpy as np
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -199,10 +199,13 @@ class UbloxMsgParser:
     gps.unixTimestampMillis = int(utc_tt * 1e3 + (msg.nano * 1e-6))
 
     # match C++ float32 rounding semantics exactly
+    def _f32(v: float) -> float:
+      return struct.unpack('<f', struct.pack('<f', v))[0]
+    scale = _f32(1e-03)
     gps.vNED = [
-      float(np.float32(msg.vel_n) * np.float32(1e-03)),
-      float(np.float32(msg.vel_e) * np.float32(1e-03)),
-      float(np.float32(msg.vel_d) * np.float32(1e-03)),
+      _f32(_f32(msg.vel_n) * scale),
+      _f32(_f32(msg.vel_e) * scale),
+      _f32(_f32(msg.vel_d) * scale),
     ]
     gps.verticalAccuracy = msg.v_acc * 1e-03
     gps.speedAccuracy = msg.s_acc * 1e-03

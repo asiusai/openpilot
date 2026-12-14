@@ -5,20 +5,23 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
+import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, cast
 from collections.abc import Callable
 
+import capnp
 import requests
 from capnp import KjException
 from websocket import ABNF, WebSocket, WebSocketTimeoutException
 
 import openpilot.cereal.messaging as messaging
-from openpilot.cereal import log
-from opendbc.car.structs import car
+from openpilot.cereal import log, opendbc_import_path
 from openpilot.system.asius.clock import ClockChallenges
 from openpilot.system.asius.access_policy import check_param_write, ignition_state, require_ignition_off
 from openpilot.system.asius.identity import get_device_private_key
@@ -29,7 +32,6 @@ from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.version import get_build_metadata, terms_version, training_version
-from openpilot.system.athena import athenad as upstream_athena
 from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, handle, integer, list_of, number, one_of, regex
 from openpilot.system.webrtc.in_car import gpu_status, offroad_alerts
 from openpilot.system.asius.terminal import TerminalManager
@@ -45,6 +47,16 @@ from openpilot.system.asius.onboarding import Onboarding
 from openpilot.system.asius.navigation import (getNavigationPreview, getNavigationRoute, getNavigationState, getRecentNavDestinations,
                                                previewNavigation, retrieveNavigationLocation, searchNavigation, setNavDestination)
 from openpilot.system.asius.navigation_proxy import NavigationRequests, BLOCKING_METHODS
+
+# Load car.capnp directly without importing opendbc.car (which pulls in numpy).
+_car_capnp = capnp.load(os.path.join(opendbc_import_path, "car.capnp"), imports=[opendbc_import_path])
+RECONNECT_TIMEOUT_S = 70
+WS_FRAME_SIZE = 4096
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if Path("/proc/sys/kernel/random/boot_id").is_file() else ""
+try:
+  _OS_VERSION = HARDWARE.get_os_version() or ""
+except OSError:
+  _OS_VERSION = ""
 
 
 LIVE_STATE_INTERVAL_S = 0.2
@@ -151,8 +163,44 @@ def _json_value(value: Any) -> bool:
   return isinstance(value, dict) and all(isinstance(key, str) and _json_value(item) for key, item in value.items())
 
 
+def getMessage(service: str, timeout: int = 1000) -> dict:
+  sock = messaging.sub_sock(service, timeout=timeout)
+  try:
+    ret = messaging.recv_one(sock)
+    if ret is None:
+      raise TimeoutError
+    return cast(dict, ret.to_dict())
+  finally:
+    del sock
+
+
+def clearNavDestination() -> dict[str, int]:
+  Params().remove("NavDestination")
+  return {"success": 1}
+
+
+def ws_manage(ws: WebSocket, end_event: threading.Event) -> None:
+  params = Params()
+  onroad_prev = None
+  sock = ws.sock
+  while True:
+    onroad = not params.get_bool("IsOffroad")
+    if onroad != onroad_prev:
+      onroad_prev = onroad
+      if sock is not None:
+        if sys.platform == 'linux':
+          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 16000 if onroad else 0)
+          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 7 if onroad else 30)
+        elif sys.platform == 'darwin':
+          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 7 if onroad else 30)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 7 if onroad else 10)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 2 if onroad else 3)
+    if end_event.wait(5):
+      break
+
+
 dispatcher.add_method(lambda s: s, method_name="echo", s=_json_value)
-dispatcher.add_method(upstream_athena.getMessage, service=one_of(*messaging.SERVICE_LIST), timeout=integer(0, 10_000))
+dispatcher.add_method(getMessage, service=one_of(*messaging.SERVICE_LIST), timeout=integer(0, 10_000))
 dispatcher.add_method(setNavDestination, latitude=number(-90, 90), longitude=number(-180, 180), name=_string, address=_string,
                       previewRevision=either(one_of(None), _string), routeIndex=either(one_of(None), integer(0, 2**31 - 1)))
 dispatcher.add_method(getNavigationRoute, revision=_string, offset=integer(0, 2**31 - 1))
@@ -164,7 +212,7 @@ dispatcher.add_method(retrieveNavigationLocation, mapboxId=_string, session=_str
 for method in (
   getRecentNavDestinations,
   getNavigationState,
-  upstream_athena.clearNavDestination,
+  clearNavDestination,
 ):
   dispatcher.add_method(method)
 
@@ -183,7 +231,7 @@ def handle_long_poll(ws: WebSocket, relay_host: str) -> None:
 
   threads = [
     threading.Thread(target=storage_home.run, args=(end_event, params), name='storage_home'),
-    threading.Thread(target=upstream_athena.ws_manage, args=(ws, end_event), name='ws_manage'),
+    threading.Thread(target=ws_manage, args=(ws, end_event), name='ws_manage'),
     threading.Thread(target=ws_recv, args=(ws, end_event), name='ws_recv'),
     threading.Thread(target=ws_send, args=(ws, end_event), name='ws_send'),
     threading.Thread(target=live_state_handler, args=(end_event,), name='live_state_handler'),
@@ -192,13 +240,15 @@ def handle_long_poll(ws: WebSocket, relay_host: str) -> None:
   for thread in threads:
     thread.start()
   try:
-    while not end_event.wait(0.1):
+    while not end_event.wait(0.25):
       if not params.get("ApiEnabled", return_default=True) or params.get("ApiHost", return_default=True) != relay_host:
         end_event.set()
   except (KeyboardInterrupt, SystemExit):
     end_event.set()
     raise
   finally:
+    end_event.set()
+    relay_room.wakeup.set()
     for thread in threads:
       cloudlog.debug(f"relayd.joining {thread.name}")
       thread.join()
@@ -208,7 +258,17 @@ def handle_long_poll(ws: WebSocket, relay_host: str) -> None:
 
 @dispatcher.add_method
 def getVersion() -> dict[str, str]:
-  return {**upstream_athena.getVersion(), "fork": FORK, "termsVersion": terms_version, "trainingVersion": training_version}
+  build_metadata = get_build_metadata()
+  return {
+    "version": build_metadata.openpilot.version,
+    "remote": build_metadata.openpilot.git_normalized_origin,
+    "branch": build_metadata.channel,
+    "commit": build_metadata.openpilot.git_commit,
+    "commit_date": build_metadata.openpilot.git_commit_date.strip("'").split()[0],
+    "fork": FORK,
+    "termsVersion": terms_version,
+    "trainingVersion": training_version,
+  }
 
 
 # These values already have dedicated read access. Their writes stay restricted.
@@ -923,7 +983,7 @@ def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], e
   bridge_services_in = []
   cp_bytes = Params().get("CarParamsPersistent")
   if cp_bytes is not None:
-    with car.CarParams.from_bytes(cp_bytes) as CP:
+    with _car_capnp.CarParams.from_bytes(cp_bytes) as CP:
       if CP.notCar and not inCar and cameras:
         bridge_services_in.append("testJoystick")
   # webrtcd owns the streaming lifetime, including ignition transitions.
@@ -1036,7 +1096,7 @@ def _car_identity(params: Params) -> dict[str, str] | None:
   if not raw or len(raw) > 65536:
     return None
   try:
-    with car.CarParams.from_bytes(raw) as cp:
+    with _car_capnp.CarParams.from_bytes(raw) as cp:
       if cp.notCar:
         return None
       return {"brand": str(cp.brand), "fingerprint": str(cp.carFingerprint)}
@@ -1047,12 +1107,8 @@ def _car_identity(params: Params) -> dict[str, str] | None:
 def _live_version() -> dict[str, str]:
   # The live state must not stop when the commit date is unreadable, so it does not use getVersion().
   build_metadata = get_build_metadata()
-  try:
-    os_version = HARDWARE.get_os_version() or ""
-  except OSError:
-    os_version = ""
   return {"fork": FORK, "version": build_metadata.openpilot.version, "remote": build_metadata.openpilot.git_normalized_origin,
-          "branch": build_metadata.channel, "commit": build_metadata.openpilot.git_commit, "os": os_version}
+          "branch": build_metadata.channel, "commit": build_metadata.openpilot.git_commit, "os": _OS_VERSION}
 
 
 def _live_state_snapshot(sm: messaging.SubMaster, params: Params) -> dict[str, Any]:
@@ -1065,7 +1121,7 @@ def _live_state_snapshot(sm: messaging.SubMaster, params: Params) -> dict[str, A
       cloudlog.exception("relayd.live_state.param_failed key=%s", key)
 
   return {
-    "bootId": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    "bootId": _BOOT_ID,
     "ts": time.time(),  # noqa: TID251
     "deviceName": getDeviceName(),
     "version": _live_version(),
@@ -1202,10 +1258,10 @@ def ws_recv(ws: WebSocket, end_event: threading.Event) -> None:
             cloudlog.warning("Rejected invalid encrypted relay message")
       elif opcode in (ABNF.OPCODE_PING, ABNF.OPCODE_PONG):
         last_ping = int(time.monotonic() * 1e9)
-        Params().put("LastAthenaPingTime", last_ping, block=True)
+        Params().put("LastAthenaPingTime", last_ping)
     except WebSocketTimeoutException:
       ns_since_last_ping = int(time.monotonic() * 1e9) - last_ping
-      if ns_since_last_ping > upstream_athena.RECONNECT_TIMEOUT_S * 1e9:
+      if ns_since_last_ping > RECONNECT_TIMEOUT_S * 1e9:
         cloudlog.exception("relayd.ws_recv.timeout")
         end_event.set()
     except Exception:
@@ -1216,13 +1272,18 @@ def ws_recv(ws: WebSocket, end_event: threading.Event) -> None:
 def ws_send(ws: WebSocket, end_event: threading.Event) -> None:
   while not end_event.is_set():
     try:
-      data = relay_room.next_message() if relay_room is not None else None
-      if data is None:
-        end_event.wait(0.01)
+      room = relay_room
+      if room is None:
+        end_event.wait(0.1)
         continue
-      for i in range(0, len(data), upstream_athena.WS_FRAME_SIZE):
-        frame = data[i:i+upstream_athena.WS_FRAME_SIZE]
-        last = i + upstream_athena.WS_FRAME_SIZE >= len(data)
+      room.wakeup.clear()
+      data = room.next_message()
+      if data is None:
+        room.wakeup.wait(1.0)
+        continue
+      for i in range(0, len(data), WS_FRAME_SIZE):
+        frame = data[i:i+WS_FRAME_SIZE]
+        last = i + WS_FRAME_SIZE >= len(data)
         opcode = ABNF.OPCODE_TEXT if i == 0 else ABNF.OPCODE_CONT
         ws.send_frame(ABNF.create_frame(frame, opcode, last))
     except Exception:
