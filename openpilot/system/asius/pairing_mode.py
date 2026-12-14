@@ -1,6 +1,6 @@
 """Bluetooth pairing mode: a deadline in Params, ended by ignition or expiry.
 
-Kept apart from bluetoothd: ledd reads it 60 times a second and must not load the BLE stack.
+Kept apart from bluetoothd: ledd reads it and must not load the BLE stack.
 """
 import time
 
@@ -29,8 +29,9 @@ def disable_pairing_mode(completed: bool = False) -> None:
   Params().remove(BLUETOOTH_PAIRING_UNTIL_PARAM)
 
 
-def pairing_mode_active() -> bool:
-  if ignition_state() is not False:
+def pairing_mode_active(ignition: bool | None = None, *, check_ignition: bool = True) -> bool:
+  state = ignition_state() if check_ignition else ignition
+  if state is not False:
     disable_pairing_mode()
     return False
   pairing_until = Params().get(BLUETOOTH_PAIRING_UNTIL_PARAM)

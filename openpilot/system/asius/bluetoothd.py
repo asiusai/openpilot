@@ -692,12 +692,13 @@ async def refresh_advertisement(bus: MessageBus, adapter: str) -> None:
   await checked_call(bus, method_call(adapter, ADVERTISING_MANAGER, "RegisterAdvertisement", "oa{sv}", [ADVERTISEMENT_PATH, {}]))
 
 
-async def keep_advertising(bus: MessageBus, adapter: str, stop: asyncio.Event) -> None:
+async def keep_advertising(bus: MessageBus, adapter: str, stop: asyncio.Event, wake: asyncio.Event) -> None:
   connected = -1
   pairing: bool | None = None
   name: str | None = None
   while not stop.is_set():
-    retry_seconds = 0.25
+    wake.clear()
+    retry_seconds = 0.25 if pairing else 1.0
     try:
       current = await connected_device_count(bus, adapter)
       current_pairing = pairing_mode_active()
@@ -711,6 +712,7 @@ async def keep_advertising(bus: MessageBus, adapter: str, stop: asyncio.Event) -
         connected = current
         pairing = current_pairing
         name = current_name
+        retry_seconds = 0.25 if pairing else 1.0
         cloudlog.event("asius.bluetooth.advertisement_refreshed", connected=current, pairing=current_pairing)
     except Exception:
       # A failed refresh removes the old advertisement. Retry even if the
@@ -718,8 +720,16 @@ async def keep_advertising(bus: MessageBus, adapter: str, stop: asyncio.Event) -
       connected = -1
       retry_seconds = REGISTER_RETRY_SECONDS
       cloudlog.exception("asius.bluetooth.advertisement_refresh_failed")
-    with contextlib.suppress(TimeoutError):
-      await asyncio.wait_for(stop.wait(), timeout=retry_seconds)
+    stop_task = asyncio.create_task(stop.wait())
+    wake_task = asyncio.create_task(wake.wait())
+    try:
+      await asyncio.wait((stop_task, wake_task), timeout=retry_seconds, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+      for task in (stop_task, wake_task):
+        if not task.done():
+          task.cancel()
+          with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 def bluez_registration_lost(message: Message, adapter: str) -> bool:
@@ -734,20 +744,25 @@ def bluez_registration_lost(message: Message, adapter: str) -> bool:
   return False
 
 
-async def watch_bluez(bus: MessageBus, adapter: str, lost: asyncio.Event, engine: BlePeerEngine) -> None:
+async def watch_bluez(bus: MessageBus, adapter: str, lost: asyncio.Event, wake: asyncio.Event, engine: BlePeerEngine) -> None:
   def changed(message: Message) -> None:
     if bluez_registration_lost(message, adapter):
       lost.set()
     elif (message.message_type == MessageType.SIGNAL and message.interface == DBUS_PROPERTIES and
           message.member == 'PropertiesChanged' and len(message.body) == 3 and message.body[0] == DEVICE and
-          variant_value(message.body[1].get('Connected')) is False and message.path is not None):
-      engine.disconnect(message.path)
+          'Connected' in message.body[1] and message.path is not None):
+      if variant_value(message.body[1].get('Connected')) is False:
+        engine.disconnect(message.path)
+      wake.set()
     elif (message.message_type == MessageType.SIGNAL and message.interface == DBUS_OBJECT_MANAGER and
-          message.member == 'InterfacesRemoved' and len(message.body) == 2 and DEVICE in message.body[1]):
-      engine.disconnect(message.body[0])
+          message.member in ('InterfacesAdded', 'InterfacesRemoved') and len(message.body) == 2 and DEVICE in message.body[1]):
+      if message.member == 'InterfacesRemoved':
+        engine.disconnect(message.body[0])
+      wake.set()
 
   bus.add_message_handler(changed)
   for rule in (
+    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
     "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'",
     "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Device1'",
     "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'",
@@ -790,13 +805,18 @@ async def run_bluez(stop: asyncio.Event) -> None:
       bus.export(AGENT_PATH, PairingAgent(engine.pairing_confirmation))
 
       lost = asyncio.Event()
-      await watch_bluez(bus, adapter, lost, engine)
+      wake = asyncio.Event()
+      await watch_bluez(bus, adapter, lost, wake, engine)
       await register_bluez(bus, adapter)
       cloudlog.event("asius.bluetooth.ready", adapter=adapter, service_uuid=BLE_SERVICE_UUID)
 
+      def _open_pairing(event: asyncio.Event = wake) -> None:
+        enable_pairing_mode()
+        event.set()
+
       engine_task = asyncio.create_task(engine.run(stop))
-      advertising_task = asyncio.create_task(keep_advertising(bus, adapter, stop))
-      button_task = asyncio.create_task(engine.pairing_confirmation.buttons(enable_pairing_mode))
+      advertising_task = asyncio.create_task(keep_advertising(bus, adapter, stop, wake))
+      button_task = asyncio.create_task(engine.pairing_confirmation.buttons(_open_pairing))
       waiters = [asyncio.create_task(stop.wait()), asyncio.create_task(lost.wait())]
       done, _ = await asyncio.wait([*waiters, engine_task, advertising_task, button_task], return_when=asyncio.FIRST_COMPLETED)
       if not stop.is_set():
@@ -819,6 +839,8 @@ async def run_bluez(stop: asyncio.Event) -> None:
 
 
 def main() -> None:
+  from openpilot.system.asius.relayd import bind_daemon_log
+  bind_daemon_log()
   async def async_main() -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

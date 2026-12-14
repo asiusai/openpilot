@@ -2,19 +2,21 @@ import fcntl
 from contextlib import contextmanager
 import json
 import os
+import random
 import ssl
 import time
 
 from openpilot.system.asius.pqc import verify_signature
 from websocket import create_connection
 
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
+from openpilot.common.version import get_build_metadata
 from openpilot.system.asius import pairing_invitation, xwing
 from openpilot.system.asius.access_policy import require_ignition_off
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
-from openpilot.system.athena.athenad import backoff
 from openpilot.system.asius.identity import get_device_private_key, is_identity
 from openpilot.system.asius.service_hosts import relay_url
 from openpilot.system.asius.session import b64, canonical, unb64
@@ -22,6 +24,22 @@ from openpilot.system.asius.session import b64, canonical, unb64
 
 APP_AUTHORIZED_KEYS_PARAM = "AppAuthorizedKeys"
 PAIR_TOKEN_SECONDS = 300
+
+
+def backoff(retries: int) -> int:
+  return random.randrange(0, min(128, int(2 ** retries)))
+
+
+def bind_daemon_log(params: Params | None = None) -> None:
+  params = params if params is not None else Params()
+  build_metadata = get_build_metadata()
+  cloudlog.bind_global(dongle_id=params.get("DongleId"),
+                       version=build_metadata.openpilot.version,
+                       origin=build_metadata.openpilot.git_normalized_origin,
+                       branch=build_metadata.channel,
+                       commit=build_metadata.openpilot.git_commit,
+                       dirty=build_metadata.openpilot.is_dirty,
+                       device=HARDWARE.get_device_type())
 
 def wall_time() -> float:
   return time.time()  # noqa: TID251
@@ -164,6 +182,7 @@ def main():
     cloudlog.exception("failed to set core affinity")
 
   params = Params()
+  bind_daemon_log(params)
   dongle_id = params.get("DongleId")
   if not is_identity(dongle_id):
     raise RuntimeError('Device identity is unavailable; relay connection cannot start')

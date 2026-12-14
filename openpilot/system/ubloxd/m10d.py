@@ -225,7 +225,7 @@ class Assistance:
     elif kind == MGA_DBD and self.dump is not None:
       self.dump.append(frame)
     elif kind == MGA_ACK and len(payload) == 8 and payload[3] == MGA_DBD[1] and self.dump is not None:
-      # This acknowledgement ends a dump and holds its message count.
+      # This acknowledgment ends a dump and holds its message count.
       if self.dump and struct.unpack_from('<I', payload, 4)[0] == len(self.dump):
         self.save(self.path, b''.join(self.dump))
         if self.position is not None:

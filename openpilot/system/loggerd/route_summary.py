@@ -1,5 +1,6 @@
 """Local route summaries, independent of network access and upload settings."""
 
+import bz2
 import fcntl
 import json
 import math
@@ -13,12 +14,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import capnp
+import zstandard as zstd
+
+from openpilot.cereal import log as capnp_log
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import atomic_write
 from openpilot.system.loggerd.storage_upload_queue import ROUTE_SEGMENT_RE, clear_stale_locks
-from openpilot.tools.lib.logreader import LogReader
 
 ROUTE = re.compile(r"^([0-9a-f]{8}--[0-9a-f]{10})--(\d+)$")
 # Increase this when segment_summary changes its result. All logs are then parsed again.
@@ -98,6 +102,21 @@ def recording_lock(root, shared=False):
       fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def _iter_log_events(path: str | Path):
+  """Read local rlog/qlog files directly without importing tools.lib.logreader (numpy/requests/tqdm)."""
+  file_path = Path(path)
+  dat = file_path.read_bytes()
+  if file_path.suffix == ".bz2" or dat.startswith(b"BZh9"):
+    dat = bz2.decompress(dat)
+  elif file_path.suffix == ".zst" or dat.startswith(b"\x28\xb5\x2f\xfd"):
+    with zstd.ZstdDecompressor().stream_reader(dat) as reader:
+      dat = reader.read()
+  try:
+    yield from capnp_log.Event.read_multiple_bytes(dat)
+  except capnp.KjException:
+    pass
+
+
 def segment_summary(path):
   first = last = wall = origin = None
   speed = enabled = None
@@ -118,7 +137,7 @@ def segment_summary(path):
     if isinstance(value, str) and value.strip() and len(value) <= 200:
       info.setdefault(name, value.strip())
 
-  for event in LogReader(str(path)):
+  for event in _iter_log_events(path):
     timestamp = event.logMonoTime / 1e9
     kind = event.which()
     if kind != 'initData':
