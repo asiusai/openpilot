@@ -9,6 +9,23 @@ from openpilot.system.asius.pqc import BASE58, ROOT_BYTES, ROOT_FILE_BYTES, Root
 IDENTITY_HASH_BYTES = 32
 DONGLE_ID_LEN = 44
 PRIVATE_KEY_PATH = Path("/persist/asius/identity.seed")
+# A comma four ships /persist as a read-only squashfs image: AGNOS keeps the identity on /data there
+DATA_PRIVATE_KEY_PATH = Path("/data/asius/identity.seed")
+
+
+def mount_type(path: str) -> str | None:
+  with open("/proc/mounts") as mounts:
+    for line in mounts:
+      fields = line.split()
+      if len(fields) > 2 and fields[1] == path:
+        return fields[2]
+  return None
+
+
+def private_key_path() -> Path:
+  if os.path.isfile("/AGNOS") and not PRIVATE_KEY_PATH.exists() and mount_type("/persist") == "squashfs":
+    return DATA_PRIVATE_KEY_PATH
+  return PRIVATE_KEY_PATH
 
 
 def base58_decode(value: str) -> int:
@@ -40,7 +57,7 @@ def is_identity(value: str | None) -> bool:
 
 
 def get_device_private_key() -> RootIdentity:
-  with PRIVATE_KEY_PATH.open('rb') as source:
+  with private_key_path().open('rb') as source:
     return RootIdentity.from_file_bytes(source.read(ROOT_FILE_BYTES + 1))
 
 
@@ -59,18 +76,20 @@ def provision_agnos_identity() -> bool:
   """Create the root secret once on a comma device. AGNOS has no identity service.
 
   Returns True when a new identity was written. Never replaces an existing file,
-  and never writes outside a mounted /persist partition.
+  and never writes outside a mounted /persist partition, or /data when /persist is a squashfs image.
   """
-  directory = PRIVATE_KEY_PATH.parent
-  if PRIVATE_KEY_PATH.exists() or PRIVATE_KEY_PATH.is_symlink():
+  path = private_key_path()
+  directory = path.parent
+  if path.exists() or path.is_symlink():
     return False
-  if not os.path.ismount("/persist"):
-    raise RuntimeError("/persist is not mounted")
+  partition = "/" + path.parts[1]
+  if not os.path.ismount(partition):
+    raise RuntimeError(f"{partition} is not mounted")
   if not directory.exists() and not directory.is_symlink():
     # /persist belongs to root on AGNOS. Create a private directory for this user.
     subprocess.run(["sudo", "-n", "install", "-d", "-o", str(os.getuid()), "-g", str(os.getgid()), "-m", "0700", str(directory)], check=False)
   if directory.is_symlink() or not directory.is_dir():
-    raise RuntimeError("/persist/asius is not available")
+    raise RuntimeError(f"{directory} is not available")
   data = RootIdentity(_secure_random(ROOT_BYTES)).file_bytes()
   fd, temporary = tempfile.mkstemp(prefix=".identity.", dir=directory)
   try:
@@ -80,7 +99,7 @@ def provision_agnos_identity() -> bool:
       output.flush()
       os.fsync(output.fileno())
     try:
-      os.link(temporary, PRIVATE_KEY_PATH)  # fails instead of replacing an identity
+      os.link(temporary, path)  # fails instead of replacing an identity
     except FileExistsError:
       return False
     directory_fd = os.open(directory, os.O_DIRECTORY)
