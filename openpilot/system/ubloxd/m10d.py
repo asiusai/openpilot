@@ -37,6 +37,9 @@ CONFIG = {
   0x2091035a: (1, 5),    # CFG-MSGOUT-UBX_MON_RF_UART1: 1 Hz, noise and interference, only in ubloxRaw
   0x1041000d: (1, 1),    # CFG-ITFM-ENABLE: interference detection
   0x10230001: (1, 1),    # CFG-ANA-USE_ANA: predict orbits for about three days from received ones
+  0x1031000d: (1, 0),    # CFG-SIGNAL-BDS_B1_ENA: off; 1561 MHz widens the RF band across board spurs
+  0x1031000f: (1, 1),    # CFG-SIGNAL-BDS_B1C_ENA: BeiDou B1C on 1575.42 MHz with GPS and Galileo
+  0x10310025: (1, 0),    # CFG-SIGNAL-GLO_ENA: off; 1602 MHz widens the RF band
 }
 STALE_TIMEOUT = 1.5  # Leave headroom for reads and scheduling before the two-second consumer expiry.
 
