@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # build.sh [OUT.dsp]: build the DSP program of the big driving model, with the driver monitoring model of ../dsp. Needs the same tools as ../dsp/build.sh.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
