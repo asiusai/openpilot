@@ -496,7 +496,7 @@ public:
 
   void camera_open(VisionIpcServer *v);
   void camera_close();
-  void setup_media_links();
+  bool setup_media_links();
   bool set_formats();
   bool write_vfe_regs(const std::vector<VfeRegWrite> &regs, const char *name);
   bool apply_vfe_tuning();
@@ -512,12 +512,16 @@ public:
 };
 
 
-static void enable_media_link(int fd, const char *source, uint16_t pad, const char *sink) {
+static bool enable_media_link(int fd, const char *source, uint16_t pad, const char *sink) {
   media_link_desc link = {};
   link.source = {.entity = entities.at(source).id, .index = pad};
   link.sink = {.entity = entities.at(sink).id, .index = 0};
   link.flags = MEDIA_LNK_FL_ENABLED;
-  if (ioctl(fd, MEDIA_IOC_SETUP_LINK, &link) < 0) LOGE("%s -> %s link failed: %s", source, sink, strerror(errno));
+  if (ioctl(fd, MEDIA_IOC_SETUP_LINK, &link) < 0) {
+    LOGE("%s -> %s link failed: %s", source, sink, strerror(errno));
+    return false;
+  }
+  return true;
 }
 
 static void reset_media_graph(int fd) {
@@ -540,11 +544,15 @@ static void reset_media_graph(int fd) {
   }
 }
 
-void OneCamera::setup_media_links() {
+bool OneCamera::setup_media_links() {
   unique_fd fd(open("/dev/media0", O_RDWR));
+  if (fd < 0) {
+    LOGE("cam %d: failed to open /dev/media0: %s", cc.camera_num, strerror(errno));
+    return false;
+  }
   const auto &route = routes[cc.camera_num];
-  enable_media_link(fd, route.csiphy, 1, route.csid);
-  enable_media_link(fd, route.csid, ONE_PIX_CSID_SOURCE_PAD, route.vfe);
+  return enable_media_link(fd, route.csiphy, 1, route.csid) &&
+         enable_media_link(fd, route.csid, ONE_PIX_CSID_SOURCE_PAD, route.vfe);
 }
 
 bool OneCamera::set_formats() {
@@ -776,7 +784,11 @@ void OneCamera::camera_open(VisionIpcServer *v) {
 
   // Do not enable a CAMSS route until the sensor has responded. Leaving an
   // absent camera's media links enabled can interfere with working cameras.
-  setup_media_links();
+  if (!setup_media_links()) {
+    LOGE("cam %d: failed to enable CAMSS media links", cam_idx);
+    enabled = false;
+    return;
+  }
   if (!set_formats()) {
     LOGE("cam %d: required RAW12 to NV12 media path is unavailable", cam_idx);
     enabled = false;
@@ -977,13 +989,17 @@ void CameraState::set_camera_exposure(float grey_frac) {
 }
 
 void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp) {
+  if (buf_idx < 0 || buf_idx >= camera.n_bufs) {
+    LOGE("cam %d: invalid V4L2 buffer index %d (n_bufs=%d)", camera.cc.camera_num, buf_idx, camera.n_bufs);
+    return;
+  }
   frame_id++;
   // Mainline VFE timestamps DMA completion. Estimate SOF from the readout time.
   const uint64_t timestamp_eof = timestamp;
   timestamp -= camera.sensor->readout_time_ns;
 
   VisionBuf *capture = &camera.vfe_buffers[buf_idx];
-  VisionBuf *vb = camera.vipc_server->get_buffer(camera.stream_type, buf_idx);
+  VisionBuf *vb = camera.vipc_server->get_buffer(camera.stream_type);
   capture->sync(VISIONBUF_SYNC_FROM_DEVICE);
   const uint8_t *nv12 = (const uint8_t *)capture->addr;
   float grey = 0.5f;
