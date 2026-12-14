@@ -55,11 +55,23 @@ class HexagonModel:
   def __init__(self, session, handle, arrays, model, load, run, start):
     self.session, self.handle, self.methods = session, handle, (run, start)
     self.memory = SharedMemory(arrays.size)
+    self._closed = False
     self.views = arrays.views(self.memory.map)
     self.image = (self.memory, 0, self.views['pixels'].nbytes)
     self.times = bytearray(384)         # microseconds after each step
-    for i in range(0, len(model), 1 << 20):
-      session.invoke(handle, load, [bytearray(struct.pack('II', len(model), i)), bytearray(model[i:i + (1 << 20)])])
+    try:
+      for i in range(0, len(model), 1 << 20):
+        session.invoke(handle, load, [bytearray(struct.pack('II', len(model), i)), bytearray(model[i:i + (1 << 20)])])
+    except BaseException:
+      self.close()
+      raise
+
+  def close(self):
+    self.views = {}
+    self.image = None
+    if not self._closed:
+      self._closed = True
+      self.memory.close()
 
   def start(self):
     """Reserve the matrix engine with its clocks, and empty the histories of this model."""
@@ -109,6 +121,8 @@ class Hexagon:
 
   def __init__(self, shell, program, entry, driving, monitoring, big=False):
     self.session, self.handle = Session(shell), None
+    self.driving: HexagonModel | None = None
+    self.monitoring: HexagonModel | None = None
     try:
       self.handle = self.session.open('model.so', program, entry)
       self.driving = (HexagonBigDriving if big else HexagonDriving)(self.session, self.handle, BIG_DRIVING if big else DRIVING, driving, 2, 3, 4)
@@ -122,8 +136,14 @@ class Hexagon:
     self.session.invoke(self.handle, self.STOP)
 
   def close(self):
+    for model in (self.driving, self.monitoring):
+      if model is not None:
+        model.close()
+    self.driving = self.monitoring = None
     if self.handle is not None:
-      self.session.close_program(self.handle)
+      with contextlib.suppress(OSError):
+        self.session.close_program(self.handle)
+      self.handle = None
     self.session.close()
 
 
@@ -144,15 +164,28 @@ class HexagonClient:
           raise
         time.sleep(.05)
     loaded, descriptors, _, _ = socket.recv_fds(self.socket, 128, 1)
-    self.dsp_sha256 = loaded.decode()
-    if self.dsp_sha256 not in arrays:
-      raise ValueError('hexagond loaded a different model. Restart openpilot')
-    self.memory = mmap.mmap(descriptors[0], arrays[self.dsp_sha256].size)
+    try:
+      if not descriptors:
+        raise ConnectionError('hexagond did not send a shared buffer')
+      self.dsp_sha256 = loaded.decode()
+      if self.dsp_sha256 not in arrays:
+        raise ValueError('hexagond loaded a different model. Restart openpilot')
+      self.memory = mmap.mmap(descriptors[0], arrays[self.dsp_sha256].size)
+    except BaseException:
+      for fd in descriptors:
+        os.close(fd)
+      self.socket.close()
+      raise
     os.close(descriptors[0])
+    self._closed = False
     self.views = arrays[self.dsp_sha256].views(self.memory)
     self.socket.settimeout(1.)
 
   def close(self):
+    self.views = {}
+    if not self._closed:
+      self._closed = True
+      self.memory.close()
     self.socket.close()
 
   def call(self, command):
@@ -186,7 +219,14 @@ class Service:
         s.close()
 
   def accept(self):
-    self.connection, _ = self.listener.accept()
+    connection, _ = self.listener.accept()
+    if hasattr(socket, 'SO_PEERCRED'):
+      _, uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+      if uid != os.getuid():
+        connection.close()
+        cloudlog.warning('Rejected hexagond client from unauthorized UID %d', uid)
+        return
+    self.connection = connection
     self.model.start()
     socket.send_fds(self.connection, [self.dsp_sha256.encode()], [self.model.memory.fd])
 
