@@ -61,7 +61,7 @@ class HexagonModel:
     self.times = bytearray(384)         # microseconds after each step
     try:
       for i in range(0, len(model), 1 << 20):
-        session.invoke(handle, load, [bytearray(struct.pack('II', len(model), i)), bytearray(model[i:i + (1 << 20)])])
+        session.invoke(handle, load, [bytearray(struct.pack('II', len(model), i)), model[i:i + (1 << 20)]])
     except BaseException:
       self.close()
       raise
@@ -125,8 +125,12 @@ class Hexagon:
     self.monitoring: HexagonModel | None = None
     try:
       self.handle = self.session.open('model.so', program, entry)
-      self.driving = (HexagonBigDriving if big else HexagonDriving)(self.session, self.handle, BIG_DRIVING if big else DRIVING, driving, 2, 3, 4)
-      self.monitoring = HexagonMonitoring(self.session, self.handle, MONITORING, monitoring, 6, 8, 7)
+      driving_bytes = driving() if callable(driving) else driving
+      self.driving = (HexagonBigDriving if big else HexagonDriving)(self.session, self.handle, BIG_DRIVING if big else DRIVING, driving_bytes, 2, 3, 4)
+      del driving_bytes
+      monitoring_bytes = monitoring() if callable(monitoring) else monitoring
+      self.monitoring = HexagonMonitoring(self.session, self.handle, MONITORING, monitoring_bytes, 6, 8, 7)
+      del monitoring_bytes
     except BaseException:
       self.close()
       raise
@@ -289,10 +293,17 @@ def npu_program(big=False):
 
 def load(big):
   """The DSP program with the driving model and driver monitoring, and the descriptions of both. Block the signals around it."""
-  files = [model_files.npu_model(name) for name in ('big' if big else 'driving', 'monitoring')]
+  infos: list[dict] = []
+
+  def load_bytes(name):
+    data, info = model_files.npu_model(name)
+    infos.append(info)
+    return data
+
   shell, program, entry = npu_program(big)
-  hexagon = Hexagon(shell.read_bytes(), program.read_bytes(), entry, files[0][0], files[1][0], big)
-  return hexagon, [info for _, info in files]
+  hexagon = Hexagon(shell.read_bytes(), program.read_bytes(), entry,
+                    lambda: load_bytes('big' if big else 'driving'), lambda: load_bytes('monitoring'), big)
+  return hexagon, infos
 
 
 def stop(*_):

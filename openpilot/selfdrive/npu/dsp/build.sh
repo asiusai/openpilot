@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # build.sh [SOURCE.c OUT.dsp]: build the DSP program. Needs clang 18 with the Hexagon target, lld, and the headers of the Hexagon SDK (HEXAGON_SDK).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

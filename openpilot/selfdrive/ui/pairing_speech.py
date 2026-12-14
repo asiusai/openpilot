@@ -15,13 +15,26 @@ SAMPLE_RATE = 48000
 
 class PairingSpeech:
   def __init__(self, root: Path = Path(BASEDIR) / 'openpilot/selfdrive/assets/sounds/voice', button_confirmation: bool = ASIUS_HARDWARE):
+    self.root = root
     self.digits = {}
     self.outcomes = {}
     self.instructions = {}
     self.confirm_instruction = 'confirm_button' if button_confirmation else 'confirm_screen'
+    self._loaded = False
+    self.request_id = None
+    self.announcement_id = None
+    self.clip_kind = None
+    self.clip = None
+    self.offset = 0
+    self.lock = threading.Lock()
+
+  def _ensure_loaded(self) -> None:
+    if self._loaded:
+      return
+    self._loaded = True
     try:
       for digit in [*'0123456789', *ANNOUNCEMENTS, 'compare', 'confirm_button', 'confirm_screen']:
-        with wave.open(str(root / f'pairing_{digit}.wav')) as wav:
+        with wave.open(str(self.root / f'pairing_{digit}.wav')) as wav:
           if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, SAMPLE_RATE):
             raise ValueError('Invalid pairing speech format')
           target = self.digits if digit.isdigit() else self.outcomes if digit in ANNOUNCEMENTS else self.instructions
@@ -31,12 +44,6 @@ class PairingSpeech:
       self.outcomes.clear()
       self.instructions.clear()
       cloudlog.exception('asius.pairing.speech_unavailable')
-    self.request_id = None
-    self.announcement_id = None
-    self.clip_kind = None
-    self.clip = None
-    self.offset = 0
-    self.lock = threading.Lock()
 
   @property
   def playing(self) -> bool:
@@ -48,6 +55,8 @@ class PairingSpeech:
     # The refusal is useful with ignition on. All actual pairing speech stays offroad.
     if onroad and announcement and announcement['outcome'] != 'ignition_on':
       announcement = None
+    if status or announcement:
+      self._ensure_loaded()
     with self.lock:
       if not status:
         if self.clip_kind == 'digits' or not announcement:
