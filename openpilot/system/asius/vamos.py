@@ -14,8 +14,7 @@ from openpilot.system.asius.session import b64, canonical, unb64
 AUTHORIZED_APPS = Path(os.environ.get("VAMOS_DATA", "/data/vamos")) / "authorized-apps.json"
 PAIRING = Path(os.environ.get("VAMOS_AGENT_RUN", "/run/vamos/agent")) / "pairing"
 CONFIRM_SECONDS = 30.
-# The agent announces 'busy' when a program holds the busy lock. Speech plays the old ignition clip for it.
-ANNOUNCEMENTS = ('started', 'success', 'failed', 'ignition_on')
+ANNOUNCEMENTS = ('started', 'success', 'failed', 'busy')
 
 
 def wall_time() -> float:
@@ -89,11 +88,9 @@ def read_confirmation(root: Path = PAIRING, now: float | None = None) -> dict | 
 def read_announcement(root: Path = PAIRING, now: float | None = None) -> dict | None:
   try:
     value = json.loads((root / 'speech.json').read_text())
-    if value.get('outcome') == 'busy':
-      value['outcome'] = 'ignition_on'
     now = time.monotonic() if now is None else now
     if value['outcome'] in ANNOUNCEMENTS and value['created'] <= now < value['expires'] <= value['created'] + 8.:
       return value
-  except (OSError, ValueError, KeyError, TypeError, AttributeError):
+  except (OSError, ValueError, KeyError, TypeError):
     pass
   return None
