@@ -59,9 +59,7 @@ assert arch in [
   "Darwin",       # macOS arm64 (x86 not supported)
 ]
 
-pkg_names = ['acados', 'capnproto', 'ffmpeg', 'json11', 'zstd']
-if GetOption('extras') and arch != "comma_arm64":
-  pkg_names.append('ncurses')
+pkg_names = ['acados', 'capnproto', 'ffmpeg', 'json11', 'ncurses', 'zstd']
 pkgs = [importlib.import_module(name) for name in pkg_names]
 acados = pkgs[pkg_names.index('acados')]
 ffmpeg = pkgs[pkg_names.index('ffmpeg')]
@@ -119,7 +117,7 @@ env = Environment(
     "TERA_PATH": acados.TERA_PATH
   },
   CCFLAGS=[
-    "-gline-tables-only" if ASIUS_HARDWARE else "-g",
+    "-g",
     "-fPIC",
     "-pipe",
     "-O2",
@@ -304,8 +302,7 @@ if GetOption('extras') and arch != "comma_arm64":
   ])
 
 
-if not ASIUS_HARDWARE:
-  env.CompilationDatabase('compile_commands.json')
+env.CompilationDatabase('compile_commands.json')
 
 # progress output
 def get_scons_nodes(nodes):
