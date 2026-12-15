@@ -30,6 +30,19 @@ def backoff(retries: int) -> int:
   return random.randrange(0, min(128, int(2 ** retries)))
 
 
+def run_daemon(name: str, main) -> None:
+  """Log context and crash reports for a daemon that the manager starts without a wrapper."""
+  cloudlog.bind(daemon=name)
+  bind_daemon_log()
+  try:
+    main()
+  except KeyboardInterrupt:
+    pass
+  except Exception:
+    cloudlog.exception("crash")
+    raise
+
+
 def bind_daemon_log(params: Params | None = None) -> None:
   params = params if params is not None else Params()
   build_metadata = get_build_metadata()
@@ -182,7 +195,6 @@ def main():
     cloudlog.exception("failed to set core affinity")
 
   params = Params()
-  bind_daemon_log(params)
   dongle_id = params.get("DongleId")
   if not is_identity(dongle_id):
     raise RuntimeError('Device identity is unavailable; relay connection cannot start')
@@ -233,4 +245,4 @@ def main():
 
 
 if __name__ == "__main__":
-  main()
+  run_daemon("relayd", main)

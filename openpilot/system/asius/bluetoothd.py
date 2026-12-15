@@ -839,8 +839,6 @@ async def run_bluez(stop: asyncio.Event) -> None:
 
 
 def main() -> None:
-  from openpilot.system.asius.relayd import bind_daemon_log
-  bind_daemon_log()
   async def async_main() -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -852,4 +850,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-  main()
+  from openpilot.system.asius.relayd import run_daemon
+  run_daemon("bluetoothd", main)
