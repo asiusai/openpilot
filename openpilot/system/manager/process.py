@@ -196,15 +196,13 @@ class PythonProcess(ManagerProcess):
 class DaemonProcess(ManagerProcess):
   """Python process that has to stay running across manager restart.
   This is used for athena so you don't lose SSH access when restarting manager."""
-  def __init__(self, name, module, param_name, should_run, enabled=True, restart_delay: float = 0.0):
+  def __init__(self, name, module, param_name, should_run, enabled=True):
     self.name = name
     self.module = module
     self.param_name = param_name
     self.enabled = enabled
     self.params = None
     self.should_run = should_run
-    self.restart_delay = restart_delay
-    self.last_start_time = 0.0
 
   def start(self) -> None:
     if self.params is None:
@@ -221,11 +219,6 @@ class DaemonProcess(ManagerProcess):
       except (OSError, FileNotFoundError):
         # process is dead
         pass
-
-    now = time.monotonic()
-    if self.restart_delay > 0.0 and self.last_start_time > 0.0 and now - self.last_start_time < self.restart_delay:
-      return
-    self.last_start_time = now
 
     cloudlog.info(f"starting daemon {self.name}")
     proc = subprocess.Popen(['python', '-m', self.module],
