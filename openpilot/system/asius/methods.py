@@ -21,7 +21,7 @@ from openpilot.common.version import get_build_metadata, terms_version, training
 from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, integer, list_of, number, one_of, regex
 from openpilot.system.webrtc.in_car import gpu_status, offroad_alerts
 from openpilot.system.asius.param_editor import ParameterEditor
-from openpilot.system.asius.onboarding import Onboarding, onboarding_status
+from openpilot.system.asius.onboarding import Onboarding, onboarding_content, onboarding_status
 from openpilot.system.asius.navigation import (getNavigationPreview, getNavigationRoute, getNavigationState, getRecentNavDestinations,
                                                previewNavigation, retrieveNavigationLocation, searchNavigation, setNavDestination)
 from openpilot.system.asius.navigation_proxy import NavigationRequests
@@ -495,10 +495,9 @@ def setServiceHosts(api: str, storage: str) -> dict:
   return set_service_hosts(api, storage)
 
 
-@dispatcher.add_method(challenge=_string, terms=_string)
-def getServiceRegistration(challenge: str, terms: str) -> str:
-  from openpilot.system.asius.service_registration import registration_proof
-  return registration_proof(challenge, terms)
+@dispatcher.add_method
+def getOnboarding() -> dict:
+  return onboarding_content()
 
 
 @dispatcher.add_method(version=_string)
