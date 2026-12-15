@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from openpilot.system.loggerd.storage_upload_queue import ProgressReader
-from openpilot.system.asius.relayd import decode_storage_public_key, wall_time
+from openpilot.system.asius.vamos import decode_storage_public_key, wall_time
 from openpilot.system.asius.session import b64 as b64url, canonical, unb64
 
 PROTOCOL_VERSION = 2
