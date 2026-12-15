@@ -1,26 +1,20 @@
-import fcntl
-import glob
+import json
 import math
 import os
 import signal
-import stat
-import struct
+import socket
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 
 from openpilot.cereal import log
-from openpilot.common.swaglog import cloudlog
-from openpilot.system.asius.pairing_confirmation import read_confirmation, send_button
 
 STARTUP_GRACE = 30.
 OFFROAD_SLEEP_TIMEOUT = 30.
 RUNTIME_HZ = 20.
 STARTED_AT = time.monotonic()
-CAM_LED_RETRY_INTERVAL = 5.
 LED_FULL_SCALE_MA = 18.52
-CAM_LED_SYSFS_ROOT = Path("/sys/class/leds")
-CAM_LED_CHANNELS = tuple((color, package) for package in range(4) for color in ("red", "green", "blue"))
+AGENT_SOCKET = os.environ.get("VAMOS_AGENT_SOCKET", "/run/vamos/agent/agent.sock")
+AGENT_RECONNECT_SECONDS = 2.
 ORANGE_RGB = (255, 32, 0)
 BOOT_BRIGHTNESS = 5  # Default before camera exposure is available.
 MIN_AUTO_BRIGHTNESS = 5  # Approximately 2%.
@@ -35,15 +29,6 @@ SYSTEM_FAULT_EVENTS = {
 }
 WARNING_ALERT_SOUNDS = {"warningSoft", "warningImmediateSystem", "warningImmediateUser", "prompt", "promptRepeat",
                         "promptDistracted", "preAlert"}
-
-EV_KEY = 0x01
-KEY_PROG1 = 148
-KEY_RELEASED = 0
-KEY_PRESSED = 1
-PAIR_HOLD_SECONDS = 3.
-BUTTON_RECONNECT_SECONDS = 5.
-INPUT_EVENT = struct.Struct("@llHHI")
-
 
 @dataclass(frozen=True)
 class LedState:
@@ -84,91 +69,19 @@ def led_brightness_limit(sm) -> int:
 
 
 # LEDs 1-8 run left to right facing the light windows, opposite to the board/package numbering.
-def camera_channels(colors: list[list[float]]) -> dict[int, list[float]]:
-  channels = [channel for color in reversed(colors) for channel in color]
-  return {2: channels[:12], 3: channels[12:]}
-
-
-def uniform_channels(state: LedState, brightness: int) -> dict[int, list[float]]:
+def uniform_channels(state: LedState, brightness: int) -> list[list[float]]:
   # All LEDs in one color, the brightest channel at brightness (at most MAX_AUTO_BRIGHTNESS).
   peak = max(state.red, state.green, state.blue)
   scale = int(clamp(brightness, 0, MAX_AUTO_BRIGHTNESS)) / peak if peak > 0 else 0.
-  return camera_channels([[round(state.red * scale), round(state.green * scale), round(state.blue * scale)]] * 8)
+  return [[round(state.red * scale), round(state.green * scale), round(state.blue * scale)]] * 8
 
 
-def calibration_channels(percent: float, brightness: int) -> dict[int, list[float]]:
+def calibration_channels(percent: float, brightness: int) -> list[list[float]]:
   brightness = max(0, min(MAX_AUTO_BRIGHTNESS, brightness))
   percent = clamp(percent, 0., 100.) if math.isfinite(percent) else 0.
   # LED 1 always shows calibration; float levels keep the orange ratio (integer rounding erased green).
   levels = [1.] + [clamp(percent / 12.5 - i, 0., 1.) for i in range(1, 8)]
-  return camera_channels([[channel * level * brightness / 255. for channel in ORANGE_RGB] for level in levels])
-
-
-@dataclass
-class CameraLedBoard:
-  name: str
-  camera_num: int
-  initialized: bool = False
-  next_retry: float = 0.
-  channel_maxima: tuple[int, ...] = ()
-
-  @property
-  def channel_paths(self) -> list[Path]:
-    return [CAM_LED_SYSFS_ROOT / f"asius:cam{self.camera_num}:{color}:{package}" for color, package in CAM_LED_CHANNELS]
-
-  def kernel_leds_available(self) -> bool:
-    return all((path / "brightness").exists() for path in self.channel_paths)
-
-  def close(self) -> None:
-    self.initialized = False
-
-  def init(self) -> None:
-    self.channel_maxima = tuple(int((path / "max_brightness").read_text()) for path in self.channel_paths)
-    for path in self.channel_paths:
-      trigger = path / "trigger"
-      if trigger.exists():
-        trigger.write_text("none")
-    self.initialized = True
-
-  def set_channels(self, channels: list[float]) -> None:
-    if not self.initialized:
-      self.init()
-
-    for path, value, maximum in zip(self.channel_paths, channels, self.channel_maxima, strict=True):
-      (path / "brightness").write_text(str(max(1, round(value * maximum / 255)) if value else 0))
-
-
-class CameraLeds:
-  def __init__(self) -> None:
-    # CAM1 has the same controls in VamOS. Openpilot leaves them untouched.
-    self.boards = [CameraLedBoard("road", camera_num=2), CameraLedBoard("wide", camera_num=3)]
-    self.last_channels: dict[int, list[float]] | None = None
-    self.last_sent = 0.
-
-  def set_channels(self, camera_channels: dict[int, list[float]], force: bool = False) -> None:
-    now = time.monotonic()
-    if not force and camera_channels == self.last_channels and (now - self.last_sent) < 1.0:
-      return
-
-    any_success = False
-    for board in self.boards:
-      channels = camera_channels.get(board.camera_num)
-      if channels is None or now < board.next_retry:
-        continue
-      if not board.initialized and not board.kernel_leds_available():
-        board.next_retry = now + CAM_LED_RETRY_INTERVAL
-        continue
-      try:
-        board.set_channels(channels)
-        board.next_retry = 0.
-        any_success = True
-      except Exception:
-        board.next_retry = now + CAM_LED_RETRY_INTERVAL
-        cloudlog.exception(f"failed to set {board.name} camera LED channels")
-        board.close()
-    if any_success:
-      self.last_channels = camera_channels
-      self.last_sent = now
+  return [[channel * level * brightness / 255. for channel in ORANGE_RGB] for level in levels]
 
 
 _manager_processes: dict = {"time": None, "processes": {}}
@@ -273,141 +186,6 @@ def camera_led_brightness(sm) -> int:
   return round(interp(light, 0., 1., MIN_AUTO_BRIGHTNESS, MAX_AUTO_BRIGHTNESS))
 
 
-def pairing_led_channels(brightness: int, active: bool, confirmation: dict | None) -> dict[int, list[float]] | None:
-  if not active:
-    return None
-
-  now = time.monotonic()
-  if confirmation and now < confirmation['expires']:
-    phase = (now - confirmation['created']) % 2.
-    # A slow double pulse distinguishes physical confirmation from discovery.
-    state = LedState('pair_confirm', 255, 115, 0) if phase < .25 or .5 <= phase < .75 else OFF
-  else:
-    state = blinking(BLUE, now)
-  return uniform_channels(state, brightness)
-
-
-@dataclass(frozen=True)
-class ButtonEvent:
-  action: str  # 'hold' or 'press', as bluetoothd expects them
-  started: float
-
-
-def find_button_keys() -> list[str]:
-  paths = []
-  for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
-    try:
-      with open(name_path, encoding="utf-8") as f:
-        if f.read().strip() in ("gpio-keys", "pmic_pwrkey"):
-          paths.append(f"/dev/input/{name_path.split('/')[-3]}")
-    except OSError:
-      continue
-  return paths
-
-
-@dataclass
-class InputButton:
-  event_device: str
-  fd: int | None = None
-  pressed_at: float | None = None
-  hold_sent: bool = False
-  next_retry: float = 0.
-  pending: bytes = b""
-
-  def connect(self, now: float) -> bool:
-    if self.fd is not None:
-      return True
-    if now < self.next_retry:
-      return False
-
-    try:
-      self.fd = os.open(self.event_device, os.O_RDONLY | os.O_NONBLOCK)
-      if stat.S_ISCHR(os.fstat(self.fd).st_mode):
-        # EVIOCSCLOCKID: use event timestamps, including releases queued during a stall.
-        fcntl.ioctl(self.fd, 0x400445a0, struct.pack('i', time.CLOCK_MONOTONIC))
-      return True
-    except OSError:
-      self.close()
-      self.next_retry = now + BUTTON_RECONNECT_SECONDS
-      return False
-
-  def close(self) -> None:
-    if self.fd is not None:
-      os.close(self.fd)
-      self.fd = None
-    self.pressed_at = None
-    self.hold_sent = False
-    self.pending = b""
-
-  def _long_hold(self, now: float) -> list[ButtonEvent]:
-    if self.pressed_at is not None and not self.hold_sent and now - self.pressed_at >= PAIR_HOLD_SECONDS:
-      self.hold_sent = True
-      return [ButtonEvent('hold', self.pressed_at)]
-    return []
-
-  def poll(self, now: float) -> list[ButtonEvent]:
-    fd = self.fd if self.connect(now) else None
-    if fd is None:
-      return []
-
-    try:
-      while True:
-        chunk = os.read(fd, INPUT_EVENT.size * 16)
-        if not chunk:
-          self.close()
-          break
-        self.pending += chunk
-    except BlockingIOError:
-      pass
-    except OSError:
-      self.close()
-      return []
-
-    actions: list[ButtonEvent] = []
-    complete = len(self.pending) - (len(self.pending) % INPUT_EVENT.size)
-    for offset in range(0, complete, INPUT_EVENT.size):
-      seconds, micros, event_type, code, value = INPUT_EVENT.unpack_from(self.pending, offset)
-      event_time = seconds + micros / 1e6 if seconds or micros else now
-      if event_type != EV_KEY or code != KEY_PROG1:
-        continue
-
-      if value == KEY_PRESSED and self.pressed_at is None:
-        self.pressed_at = event_time
-        self.hold_sent = False
-      elif value == KEY_RELEASED and self.pressed_at is not None:
-        actions.extend(self._long_hold(event_time))
-        if not self.hold_sent:
-          actions.append(ButtonEvent('press', self.pressed_at))
-        self.pressed_at = None
-        self.hold_sent = False
-
-    self.pending = self.pending[complete:]
-    actions.extend(self._long_hold(now))
-    return actions
-
-
-@dataclass
-class DeviceButtons:
-  buttons: dict[str, InputButton] = field(default_factory=dict)
-  next_scan: float = 0.
-
-  def poll(self, now: float) -> list[ButtonEvent]:
-    if now >= self.next_scan:
-      paths = find_button_keys()
-      for path in self.buttons.keys() - set(paths):
-        self.buttons.pop(path).close()
-      for path in paths:
-        if path not in self.buttons:
-          self.buttons[path] = InputButton(path)
-      self.next_scan = now + BUTTON_RECONNECT_SECONDS
-    # Each physical button keeps its own hold timer and release state.
-    return sorted((event for button in self.buttons.values() for event in button.poll(now)), key=lambda event: event.started)
-
-  def close(self) -> None:
-    for button in self.buttons.values():
-      button.close()
-
-
 class OffroadLedSleep:
   def __init__(self) -> None:
     self.offroad_since: float | None = None
@@ -448,7 +226,7 @@ def led_state(sm, now: float, setup_complete: bool, offroad_asleep: bool) -> Led
   return GREEN if engaged else BLUE
 
 
-def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool) -> dict[int, list[float]]:
+def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool) -> list[list[float]]:
   state = led_state(sm, now, setup_complete, offroad_asleep)
   if state == ORANGE:
     return calibration_channels(sm['extrinsicsCalibration'].calPerc, brightness)
@@ -462,13 +240,88 @@ def openpilot_ready(sm) -> bool:
   return not sm['deviceState'].started or (fresh(sm, 'selfdriveState') and not driving_initializing(sm))
 
 
-def take_over_leds(sm, now: float, pairing: bool) -> bool:
+def take_over_leds(sm, now: float) -> bool:
   """Openpilot takes the LEDs from the OS boot comet once, and keeps them.
 
-  Pairing and faults take over at once. After the startup grace
-  openpilot takes over in all cases, so a missing Panda shows red.
+  Faults take over at once. After the startup grace openpilot takes over in all cases, so a missing Panda shows red.
+  VamOS shows pairing over the openpilot colors.
   """
-  return pairing or openpilot_ready(sm) or persistent_error(sm) or now - STARTED_AT >= STARTUP_GRACE
+  return openpilot_ready(sm) or persistent_error(sm) or now - STARTED_AT >= STARTUP_GRACE
+
+
+class AgentLeds:
+  """The VamOS agent owns the LEDs and the button. ledd sends its colors and receives button presses."""
+
+  def __init__(self, path: str = AGENT_SOCKET) -> None:
+    self.path = path
+    self.sock: socket.socket | None = None
+    self.buffer = b""
+    self.next_connect = 0.
+    self.last: list[list[float]] | None = None
+    self.last_sent = 0.
+
+  def connect(self, now: float) -> bool:
+    if self.sock is not None:
+      return True
+    if now < self.next_connect:
+      return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+      sock.connect(self.path)
+      sock.setblocking(False)
+      self.sock, self.buffer, self.last = sock, b"", None
+      self._send({"type": "subscribe", "events": ["button"]})
+      return True
+    except OSError:
+      sock.close()
+      self.next_connect = now + AGENT_RECONNECT_SECONDS
+      return False
+
+  def close(self) -> None:
+    if self.sock is not None:
+      self.sock.close()
+      self.sock = None
+
+  def _send(self, message: dict) -> None:
+    if self.sock is None:
+      return
+    try:
+      self.sock.setblocking(True)
+      self.sock.sendall(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+      self.sock.setblocking(False)
+    except OSError:
+      self.close()
+
+  def button_pressed(self, now: float) -> bool:
+    if not self.connect(now):
+      return False
+    pressed = False
+    try:
+      while True:
+        chunk = self.sock.recv(4096)
+        if not chunk:
+          self.close()
+          break
+        self.buffer += chunk
+    except BlockingIOError:
+      pass
+    except OSError:
+      self.close()
+    while b"\n" in self.buffer:
+      line, self.buffer = self.buffer.split(b"\n", 1)
+      try:
+        message = json.loads(line)
+      except ValueError:
+        continue
+      pressed |= message.get("type") == "button" and message.get("action") == "press"
+    return pressed
+
+  def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
+    now = time.monotonic()
+    if not self.connect(now) or (not force and colors == self.last and now - self.last_sent < 1.0):
+      return
+    self._send({"type": "leds", "colors": colors})
+    self.last, self.last_sent = colors, now
 
 
 def main() -> None:
@@ -476,7 +329,6 @@ def main() -> None:
   from openpilot.common.params import Params
   from openpilot.common.realtime import Ratekeeper
   from openpilot.system.asius.onboarding import onboarding_status
-  from openpilot.system.asius.pairing_mode import pairing_mode_active
 
   done = False
 
@@ -488,7 +340,7 @@ def main() -> None:
   signal.signal(signal.SIGTERM, sigterm_handler)
 
   params = Params()
-  led = CameraLeds()
+  leds = AgentLeds()
   sm = messaging.SubMaster([
     'deviceState',
     'extrinsicsCalibration',
@@ -499,46 +351,31 @@ def main() -> None:
     'wideRoadCameraState',
   ], ignore_avg_freq=['managerState'])
   rk = Ratekeeper(RUNTIME_HZ)
-  # Settings and pairing state change rarely; read them at 5 Hz.
-  pairing_active, confirmation, setup_complete = False, None, True
+  # Settings change rarely; read them at 5 Hz.
+  setup_complete = True
   next_state_read = 0.
   sleep = OffroadLedSleep()
-  button = DeviceButtons()
   taken_over = False
 
   while not done:
     sm.update(0)
     now = time.monotonic()
-    # Forward button actions to bluetoothd at once, also during the boot comet.
-    events = button.poll(now)
-    for event in events:
-      if not send_button(event.action, event.started):
-        cloudlog.warning("asius.button.bluetooth_unavailable")
-    offroad_asleep = sleep.update(sm, now, any(event.action == 'press' for event in events))
+    offroad_asleep = sleep.update(sm, now, leds.button_pressed(now))
     if now >= next_state_read:
-      if fresh(sm, 'pandaStates'):
-        pandas = [p for p in sm['pandaStates'] if p.pandaType != log.PandaState.PandaType.unknown]
-        ignition = any(p.ignitionLine or p.ignitionCan for p in pandas) if pandas else None
-      else:
-        ignition = None
-      pairing_active = pairing_mode_active(ignition, check_ignition=False)
-      confirmation = read_confirmation() if pairing_active else None
       setup_complete = onboarding_status(params)["complete"]
       next_state_read = time.monotonic() + .2
-    limit = led_brightness_limit(sm)
-    brightness = min(limit, camera_led_brightness(sm))
-    pairing_channels = pairing_led_channels(brightness, pairing_active, confirmation)
     if not taken_over:
-      taken_over = take_over_leds(sm, now, pairing_channels is not None)
+      taken_over = take_over_leds(sm, now)
       if not taken_over:
-        # The kernel trigger animates the LEDs. Any write here would stop it.
+        # The kernel trigger animates the LEDs until openpilot takes over.
         rk.keep_time()
         continue
-    led.set_channels(pairing_channels or automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep))
+    brightness = min(led_brightness_limit(sm), camera_led_brightness(sm))
+    leds.set_colors(automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep))
     rk.keep_time()
 
-  button.close()
-  led.set_channels(uniform_channels(OFF, 0), force=True)
+  leds.set_colors(None, force=True)
+  leds.close()
 
 
 if __name__ == "__main__":

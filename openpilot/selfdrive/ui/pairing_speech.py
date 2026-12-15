@@ -8,7 +8,7 @@ import numpy as np
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.swaglog import cloudlog
-from openpilot.system.asius.pairing_confirmation import ANNOUNCEMENTS, read_confirmation, read_announcement
+from openpilot.system.asius.vamos import ANNOUNCEMENTS, read_confirmation, read_announcement
 
 SAMPLE_RATE = 48000
 

@@ -3,7 +3,6 @@ import re
 
 from openpilot.common.params import Params
 from openpilot.common.version import terms_version
-from openpilot.system.asius.access_policy import require_ignition_off
 from openpilot.system.asius.service_hosts import service_host
 
 TERMS_VERSION = '2026-10-22'
@@ -18,7 +17,7 @@ def registration_proof(challenge: str, terms: str, params=None) -> str:
   if params.get('HasAcceptedTerms') != terms_version:
     raise PermissionError('Accept the current openpilot terms before service registration')
   from openpilot.system.asius.identity import get_device_identity
-  from openpilot.system.asius.relayd import sign_jwt
+  from openpilot.system.asius.vamos import sign_jwt
   payload = {'type': 'service-registration', 'aud': 'asius-services', 'device': get_device_identity(),
              'challenge': challenge, 'terms': terms, 'openpilotTerms': terms_version}
   serial = (params.get('HardwareSerial') or '').strip()
@@ -29,7 +28,6 @@ def registration_proof(challenge: str, terms: str, params=None) -> str:
 
 def set_service_hosts(api: str, storage: str, params=None) -> dict:
   params = params if params is not None else Params()
-  require_ignition_off()
   api, storage = service_host(api, 'https'), service_host(storage, 'https')
   # Empty URL parameters resolve to defaults. Disable services before changing their hosts.
   params.put_bool('ApiEnabled', False, block=True)

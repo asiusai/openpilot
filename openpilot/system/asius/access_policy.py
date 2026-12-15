@@ -1,13 +1,8 @@
-"""Restrictions on app controls, independent of engagement and normal developer SSH."""
+"""Ignition state for safety checks of app input (remote joystick). Device permissions belong to the VamOS agent."""
 import threading
 import time
 
 from openpilot.cereal import log, messaging
-
-IGNITION_RESTRICTED_PARAMS = {
-  'SshEnabled', 'PhysicalPasswordLogin', 'AdbEnabled', 'JoystickDebugMode', 'LongitudinalManeuverMode', 'LateralManeuverMode',
-  'CameraDebugExpGain', 'CameraDebugExpTime', 'UpdaterTargetBranch', 'DoUninstall',
-}
 
 _lock = threading.Lock()
 _state = None
@@ -31,13 +26,3 @@ def ignition_state() -> bool | None:
       return None
     pandas = [p for p in _state['pandaStates'] if p.pandaType != log.PandaState.PandaType.unknown]
     return any(p.ignitionLine or p.ignitionCan for p in pandas) if pandas else None
-
-
-def require_ignition_off() -> None:
-  if ignition_state() is not False:
-    raise PermissionError('Turn ignition off before using this control. Ignition must be confirmed off.')
-
-
-def check_param_write(name: str) -> None:
-  if name in IGNITION_RESTRICTED_PARAMS:
-    require_ignition_off()

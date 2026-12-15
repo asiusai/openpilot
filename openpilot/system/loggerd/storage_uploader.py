@@ -22,7 +22,7 @@ from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import get_upload_stream
 from openpilot.system.asius.identity import get_device_private_key, is_identity
-from openpilot.system.asius.relayd import load_authorized_apps
+from openpilot.system.asius.vamos import load_authorized_apps
 from openpilot.system.asius.service_hosts import service_host
 from openpilot.system.asius.session import unb64
 from openpilot.system.loggerd.storage_api import (
