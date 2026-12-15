@@ -117,12 +117,13 @@ class TerminalManager:
   def _read(self, peer: str, session: TerminalSession) -> None:
     try:
       while self.params.get_bool("AppTerminalEnabled"):
+        if session.closed or not select.select([session.fd], [], [], 0.25)[0]:
+          if session.closed:
+            break
+          continue
         with session.fd_lock:
           if session.closed:
             break
-          ready = bool(select.select([session.fd], [], [], 0.25)[0])
-          if not ready:
-            continue
           try:
             data = os.read(session.fd, 4096)
           except BlockingIOError:
@@ -130,8 +131,8 @@ class TerminalManager:
         if not data:
           break
         self._send(peer, session.id, "data", data=base64.b64encode(data).decode())
-    except OSError:
-      pass  # PTYs raise EIO when the child exits.
+    except (OSError, ValueError):
+      pass  # PTYs raise EIO when the child exits. select raises when _close closes the fd.
     finally:
       self._close(peer, session)
 
