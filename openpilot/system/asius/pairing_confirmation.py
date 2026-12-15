@@ -200,10 +200,8 @@ class Confirmation:
     try:
       while True:
         self.expire()
-        timeout = .1 if (self.pending or self.approved) else None
         try:
-          recv = asyncio.get_running_loop().sock_recv(sock, 512)
-          payload = await (asyncio.wait_for(recv, timeout) if timeout is not None else recv)
+          payload = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(sock, 512), .1)
           value = json.loads(payload)
           if value.get('action') == 'screen' and isinstance(value.get('accepted'), bool):
             self.screen(value.get('id'), value['accepted'])
