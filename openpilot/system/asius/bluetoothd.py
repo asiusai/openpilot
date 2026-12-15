@@ -850,5 +850,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-  from openpilot.system.asius.relayd import run_daemon
-  run_daemon("bluetoothd", main)
+  main()

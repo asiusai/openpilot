@@ -1,6 +1,6 @@
 import fastcapnp
 
-Import('env', 'arch', 'common', 'msgq')
+Import('env', 'common', 'msgq')
 
 cereal_dir = Dir('.')
 gen_dir = Dir('gen')
@@ -19,7 +19,7 @@ env.Depends(gen, '#opendbc_repo/opendbc/car/include/c++.capnp')  # imported by t
 capnp = env.Library('gen/capnp', [env.Object(f'gen/{File(f).name}.o', f) for f in fastcapnp.SOURCES])
 Export('capnp')
 
-cereal = env.Library('cereal', [f'gen/cpp/{s}.c++' for s in all_output]) if GetOption('extras') and arch != "comma_arm64" else None
+cereal = env.Library('cereal', [f'gen/cpp/{s}.c++' for s in all_output])
 
 # Build messaging
 services_h = env.Command(['services.h'], ['services.py'], 'python3 ' + cereal_dir.path + '/services.py > $TARGET')

@@ -9,10 +9,8 @@ import time
 from openpilot.system.asius.pqc import verify_signature
 from websocket import create_connection
 
-from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
-from openpilot.common.version import get_build_metadata
 from openpilot.system.asius import pairing_invitation, xwing
 from openpilot.system.asius.access_policy import require_ignition_off
 from openpilot.common.realtime import set_core_affinity
@@ -29,30 +27,6 @@ PAIR_TOKEN_SECONDS = 300
 def backoff(retries: int) -> int:
   return random.randrange(0, min(128, int(2 ** retries)))
 
-
-def run_daemon(name: str, main) -> None:
-  """Log context and crash reports for a daemon that the manager starts without a wrapper."""
-  cloudlog.bind(daemon=name)
-  bind_daemon_log()
-  try:
-    main()
-  except KeyboardInterrupt:
-    pass
-  except Exception:
-    cloudlog.exception("crash")
-    raise
-
-
-def bind_daemon_log(params: Params | None = None) -> None:
-  params = params if params is not None else Params()
-  build_metadata = get_build_metadata()
-  cloudlog.bind_global(dongle_id=params.get("DongleId"),
-                       version=build_metadata.openpilot.version,
-                       origin=build_metadata.openpilot.git_normalized_origin,
-                       branch=build_metadata.channel,
-                       commit=build_metadata.openpilot.git_commit,
-                       dirty=build_metadata.openpilot.is_dirty,
-                       device=HARDWARE.get_device_type())
 
 def wall_time() -> float:
   return time.time()  # noqa: TID251
@@ -245,4 +219,4 @@ def main():
 
 
 if __name__ == "__main__":
-  run_daemon("relayd", main)
+  main()
