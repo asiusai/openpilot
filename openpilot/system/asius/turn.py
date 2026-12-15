@@ -4,7 +4,7 @@ import json
 import requests
 
 from openpilot.system.asius.identity import get_device_identity
-from openpilot.system.asius.relayd import sign_jwt
+from openpilot.system.asius.vamos import sign_jwt
 from openpilot.system.asius.service_hosts import api_origin
 
 TURN_PATH = '/v1/turn/credentials'
