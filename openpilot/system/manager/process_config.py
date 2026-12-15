@@ -98,8 +98,8 @@ def and_(*fns):
 
 procs = [
   DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", always_run, enabled=False),
-  DaemonProcess("relayd", "openpilot.system.asius.relayd", "RelayPid", always_run, restart_delay=5.0),
-  DaemonProcess("bluetoothd", "openpilot.system.asius.bluetoothd", "BluetoothdPid", always_run, enabled=BLUETOOTH_AVAILABLE, restart_delay=5.0),
+  DaemonProcess("manage_relayd", "openpilot.system.asius.manage_relayd", "RelayPid", always_run),
+  DaemonProcess("manage_bluetoothd", "openpilot.system.asius.manage_bluetoothd", "BluetoothdPid", always_run, enabled=BLUETOOTH_AVAILABLE),
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], logging if ASIUS_HARDWARE else only_onroad,
@@ -120,7 +120,7 @@ procs = [
   NativeProcess("hexagond", ".", ["python3", "-m", "openpilot.selfdrive.npu.hexagond"], always_run, enabled=ASIUS_HARDWARE, restart_delay=5.0),
   PythonProcess("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navd),
-  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation, enabled=not ASIUS_HARDWARE),
+  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
   PythonProcess("dmonitoringmodeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
