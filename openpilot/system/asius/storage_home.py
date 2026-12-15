@@ -23,7 +23,7 @@ def publish(params: Params) -> None:
     if _published == (api, storage):
       return
     from openpilot.system.asius.identity import get_device_identity
-    from openpilot.system.asius.relayd import sign_jwt
+    from openpilot.system.asius.vamos import sign_jwt
     device = get_device_identity()
     token = sign_jwt({'type': 'storage-home', 'aud': 'asius-services', 'device': device, 'storage': storage}, expiry_seconds=300)
     response = requests.put(f'{api}/v1/devices/{device}/storage', headers={'Authorization': f'Bearer {token}'}, timeout=10, allow_redirects=False)

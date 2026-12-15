@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from collections.abc import Callable
 
 from openpilot.common.params import Params
-from openpilot.system.asius.access_policy import IGNITION_RESTRICTED_PARAMS, check_param_write
 
 CHUNK_BYTES = 8192
 MAX_VALUE_BYTES = 16 * 1024 * 1024
@@ -81,7 +80,7 @@ class ParameterEditor:
     reason = 'Managed by the device. Use its dedicated controls.' if name in self.blocked_keys else None
     if reason:
       return {'name': name, 'type': kind, 'value': None, 'defaultValue': None, 'isSet': None,
-              'size': 0, 'revision': '', 'readOnlyReason': reason, 'requiresIgnitionOff': name in IGNITION_RESTRICTED_PARAMS}, b''
+              'size': 0, 'revision': '', 'readOnlyReason': reason, 'requiresIgnitionOff': False}, b''
     value = encode_value(params.get(name), kind)
     default = encode_value(params.get_default_value(name), kind)
     data = (value if value is not None else default or '').encode('utf-8')
@@ -89,7 +88,7 @@ class ParameterEditor:
     return {'name': name, 'type': kind, 'value': value if len(data) <= 256 else None,
             'defaultValue': default if default is None or len(default.encode('utf-8')) <= 256 else None,
             'isSet': value is not None, 'size': len(data), 'revision': revision, 'readOnlyReason': None,
-            'requiresIgnitionOff': name in IGNITION_RESTRICTED_PARAMS}, data
+            'requiresIgnitionOff': False}, data
 
   def catalog(self, after: str = '', limit: int = 24):
     params = self.params()
@@ -125,7 +124,6 @@ class ParameterEditor:
       entry, _ = self._value(params, name)
       if entry['readOnlyReason']:
         raise ValueError(entry['readOnlyReason'])
-      check_param_write(name)
       if revision != entry['revision']:
         raise ValueError('This value changed on the device. Refresh it before saving.')
       if not isinstance(uploadId, str) or not 1 <= len(uploadId) <= 64 or type(offset) is not int or offset < 0:
@@ -158,7 +156,6 @@ class ParameterEditor:
         value = decode_value(pending.data.decode('utf-8'), entry['type']) if not clear else None
       except UnicodeDecodeError:
         raise ValueError('Value must be valid UTF-8 text.') from None
-      check_param_write(name)
       # No partially received value reaches Params, even if Bluetooth disconnects.
       if clear:
         params.remove(name)

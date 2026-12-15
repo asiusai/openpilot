@@ -7,7 +7,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
-from openpilot.system.asius.relayd import pairing_url
+from openpilot.system.asius.vamos import load_authorized_apps
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 
 
@@ -61,7 +61,7 @@ class PrimeState:
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
       return
 
-    paired = bool(self._params.get("AppAuthorizedKeys"))
+    paired = bool(load_authorized_apps())
     self.set_type(PrimeType.NONE if paired else PrimeType.UNPAIRED)
     self.set_provider(None, None)
 
@@ -69,12 +69,8 @@ class PrimeState:
     self._onroad_fetch_window_start = time.monotonic()
 
   def get_pairing_url(self) -> str:
-    try:
-      dongle_id = self._params.get("DongleId") or ""
-      return pairing_url(dongle_id)
-    except Exception:
-      cloudlog.exception("Failed to get pairing token")
-      return ""
+    # The VamOS agent owns pairing. Pair in the Asius app with the device button.
+    return ""
 
   def set_type(self, prime_type: PrimeType) -> None:
     with self._lock:

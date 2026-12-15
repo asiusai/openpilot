@@ -10,7 +10,7 @@ from openpilot.common.params import Params
 if TYPE_CHECKING:
   # opendbc.car loads numpy: 0.3 s of each manager start on a big core.
   from opendbc.car.structs import car
-from openpilot.common.hardware import ASIUS_HARDWARE, BLUETOOTH_AVAILABLE, COMMA_HARDWARE, PC
+from openpilot.common.hardware import ASIUS_HARDWARE, COMMA_HARDWARE, PC
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
@@ -25,9 +25,9 @@ def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started or (params.get_bool("IsDriverViewEnabled") and offroad_camera_ready())
 
 def sound(started: bool, params: Params, CP: car.CarParams) -> bool:
-  from openpilot.system.asius.pairing_confirmation import read_announcement
+  from openpilot.system.asius.vamos import read_announcement, read_confirmation
   return (driverview(started, params, CP) or params.get_bool("VoiceAlertsEnabled") or
-          bool(params.get("BluetoothPairingUntil")) or read_announcement() is not None)
+          read_confirmation() is not None or read_announcement() is not None)
 
 def notcar(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and CP.notCar
@@ -98,8 +98,7 @@ def and_(*fns):
 
 procs = [
   DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", always_run, enabled=False),
-  DaemonProcess("manage_relayd", "openpilot.system.asius.manage_relayd", "RelayPid", always_run),
-  DaemonProcess("manage_bluetoothd", "openpilot.system.asius.manage_bluetoothd", "BluetoothdPid", always_run, enabled=BLUETOOTH_AVAILABLE),
+  PythonProcess("programd", "openpilot.system.asius.programd", always_run, enabled=ASIUS_HARDWARE),
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], logging if ASIUS_HARDWARE else only_onroad,

@@ -1,7 +1,7 @@
 """Device-initiated navigation HTTP fallback through an authorized app.
 
 Only search and directions use this queue. MapboxTiles fetches tiles directly with a device proof.
-The RAM-backed database joins navd, relayd and bluetoothd without a new daemon.
+The RAM-backed database joins navd and programd without a new daemon.
 """
 import base64
 import hashlib
@@ -23,7 +23,7 @@ import requests
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.system.asius.identity import get_device_identity
-from openpilot.system.asius.relayd import sign_jwt
+from openpilot.system.asius.vamos import sign_jwt
 from openpilot.system.asius.service_hosts import api_origin
 
 PROXY_METHODS = {"claimNavigationRequest", "writeNavigationResponse", "releaseNavigationRequest"}
