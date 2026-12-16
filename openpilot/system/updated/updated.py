@@ -9,7 +9,6 @@ import signal
 import fcntl
 import time
 import threading
-import queue
 from collections import defaultdict
 from pathlib import Path
 
@@ -39,10 +38,8 @@ ROUTES_NO_CONNECTIVITY_MAX = 84
 HOURS_NO_CONNECTIVITY_PROMPT = 23
 ROUTES_NO_CONNECTIVITY_PROMPT = 80
 
-# Asius: updates are manual on all devices. The updater checks or downloads only
-# on request, and the launcher installs only after an install request (install.py).
+# Asius: updates are manual (system/updated/manual.py)
 MANUAL_UPDATES = True
-NO_INTERNET = "No internet connection. Connect the device to the internet and retry."
 
 
 class UserRequest:
@@ -54,43 +51,28 @@ class WaitTimeHelper:
   def __init__(self):
     self.ready_event = threading.Event()
     self.user_request = UserRequest.NONE
-    self.requests: queue.SimpleQueue[int] = queue.SimpleQueue()  # Asius: manual requests, served in order
     signal.signal(signal.SIGHUP, self.update_now)
     signal.signal(signal.SIGUSR1, self.check_now)
 
   def update_now(self, signum: int, frame) -> None:
     cloudlog.info("caught SIGHUP, attempting to downloading update")
     self.user_request = UserRequest.FETCH
-    self.requests.put(UserRequest.FETCH)
     self.ready_event.set()
 
   def check_now(self, signum: int, frame) -> None:
     cloudlog.info("caught SIGUSR1, checking for updates")
     self.user_request = UserRequest.CHECK
-    self.requests.put(UserRequest.CHECK)
     self.ready_event.set()
 
   def sleep(self, t: float) -> None:
     self.ready_event.wait(timeout=t)
 
-  def wait_for_request(self) -> int:
-    return self.requests.get()
-
 def write_time_to_param(params, param) -> None:
   t = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
   params.put(param, t, block=True)
 
-def run(cmd: list[str], cwd: str | None = None, timeout: float | None = None) -> str:
-  return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8', timeout=timeout)
-
-
-def network_unavailable(error: Exception) -> bool:
-  if isinstance(error, subprocess.TimeoutExpired):
-    return True
-  output = str(getattr(error, 'output', '') or error)
-  return re.search(r'could not resolve|temporary failure in name resolution|network is (?:unreachable|down)|' +
-                   r'no route to host|failed to connect|connection (?:refused|reset)|' +
-                   r'(?:connection|connect|read|request|operation) timed out', output, re.IGNORECASE) is not None
+def run(cmd: list[str], cwd: str | None = None) -> str:
+  return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8')
 
 
 def set_consistent_flag(consistent: bool) -> None:
@@ -369,21 +351,19 @@ class Updater:
         remaining = max(round(HOURS_NO_CONNECTIVITY_MAX - dt_uptime_onroad), 1)
         set_offroad_alert("Offroad_ConnectivityNeededPrompt", True, extra_text=f"{remaining} hour{'' if remaining == 1 else 's'}")
 
-  def check_for_update(self) -> bool:
+  def check_for_update(self) -> None:
     cloudlog.info("checking for updates")
 
     excluded_branches = ('release2', 'release2-staging')
 
-    # Asius: one bounded request. Returns False when there is no internet connection.
-    self._has_internet = False
-    setup_git_options(OVERLAY_MERGED)
     try:
-      output = run(["git", "ls-remote", "--heads", "origin"], OVERLAY_MERGED, timeout=30)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-      if network_unavailable(e):
-        return False
-      raise
-    self._has_internet = True
+      run(["git", "ls-remote", "origin", "HEAD"], OVERLAY_MERGED)
+      self._has_internet = True
+    except subprocess.CalledProcessError:
+      self._has_internet = False
+
+    setup_git_options(OVERLAY_MERGED)
+    output = run(["git", "ls-remote", "--heads"], OVERLAY_MERGED)
 
     self.branches.clear()
     for line in output.split('\n'):
@@ -400,7 +380,6 @@ class Updater:
       cloudlog.info(f"update available, {cur_branch} ({str(cur_commit)[:7]}) -> {new_branch} ({str(new_commit)[:7]})")
     else:
       cloudlog.info(f"up to date on {cur_branch} ({str(cur_commit)[:7]})")
-    return True
 
   def fetch_update(self) -> None:
     cloudlog.info("attempting git fetch inside staging overlay")
@@ -459,57 +438,6 @@ class Updater:
     cloudlog.info("finalize success!")
 
 
-def manual_update_loop(params: Params, updater: Updater, wait_helper: WaitTimeHelper) -> None:
-  # Asius: serve check and download requests one at a time. Nothing runs without a request.
-  # A finalized update stays valid when the updater restarts. The launcher installs it only
-  # after an install request, so it is not invalidated here.
-  update_failed_count = params.get("UpdateFailedCount") or 0
-
-  # set initial state, keep the last failure visible after an updater restart
-  params.put("UpdaterState", "idle", block=True)
-  updater.set_params(False, update_failed_count, params.get("LastUpdateException"))
-
-  while True:
-    request = wait_helper.wait_for_request()
-
-    exception = None
-    try:
-      if not system_time_valid():
-        raise RuntimeError("Waiting for device time synchronization. Connect to the internet or the app and retry.")
-
-      # check for update
-      params.put("UpdaterState", "checking...", block=True)
-      init_overlay()
-      if not updater.check_for_update():
-        exception = NO_INTERNET
-      else:
-        # download update
-        if request == UserRequest.FETCH and updater.update_available:
-          updater.fetch_update()
-          write_time_to_param(params, "UpdaterLastFetchTime")
-        update_failed_count = 0
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-      OVERLAY_INIT.unlink(missing_ok=True)
-      if network_unavailable(e):
-        updater._has_internet = False
-        exception = NO_INTERNET
-      else:
-        update_failed_count += 1
-        cloudlog.event("update process failed", cmd=e.cmd, output=e.output, returncode=getattr(e, "returncode", None))
-        exception = f"command failed: {e.cmd}\n{e.output}"
-    except Exception as e:
-      update_failed_count += 1
-      cloudlog.exception("manual update failed")
-      exception = str(e)
-      OVERLAY_INIT.unlink(missing_ok=True)
-
-    try:
-      params.put("UpdaterState", "idle", block=True)
-      updater.set_params(exception is None, update_failed_count, exception)
-    except Exception:
-      cloudlog.exception("uncaught updated exception while setting params, shouldn't happen")
-
-
 def main() -> None:
   # own process group, so manager also stops git gc's children
   os.setpgrp()
@@ -533,14 +461,13 @@ def main() -> None:
       t = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
       params.put("InstallDate", t, block=True)
 
+    if MANUAL_UPDATES:
+      from openpilot.system.updated.manual import manual_update_loop
+      return manual_update_loop(params)
+
     updater = Updater()
     update_failed_count = 0 # TODO: Load from param?
     wait_helper = WaitTimeHelper()
-
-    if MANUAL_UPDATES:
-      # Asius: serve requests only. The periodic loop below is upstream code and never runs.
-      manual_update_loop(params, updater, wait_helper)
-      return
 
     # invalidate old finalized update
     set_consistent_flag(False)
