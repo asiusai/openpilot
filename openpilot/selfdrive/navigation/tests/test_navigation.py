@@ -91,7 +91,7 @@ def mapbox_response(steps):
 
 def route_engine(sm, pm, values):
   params = MagicMock()
-  params.get.side_effect = lambda key, return_default=False: values.get(key, {'ApiEnabled': True, 'ApiHost': 'https://api.example'}.get(key))
+  params.get.side_effect = values.get
   params.remove.side_effect = lambda key: values.pop(key, None)
   store = MagicMock()
   store.position.return_value = None
