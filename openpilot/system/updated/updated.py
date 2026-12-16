@@ -121,15 +121,15 @@ def setup_git_options(cwd: str) -> None:
     run(["git", "config", option, value], cwd)
 
 
-# openpilot runs as the VamOS user program. VamOS mounts and removes the staging overlay for it
-# (VamOS docs/runtime.md, "Program helpers"). Every staging path belongs to the program.
-PROGRAM_OVERLAY = ["sudo", "-n", "/usr/bin/vamos-program-overlay"]
+# openpilot runs as the VamOS user stack. VamOS mounts and removes the staging overlay for it
+# (VamOS docs/runtime.md, "Stack helpers"). Every staging path belongs to the stack user.
+STACK_OVERLAY = ["sudo", "-n", "/usr/bin/vamos-stack-overlay"]
 
 
 def dismount_overlay() -> None:
   if os.path.ismount(OVERLAY_MERGED):
     cloudlog.info("unmounting existing overlay")
-    run([*PROGRAM_OVERLAY, "unmount"])
+    run([*STACK_OVERLAY, "unmount"])
 
 
 def init_overlay() -> None:
@@ -151,7 +151,7 @@ def init_overlay() -> None:
   set_consistent_flag(False)
   dismount_overlay()
   if os.path.isdir(OVERLAY_METADATA):
-    run([*PROGRAM_OVERLAY, "clean"])
+    run([*STACK_OVERLAY, "clean"])
   if os.path.isdir(STAGING_ROOT):
     shutil.rmtree(STAGING_ROOT)
 
@@ -174,7 +174,7 @@ def init_overlay() -> None:
   os.sync()
   if os.path.dirname(BASEDIR) != "/data" or STAGING_ROOT != "/data/safe_staging":
     raise RuntimeError("VamOS stages updates only for /data/<program> in /data/safe_staging")
-  run([*PROGRAM_OVERLAY, "mount", os.path.basename(BASEDIR)])
+  run([*STACK_OVERLAY, "mount", os.path.basename(BASEDIR)])
 
   git_diff = run(["git", "diff", "--submodule=diff"], OVERLAY_MERGED)
   params.put("GitDiff", git_diff, block=True)

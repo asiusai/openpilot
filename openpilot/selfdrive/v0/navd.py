@@ -13,7 +13,7 @@ from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.navd import REROUTE_DISTANCE, RouteEngine
 from openpilot.selfdrive.navigation.route import along_path, local_meters, nearest_segment
 from openpilot.system.asius.navigation import PreviewStore, RouteStore
-from openpilot.system.asius.navigation_proxy import request_json
+from openpilot.system.asius.http_proxy import request_json
 
 NAVIGATION_HZ = 5
 REROUTE_COUNTER_MIN = 3 * NAVIGATION_HZ
