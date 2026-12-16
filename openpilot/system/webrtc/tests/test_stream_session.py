@@ -8,7 +8,7 @@ from openpilot.cereal import messaging, log
 from teleoprtc.tracks import VIDEO_CLOCK_RATE
 
 from openpilot.system.webrtc.device.messaging import CerealOutgoingMessageProxy, CerealIncomingMessageProxy
-from openpilot.system.webrtc.webrtcd import ServerState, handle_get_stream
+from openpilot.system.webrtc.webrtcd import ServerState, handle_get_stream, on_shutdown
 from openpilot.system.webrtc.device.video import LiveStreamVideoStreamTrack, V4L2_BUF_FLAG_KEYFRAME
 
 
@@ -104,3 +104,35 @@ class TestStreamSession(OpenpilotTestCase):
     response = self.loop.run_until_complete(handle_get_stream(ServerState(), b"{}", "text/plain"))
 
     assert response == (415, b'{"error": "unsupported media type"}', "application/json; charset=utf-8")
+
+  def test_camera_live_answers_with_an_h264_video_track(self):
+    offer = "\r\n".join([
+      "v=0", "o=- 1 1 IN IP4 0.0.0.0", "s=-", "t=0 0", "a=group:BUNDLE 0 1", "a=msid-semantic:WMS *",
+      "m=video 9 UDP/TLS/RTP/SAVPF 97 99", "c=IN IP4 0.0.0.0", "a=recvonly", "a=mid:0", "a=rtcp-mux",
+      "a=rtpmap:97 VP8/90000", "a=rtpmap:99 H264/90000", "a=rtcp-fb:99 nack pli",
+      "a=fmtp:99 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+      "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx",
+      "a=fingerprint:sha-256 15:F3:F0:23:67:44:EE:2C:AA:8C:D9:50:95:26:42:7C:67:EA:1F:D2:92:C5:97:01:7B:2E:57:C9:A3:13:00:4A",
+      "a=setup:actpass",
+      "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "c=IN IP4 0.0.0.0", "a=mid:1", "a=sctp-port:5000",
+      "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx",
+      "a=fingerprint:sha-256 15:F3:F0:23:67:44:EE:2C:AA:8C:D9:50:95:26:42:7C:67:EA:1F:D2:92:C5:97:01:7B:2E:57:C9:A3:13:00:4A",
+      "a=setup:actpass", "",
+    ])
+    body = {"sdp": offer, "cameras": ["road"], "enabled": True, "in_car": True, "local_address": "127.0.0.1"}
+    state = ServerState()
+
+    async def run():
+      try:
+        return await handle_get_stream(state, json.dumps(body).encode(), "application/json")
+      finally:
+        await on_shutdown(state)
+
+    status, raw, _ = self.loop.run_until_complete(run())
+    answer = json.loads(raw)
+    assert status == 200 and set(answer) == {"sdp", "type"}
+    sections = answer["sdp"].split("\r\nm=")
+    video = next(section.splitlines() for section in sections if section.startswith("video "))
+    assert [line.split()[1] for line in video if line.startswith("a=rtpmap:")] == ["H264/90000"]
+    assert "a=sendonly" in video
+    assert any(section.startswith("application ") for section in sections)

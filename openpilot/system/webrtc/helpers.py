@@ -14,7 +14,6 @@ class StreamRequestBody:
   bridge_services_out: list[str] = field(default_factory=list)
   raw: bool = False  # bridge services as raw capnp bytes instead of JSON
   in_car: bool = False
-  private_live: str | None = None
   local_address: str | None = None  # the device hotspot address: answer there, without external ICE servers
 
 
