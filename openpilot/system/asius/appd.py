@@ -25,21 +25,20 @@ RECONNECT_S = 2.
 # Methods for apps with the read role (VamOS docs/vamosd.md, "Roles"): a car screen sees Live, recordings, and
 # settings and sets the navigation. It does not change settings or software and sends nothing into the car.
 READ_METHODS = frozenset({
-  "getMessage", "getParams", "getParamCatalog", "readParamValue", "getOnboarding",
+  "getMessage", "getParams", "getOnboarding",
   "prepareLive", "startStream", "startLocalVideo", "renewLocalVideo", "stopLocalVideo",
   "getRouteUploadProgress", "requestRouteUpload",
-  "getNavigationState", "getNavigationRoute", "getRecentNavDestinations", "searchNavigation",
-  "retrieveNavigationLocation", "previewNavigation", "setNavDestination", "clearNavDestination",
-  "claimNavigationRequest", "writeNavigationResponse", "releaseNavigationRequest",
+  "getNavigationRoute", "getRecentNavigationDestinations", "searchNavigation",
+  "retrieveNavigationLocation", "previewNavigation", "setNavigationDestination",
+  "claimHttpRequest", "sendHttpResponse",
 })
 
 
 def peer_methods(sender: str, role: str = "write") -> dict:
   from openpilot.system.asius.local_video import methods as local_video_methods
-  from openpilot.system.asius.navigation_proxy import NavigationRequests
-  return methods.dispatcher | local_video_methods(sender, role) | NavigationRequests().methods(sender) | {
+  from openpilot.system.asius.http_proxy import ProxyRequests
+  return methods.dispatcher | local_video_methods(sender, role) | ProxyRequests().methods(sender) | {
     "startStream": methods.stream_method(sender, role),
-    "writeParamValue": lambda **kwargs: methods.parameter_editor.write(sender, **kwargs),
   }
 
 

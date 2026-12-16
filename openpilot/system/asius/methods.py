@@ -18,13 +18,12 @@ from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.version import get_build_metadata, terms_version, training_version
-from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, integer, list_of, number, one_of, regex
+from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, integer, list_of, number, one_of, regex, struct
 from openpilot.system.webrtc.in_car import offroad_alerts
-from openpilot.system.asius.param_editor import ParameterEditor
 from openpilot.system.asius.onboarding import Onboarding, onboarding_content, onboarding_status
-from openpilot.system.asius.navigation import (getNavigationRoute, getNavigationState, getRecentNavDestinations,
-                                               previewNavigation, retrieveNavigationLocation, searchNavigation, setNavDestination)
-from openpilot.system.asius.navigation_proxy import NavigationRequests
+from openpilot.system.asius.navigation import (RouteStore, getNavigationRoute, getRecentNavigationDestinations,
+                                               previewNavigation, retrieveNavigationLocation, searchNavigation, setNavigationDestination)
+from openpilot.system.asius.http_proxy import ProxyRequests
 
 # Load car.capnp directly without importing opendbc.car (which pulls in numpy).
 _car_capnp = capnp.load(os.path.join(opendbc_import_path, "car.capnp"), imports=[opendbc_import_path])
@@ -64,7 +63,6 @@ LIVE_STATE_SERVICES = [
   "selfdriveState",
   "driverMonitoringState",
 ]
-parameter_editor = ParameterEditor(SAVE_PARAMS_BLOCKED_KEYS)
 LIVE_STATE_PARAM_KEYS = [
   "NavigationEnabled",
   "OpenpilotEnabledToggle",
@@ -86,7 +84,7 @@ LIVE_STATE_PARAM_KEYS = [
 
 
 dispatcher = Dispatcher()
-onboarding = Onboarding()
+_onboarding = Onboarding()
 NETWORK_ONLY_METHODS = {"startStream"}
 LIVE_STATE_FIELDS = {
   "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC", "gpuTempC", "memoryTempC",
@@ -128,24 +126,20 @@ def getMessage(service: str, timeout: int = 1000) -> dict:
     del sock
 
 
-def clearNavDestination() -> None:
-  Params().remove("NavDestination")
-
-
 dispatcher.add_method(getMessage, service=one_of(*messaging.SERVICE_LIST), timeout=integer(0, 10_000))
-dispatcher.add_method(setNavDestination, latitude=number(-90, 90), longitude=number(-180, 180), name=_string, address=_string,
-                      previewRevision=either(one_of(None), _string), routeIndex=either(one_of(None), integer(0, 2**31 - 1)))
+dispatcher.add_method(setNavigationDestination, destination=either(
+  one_of(None),
+  struct(
+    {"latitude": number(-90, 90), "longitude": number(-180, 180), "name": _string, "address": _string},
+    {"previewRevision": either(one_of(None), _string), "routeIndex": either(one_of(None), integer(0, 2**31 - 1))},
+  ),
+))
 dispatcher.add_method(getNavigationRoute, revision=_string, offset=integer(0, 2**31 - 1), preview=boolean)
 dispatcher.add_method(previewNavigation, latitude=number(-90, 90), longitude=number(-180, 180), name=_string, address=_string)
 dispatcher.add_method(searchNavigation, query=_string, session=_string, latitude=either(one_of(None), number(-90, 90)),
                       longitude=either(one_of(None), number(-180, 180)), language=_string)
 dispatcher.add_method(retrieveNavigationLocation, mapboxId=_string, session=_string)
-for method in (
-  getRecentNavDestinations,
-  getNavigationState,
-  clearNavDestination,
-):
-  dispatcher.add_method(method)
+dispatcher.add_method(getRecentNavigationDestinations)
 
 # These values already have dedicated read access. Their writes stay restricted.
 READ_PARAMS_BLOCKED_KEYS = SAVE_PARAMS_BLOCKED_KEYS - {
@@ -153,7 +147,7 @@ READ_PARAMS_BLOCKED_KEYS = SAVE_PARAMS_BLOCKED_KEYS - {
 }
 
 
-def _read_params(params: Params, names: list[str]) -> dict[str, Any]:
+def _read_params(params: Params, names: list[str], *, skip_errors: bool = False) -> dict[str, Any]:
   import datetime
 
   result: dict[str, Any] = {}
@@ -161,30 +155,29 @@ def _read_params(params: Params, names: list[str]) -> dict[str, Any]:
     params.check_key(name)
     if name in READ_PARAMS_BLOCKED_KEYS or params.get_type(name) == ParamKeyType.BYTES:
       continue
-    value = params.get(name)
+    try:
+      value = params.get(name)
+    except (TypeError, ValueError, OverflowError):
+      if skip_errors:
+        continue
+      raise
     result[name] = value.timestamp() if isinstance(value, datetime.datetime) else value
   return result
 
 
-@dispatcher.add_method(names=list_of(_string))
-def getParams(names: list[str]) -> dict[str, Any]:
+@dispatcher.add_method(names=either(one_of(None), list_of(_string)))
+def getParams(names: list[str] | None = None) -> dict[str, Any]:
+  store = Params()
+  if names is None:
+    keys = sorted(key.decode("utf-8") if isinstance(key, bytes) else key for key in store.all_keys())
+    return _read_params(store, keys, skip_errors=True)
   if len(names) > 256:
     raise ValueError("Expected a list of up to 256 parameter names")
-  return _read_params(Params(), names)
-
-
-@dispatcher.add_method(after=_string, limit=integer(1, 40))
-def getParamCatalog(after: str = '', limit: int = 24) -> dict:
-  return parameter_editor.catalog(after, limit)
-
-
-@dispatcher.add_method(name=_string, revision=_string, offset=integer(0, 2**31 - 1))
-def readParamValue(name: str, revision: str, offset: int = 0) -> dict:
-  return parameter_editor.read(name, revision, offset)
+  return _read_params(store, names)
 
 
 @dispatcher.add_method(params=dict_of(_string, _json_value))
-def saveParams(params: dict[str, str | bool | int | float | dict | list | None]) -> None:
+def setParams(params: dict[str, str | bool | int | float | dict | list | None]) -> None:
   """Write all given params or fail before the first write. null removes a param."""
   store = Params()
   blocked = sorted(key for key in params if key in SAVE_PARAMS_BLOCKED_KEYS)
@@ -399,18 +392,25 @@ def _saved_calibration(params: Params) -> dict[str, Any] | None:
     return None
 
 
+_car_identity_cache: tuple[bytes, dict[str, str] | None] | None = None
+
+
 def _car_identity(params: Params) -> dict[str, str] | None:
+  global _car_identity_cache
   # Home shows the car brand logo. Read the last car the device identified, also while parked.
   raw = params.get("CarParamsPersistent")
   if not raw or len(raw) > 65536:
+    _car_identity_cache = None
     return None
+  if _car_identity_cache is not None and _car_identity_cache[0] == raw:
+    return _car_identity_cache[1]
   try:
     with _car_capnp.CarParams.from_bytes(raw) as cp:
-      if cp.notCar:
-        return None
-      return {"brand": str(cp.brand), "fingerprint": str(cp.carFingerprint)}
+      result = None if cp.notCar else {"brand": str(cp.brand), "fingerprint": str(cp.carFingerprint)}
   except (KjException, ValueError):
-    return None
+    result = None
+  _car_identity_cache = (raw, result)
+  return result
 
 
 def _live_version() -> dict[str, str]:
@@ -452,13 +452,13 @@ class LiveStateSampler:
     if self.snapshot is None or now - self.updated_at >= 1:
       self.snapshot = _live_state_snapshot(self.sm, self.params)
       self.updated_at = now
-    navigation = getNavigationState()
+    navigation = RouteStore(self.params).state()
     services = _live_services(self.sm)
     if navigation.get("status") != "ready" or self.sm.logMonoTime["navInstruction"] / 1e9 < navigation.get("publishedAt", 0):
       services.pop("navInstruction", None)
     return {**self.snapshot, "services": services, "sampledAt": now,
             "params": {**self.snapshot["params"], "NavDestination": navigation.get("destination")},
-            "navigation": navigation, "navigationRequests": NavigationRequests(self.params).pending()}
+            "navigation": navigation, "httpRequests": ProxyRequests(self.params).pending()}
 
 
 @dispatcher.add_method(storage=_string, terms=either(one_of(None), _string))
@@ -473,16 +473,22 @@ def getOnboarding() -> dict:
   return onboarding_content()
 
 
-@dispatcher.add_method(version=_string)
-def acceptTerms(version: str) -> dict:
-  return onboarding.accept(version)
-
-
-@dispatcher.add_method(version=_string, recordFront=boolean)
-def completeTraining(version: str, recordFront: bool) -> dict:
-  return onboarding.complete(version, recordFront)
-
-
-@dispatcher.add_method
-def resetOnboarding() -> dict:
-  return onboarding.reset()
+@dispatcher.add_method(onboarding=either(
+  one_of(None),
+  struct({}, {"termsVersion": _string, "trainingVersion": _string, "recordFront": boolean}),
+))
+def setOnboarding(onboarding: dict | None = None) -> dict:
+  if onboarding is None:
+    return _onboarding.reset()
+  terms = onboarding.get("termsVersion")
+  training = onboarding.get("trainingVersion")
+  if terms is None and training is None:
+    raise ValueError("Provide termsVersion or trainingVersion")
+  status = None
+  if terms is not None:
+    status = _onboarding.accept(terms)
+  if training is not None:
+    if "recordFront" not in onboarding or not isinstance(onboarding["recordFront"], bool):
+      raise ValueError("recordFront is required with trainingVersion")
+    status = _onboarding.complete(training, onboarding["recordFront"])
+  return status
