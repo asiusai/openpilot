@@ -76,13 +76,12 @@ class Onboarding:
       self.params.put("HasAcceptedTerms", version, block=True)
       return onboarding_status(self.params)
 
-  def complete(self, version: str, record_front: bool, share_data: bool):
+  def complete(self, version: str, record_front: bool):
     with self.lock:
       self.parked()
       if version != training_version or not onboarding_status(self.params)["termsAccepted"]:
         raise ValueError("Setup changed; reload terms and training")
       self.params.put_bool("RecordFront", record_front, block=True)
-      self.params.put_bool("ShareDrivingData", share_data, block=True)
       self.params.put("CompletedTrainingVersion", version, block=True)
       return onboarding_status(self.params)
 

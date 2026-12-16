@@ -22,10 +22,23 @@ STATE_INTERVAL_S = 0.2
 RECONNECT_S = 2.
 
 
-def peer_methods(sender: str) -> dict:
+# Methods for apps with the read role (VamOS docs/agent.md, "Roles"): a car screen sees Live, recordings, and
+# settings and sets the navigation. It does not change settings or software and sends nothing into the car.
+READ_METHODS = frozenset({
+  "getVersion", "getMessage", "getParams", "getParamCatalog", "readParamValue", "getOnboarding",
+  "prepareLive", "startStream", "startLocalVideo", "renewLocalVideo", "stopLocalVideo", "startLocalStream",
+  "getRouteUploadProgress", "requestRouteUpload",
+  "getNavigationState", "getNavigationRoute", "getNavigationPreview", "getRecentNavDestinations", "searchNavigation",
+  "retrieveNavigationLocation", "previewNavigation", "setNavDestination", "clearNavDestination",
+  "claimNavigationRequest", "writeNavigationResponse", "releaseNavigationRequest",
+})
+
+
+def peer_methods(sender: str, role: str = "write") -> dict:
   from openpilot.system.asius.local_video import methods as local_video_methods
   from openpilot.system.asius.navigation_proxy import NavigationRequests
-  return methods.dispatcher | local_video_methods(sender) | NavigationRequests().methods(sender) | {
+  return methods.dispatcher | local_video_methods(sender, role) | NavigationRequests().methods(sender) | {
+    "startStream": methods.stream_method(role),
     "writeParamValue": lambda **kwargs: methods.parameter_editor.write(sender, **kwargs),
   }
 
@@ -61,7 +74,8 @@ class AgentConnection:
 def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor) -> None:
   def run(message: dict) -> None:
     body = {"jsonrpc": "2.0", "id": message.get("id"), "method": message.get("method"), "params": message.get("params") or {}}
-    reply = json.loads(handle(body, peer_methods(str(message.get("sender", "")))))
+    role = "write" if message.get("role") == "write" else "read"
+    reply = json.loads(handle(body, peer_methods(str(message.get("sender", "")), role)))
     result = {"type": "result", "id": message.get("id")}
     result.update({"error": reply["error"]} if "error" in reply else {"result": reply.get("result")})
     try:
@@ -94,7 +108,8 @@ def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor) -> None:
 def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params, pool: ThreadPoolExecutor) -> None:
   connection = AgentConnection(sock)
   version = get_build_metadata().openpilot.version
-  connection.send({"type": "hello", "protocol": PROTOCOL, "name": "openpilot", "version": version, "methods": method_names()})
+  connection.send({"type": "hello", "protocol": PROTOCOL, "name": "openpilot", "version": version, "methods": method_names(),
+                   "readMethods": sorted(READ_METHODS)})
   # soundd owns the speaker while openpilot runs, so it speaks pairing itself.
   connection.send({"type": "subscribe", "events": ["pairing-speech"]})
   reader = threading.Thread(target=serve_calls, args=(connection, pool), daemon=True, name="programd-calls")

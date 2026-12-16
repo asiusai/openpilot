@@ -154,7 +154,6 @@ class StorageApiClient:
     self.keys = keys
     self.owner = keys.identity
     self.session = requests.Session()
-    self._config: dict[str, Any] | None = None
 
   def request(self, method: str, path: str, body: Any = None) -> requests.Response:
     encoded = b"" if body is None else canonical(body)
@@ -170,14 +169,6 @@ class StorageApiClient:
 
   def get_access(self) -> dict[str, Any]:
     return self.request("GET", f"/v1/{self.owner}/access").json()
-
-  def get_config(self) -> dict[str, Any]:
-    if self._config is None:
-      response = self.session.get(f"{self.base_url}/v1/config", timeout=10, allow_redirects=False)
-      if not response.ok:
-        raise StorageError(response)
-      self._config = response.json()
-    return self._config
 
   def register_upload(self, path: str, *, content_type: str, content_length: int, plaintext_length: int,
                       checksum: str, source_checksum: str | None = None, encryption: bool = True) -> dict[str, Any]:
