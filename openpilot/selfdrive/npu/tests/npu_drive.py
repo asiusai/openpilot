@@ -153,7 +153,7 @@ def main():
   signal.signal(signal.SIGINT, signal.default_int_handler)       # a background job ignores it, and so would the daemons
   rng, end, drives, failed, kills = random.Random(args.seed), time.monotonic() + 60 * args.minutes, 0, 0, 0
   Params().put_bool('BigModel', not args.small)
-  HARDWARE.set_power_save(False)          # as hardwared onroad: the GPU and CPU settings of a drive
+  HARDWARE.set_power_save(False)          # as hardwared onroad: the CPU settings of a drive
   set_cpus(True)
   drive, hexagond = Drive(camera_images(args.segment)), start('hexagond')
   try:
