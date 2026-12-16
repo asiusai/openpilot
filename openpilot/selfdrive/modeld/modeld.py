@@ -38,7 +38,7 @@ from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, road_edge_clearance
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, get_accel_from_plan_horizon, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -488,9 +488,11 @@ def main(demo=False):
       if run_count % 20 == 1:
         nav_desires_enabled = params.get_bool("NavDesiresEnabled")
       nav_instruction = sm['navInstruction'] if (sm.valid['navInstruction'] and sm.alive['navInstruction']) else None
+      edge_clear = road_edge_clearance(modelv2_send.modelV2)
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob,
                 turn_prob, turn_pred, plan_speedup, keep_pred,
-                nav_instruction=nav_instruction, nav_desires_enabled=nav_desires_enabled)
+                nav_instruction=nav_instruction, nav_desires_enabled=nav_desires_enabled,
+                road_edge_clear=edge_clear)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       modelv2_send.modelV2.meta.turnDirection = DH.turn_direction

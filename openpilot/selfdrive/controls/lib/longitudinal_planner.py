@@ -121,10 +121,18 @@ class LongitudinalPlanner:
 
     nav_valid = (self.nav_desires_enabled and hasattr(sm, 'valid') and hasattr(sm, 'alive') and
                  sm.valid.get('navInstruction', False) and sm.alive.get('navInstruction', False))
-    nav_dist = float(sm['navInstruction'].maneuverDistance) if nav_valid else 0.0
-    nav_speed = float(sm['navInstruction'].maneuverSpeed) if nav_valid else 0.0
+    nav_msg = sm['navInstruction'] if nav_valid else None
+    nav_dist = float(nav_msg.maneuverDistance) if nav_msg is not None else 0.0
+    nav_speed = float(nav_msg.maneuverSpeed) if nav_msg is not None else 0.0
+    nav_dist2 = float(getattr(nav_msg, 'secondManeuverDistance', 0.0)) if nav_msg is not None else 0.0
+    nav_speed2 = float(getattr(nav_msg, 'secondManeuverSpeed', 0.0)) if nav_msg is not None else 0.0
+    steer_deg = float(sm['carState'].steeringAngleDeg)
+    curvature = float(sm['controlsState'].curvature) if (hasattr(sm, 'services') or 'controlsState' in sm) else 0.0
+    measured_lat_accel = (v_ego ** 2) * abs(curvature)
     a_nav, self.nav_slowing, self.nav_target_speed = self.nav_turn_speed.update(
-      v_ego, min(self.a_cruise, output_a_target_e2e), nav_valid, nav_dist, nav_speed)
+      v_ego, min(self.a_cruise, output_a_target_e2e), nav_valid, nav_dist, nav_speed,
+      second_distance=nav_dist2, second_speed=nav_speed2,
+      steering_angle_deg=steer_deg, measured_lat_accel=measured_lat_accel)
 
     slowing_offset = -max(self.curve_speed.correction, 1.0 if self.nav_slowing else 0.0)
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, slowing_offset)

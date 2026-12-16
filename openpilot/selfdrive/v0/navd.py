@@ -41,6 +41,7 @@ class AsiusRouteEngine(RouteEngine):
       gps = self.sm[source]
       self.last_position = (gps.longitude, gps.latitude)
       self.last_speed = getattr(gps, "speed", 0.)
+      self.last_accuracy = float(getattr(gps, "horizontalAccuracy", 0.0) or 0.0)
       self.last_bearing = gps.bearingDeg if self.last_speed >= 1 and getattr(gps, "bearingAccuracyDeg", 0.) <= 45 else None
       if time.monotonic() - self.last_position_save >= 5:
         self.last_position_save = time.monotonic()

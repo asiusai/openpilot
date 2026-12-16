@@ -119,11 +119,17 @@ class TestNavDesires(unittest.TestCase):
               nav_instruction=make_nav(maneuverDistance=17.5), nav_desires_enabled=True)
     self.assertEqual(dh.desire, log.Desire.turnRight)
 
-    # Capped at 2 pulses per maneuverId
+    # Multi-car red-light turn queue: 2nd full stop + pull-away fires 3rd pulse, then capped at 3
     for _ in range(120):
       dh.update(make_cs(vEgo=0.0), True, 0.0, turn_prob=0.0, nav_instruction=make_nav(maneuverDistance=15.0), nav_desires_enabled=True)
     dh.update(make_cs(vEgo=0.6, aEgo=0.5), True, 0.0, turn_prob=0.0, plan_speedup=1.2,
               nav_instruction=make_nav(maneuverDistance=14.0), nav_desires_enabled=True)
+    self.assertEqual(dh.desire, log.Desire.turnRight)
+
+    for _ in range(120):
+      dh.update(make_cs(vEgo=0.0), True, 0.0, turn_prob=0.0, nav_instruction=make_nav(maneuverDistance=10.0), nav_desires_enabled=True)
+    dh.update(make_cs(vEgo=0.6, aEgo=0.5), True, 0.0, turn_prob=0.0, plan_speedup=1.2,
+              nav_instruction=make_nav(maneuverDistance=9.5), nav_desires_enabled=True)
     self.assertEqual(dh.desire, log.Desire.none)
 
   def test_blinker_and_steering_override_nav(self):
@@ -334,6 +340,114 @@ class TestNavDesires(unittest.TestCase):
     self.assertEqual(len(msgs), 1)
     self.assertEqual(msgs[0].src, CANBUS.vehicle)
     self.assertEqual(msgs[0].dat[6] >> 4, 11)
+
+  def test_blinker_taint_latch_blocks_highway_and_hazard_turns(self):
+    # iqpilot: blinker activated above 40 mph or during hazards never converts into a turn on slowdown
+    dh = DesireHelper()
+    for _ in range(15):
+      dh.update(make_cs(vEgo=20.0, leftBlinker=True), True, 0.0)
+    # Slow below 20 mph while still holding that same left blinker -> must NOT arm a turn
+    for _ in range(15):
+      dh.update(make_cs(vEgo=6.0, leftBlinker=True), True, 0.0, turn_pred=(0.9, 0.0))
+      self.assertEqual(dh.turn_armed, log.LaneChangeDirection.none)
+      self.assertEqual(dh.desire, log.Desire.none)
+
+    # Hazards transitioning to single blinker must also not arm a turn
+    dh.update(make_cs(vEgo=5.0, leftBlinker=True, rightBlinker=True), True, 0.0)
+    dh.update(make_cs(vEgo=5.0, leftBlinker=False, rightBlinker=True), True, 0.0, turn_pred=(0.0, 0.9))
+    self.assertEqual(dh.turn_armed, log.LaneChangeDirection.none)
+
+    # Releasing both blinkers cleanly and signaling fresh below 40 mph arms normally
+    for _ in range(25):
+      dh.update(make_cs(vEgo=5.0), True, 0.0)
+    dh.update(make_cs(vEgo=5.0, rightBlinker=True), True, 0.0)
+    self.assertEqual(dh.turn_armed, log.LaneChangeDirection.right)
+
+  def test_approaching_nav_turn_suppresses_same_side_pre_lane_change(self):
+    # StarPilot: driver signaling right at 25 mph approaching a nav right turn arms the turn, not preLaneChange
+    dh = DesireHelper()
+    for _ in range(15):
+      dh.update(make_cs(vEgo=11.5), True, 0.0, nav_instruction=make_nav(maneuverDistance=150.0), nav_desires_enabled=True)
+    nav = make_nav(maneuverDistance=60.0)
+    dh.update(make_cs(vEgo=11.5, rightBlinker=True), True, 0.0, nav_instruction=nav, nav_desires_enabled=True)
+    self.assertEqual(dh.lane_change_state, log.LaneChangeState.off)
+    self.assertEqual(dh.turn_armed, log.LaneChangeDirection.right)
+
+    # Signaling the OPPOSITE side still allows normal preLaneChange
+    dh.update(make_cs(vEgo=11.5), True, 0.0, nav_instruction=nav, nav_desires_enabled=True)
+    dh.update(make_cs(vEgo=11.5, leftBlinker=True), True, 0.0, nav_instruction=nav, nav_desires_enabled=True)
+    self.assertEqual(dh.lane_change_state, log.LaneChangeState.preLaneChange)
+
+  def test_road_edge_and_bsm_guard_nav_keep_and_gps_accuracy(self):
+    from openpilot.selfdrive.controls.lib.desire_helper import road_edge_clearance
+
+    # Tight right guardrail (1.0 m from ego right line) with no adjacent lane blocks right keep
+    xs = list(np.linspace(0.0, 60.0, 33))
+    model_tight = SimpleNamespace(
+      laneLines=[
+        SimpleNamespace(x=xs, y=[-5.0] * 33),
+        SimpleNamespace(x=xs, y=[-1.8] * 33),
+        SimpleNamespace(x=xs, y=[1.8] * 33),
+        SimpleNamespace(x=xs, y=[5.0] * 33),
+      ],
+      laneLineProbs=[0.8, 0.9, 0.9, 0.05],
+      roadEdges=[
+        SimpleNamespace(x=xs, y=[-6.0] * 33),
+        SimpleNamespace(x=xs, y=[2.8] * 33),  # 1.0 m from right lane line
+      ],
+      roadEdgeStds=[0.4, 0.4],
+    )
+    self.assertEqual(road_edge_clearance(model_tight), (True, False))
+
+    dh = DesireHelper()
+    fork = make_nav(maneuverId=7, maneuverType='off ramp', maneuverModifier='slight right',
+                    maneuverAngle=25.0, maneuverDistance=60.0)
+    for _ in range(15):
+      dh.update(make_cs(vEgo=15.0), True, 0.0, nav_instruction=make_nav(maneuverId=7, maneuverDistance=200.0),
+                nav_desires_enabled=True)
+    # Blocked by tight road edge at 60 m
+    dh.update(make_cs(vEgo=15.0), True, 0.0, nav_instruction=fork, nav_desires_enabled=True, road_edge_clear=(True, False))
+    self.assertEqual(dh.desire, log.Desire.none)
+    # Blocked by right blindspot when edge opens
+    dh.update(make_cs(vEgo=15.0, rightBlindspot=True), True, 0.0, nav_instruction=fork,
+              nav_desires_enabled=True, road_edge_clear=(True, True))
+    self.assertEqual(dh.desire, log.Desire.none)
+    # Fires once edge opens and blindspot clears
+    dh.update(make_cs(vEgo=15.0), True, 0.0, nav_instruction=fork, nav_desires_enabled=True, road_edge_clear=(True, True))
+    self.assertEqual(dh.desire, log.Desire.keepRight)
+
+    # Poor GPS accuracy (> 25 m) blocks blind turn firing without vision confirmation
+    dh2 = DesireHelper()
+    bad_gps_turn = make_nav(maneuverId=8, maneuverDistance=25.0, gpsAccuracy=40.0)
+    for _ in range(15):
+      dh2.update(make_cs(vEgo=8.0), True, 0.0, nav_instruction=make_nav(maneuverId=8, maneuverDistance=120.0),
+                 nav_desires_enabled=True)
+    dh2.update(make_cs(vEgo=8.0), True, 0.0, turn_pred=(0.0, 0.1), nav_instruction=bad_gps_turn, nav_desires_enabled=True)
+    self.assertEqual(dh2.desire, log.Desire.none)
+    dh2.update(make_cs(vEgo=8.0), True, 0.0, turn_pred=(0.0, 0.7), nav_instruction=bad_gps_turn, nav_desires_enabled=True)
+    self.assertEqual(dh2.desire, log.Desire.turnRight)
+
+  def test_nav_turn_speed_chained_lookahead_and_apex_hold(self):
+    # iqpilot 2nd maneuver lookahead: fast off-ramp at 40 m (14 m/s) + sharp turn at 70 m (5 m/s) slows early
+    ctrl = NavTurnSpeedController(dt=0.05)
+    a_single, _, _ = NavTurnSpeedController(dt=0.05).update(14.0, 0.2, True, 40.0, 14.0)
+    a_chain, slowing, v_tgt = ctrl.update(14.0, 0.2, True, 40.0, 14.0, second_distance=70.0, second_speed=5.0)
+    self.assertIsNone(a_single)
+    self.assertIsNotNone(a_chain)
+    self.assertTrue(slowing)
+    self.assertAlmostEqual(v_tgt, 5.0)
+
+    # sunnypilot/StarPilot mid-turn apex hold: after navd steps past corner, wheel turned 60 deg holds accel cap
+    for _ in range(20):
+      ctrl.update(6.5, 0.8, True, 5.0, 5.5)
+    a_apex, _, _ = ctrl.update(6.0, 1.0, True, 200.0, 0.0, steering_angle_deg=60.0, measured_lat_accel=2.2)
+    self.assertIsNotNone(a_apex)
+    assert a_apex is not None
+    self.assertLess(a_apex, 0.4)
+    # Once steering unwinds and lat accel drops, releases smoothly
+    for _ in range(30):
+      a_rel, _, _ = ctrl.update(6.0, 1.0, True, 200.0, 0.0, steering_angle_deg=5.0, measured_lat_accel=0.2)
+    self.assertIsNone(a_rel)
 
 
 if __name__ == '__main__':

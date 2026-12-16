@@ -2480,6 +2480,9 @@ struct NavInstruction {
   maneuverSpeed @15 :Float32;   # recommended turn entry speed in m/s (0 when no slowdown)
   maneuverExit @16 :UInt8;      # roundabout exit index (0 if not a roundabout)
   clearToManeuver @17 :Bool;    # true when no enterable turn-side side street lies before the maneuver
+  secondManeuverDistance @18 :Float32;  # m, cumulative distance to 2nd upcoming maneuver (0 if none)
+  secondManeuverSpeed @19 :Float32;     # m/s, recommended entry speed for 2nd upcoming maneuver (0 if none)
+  gpsAccuracy @20 :Float32;             # m, horizontal GPS accuracy (0 when unknown)
 
   struct Lane {
     directions @0 :List(Direction);

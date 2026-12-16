@@ -24,6 +24,7 @@ RECOMPUTE_HOLD = 10  # updates (seconds) between route requests
 INTERVENING_MIN_AHEAD = 4.0  # m past ego to still count as ahead
 INTERVENING_TARGET_MARGIN = 12.0  # m before target maneuver node
 LANE_LOOKAHEAD_M = 300.0
+SECOND_MANEUVER_LOOKAHEAD_M = 240.0
 MAX_UPCOMING_MANEUVERS = 5
 
 LANE_DIRECTION_MAP = {
@@ -180,6 +181,7 @@ class RouteEngine:
 
     self.last_position = None  # (longitude, latitude)
     self.last_bearing = None
+    self.last_accuracy = 0.0
 
     self.nav_destination = None
     self.step_idx = None
@@ -204,6 +206,7 @@ class RouteEngine:
     if source is not None:
       gps = self.sm[source]
       self.last_position, self.last_bearing = (gps.longitude, gps.latitude), gps.bearingDeg
+      self.last_accuracy = float(getattr(gps, "horizontalAccuracy", 0.0) or 0.0)
     route = self.route
     try:
       self.recompute_route(gps_ok=source is not None)
@@ -350,6 +353,21 @@ class RouteEngine:
     instruction.maneuverExit = exit_num
     turn_side = 1 if 'right' in instruction.maneuverModifier else (-1 if 'left' in instruction.maneuverModifier else 0)
     instruction.clearToManeuver = is_clear_to_maneuver(step, step_geom, step_length, along_geometry, turn_side)
+    if self.last_accuracy > 0.0:
+      instruction.gpsAccuracy = float(self.last_accuracy)
+
+    # 2nd upcoming maneuver lookahead for chained turns / short off-ramp -> turn sequences
+    if next_step is not None and next_geom is not None and self.step_idx + 2 < len(self.route):
+      next_len = self.step_lengths[self.step_idx + 1] if self.step_lengths[self.step_idx + 1] > 0.0 else float(next_step['distance'])
+      d2 = distance_to_maneuver_along_geometry + next_len
+      if 0.0 < d2 <= SECOND_MANEUVER_LOOKAHEAD_M:
+        step2 = self.route[self.step_idx + 2]
+        geom2 = self.route_geometry[self.step_idx + 2]
+        man2 = step2.get('maneuver') or {}
+        _, v_turn2, _ = compute_maneuver_geometry(next_geom, geom2, step2, man2.get('type') or '', man2.get('modifier') or '')
+        if v_turn2 > 0.5:
+          instruction.secondManeuverDistance = float(d2)
+          instruction.secondManeuverSpeed = float(v_turn2)
 
     fill_lanes(instruction, upcoming_lanes(step, step_geom, along_geometry))
     speed_limit = self._current_speed_limit()
