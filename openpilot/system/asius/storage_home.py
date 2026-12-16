@@ -22,10 +22,10 @@ def publish(params: Params) -> None:
     api, storage = api_origin(), params.get('StorageHost', return_default=True)
     if _published == (api, storage):
       return
-    from openpilot.system.asius.identity import get_device_identity
-    from openpilot.system.asius.vamos import sign_jwt
-    device = get_device_identity()
-    token = sign_jwt({'type': 'storage-home', 'aud': 'asius-services', 'device': device, 'storage': storage}, expiry_seconds=300)
+    from openpilot.system.asius.vamos import device_keys
+    keys = device_keys()
+    device = keys.identity
+    token = keys.sign_token('storage-home', {'storage': storage})
     response = requests.put(f'{api}/v1/devices/{device}/storage', headers={'Authorization': f'Bearer {token}'}, timeout=10, allow_redirects=False)
     if response.status_code != 200:
       cloudlog.event('storage_home.publish_failed', status=response.status_code)

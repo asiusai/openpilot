@@ -5,7 +5,6 @@ The VamOS agent owns the app connection (relay and Bluetooth), pairing, and devi
 from __future__ import annotations
 
 import json
-import os
 import socket
 import threading
 import time
@@ -16,9 +15,9 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.version import get_build_metadata
 from openpilot.system.asius import methods
+from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL
 from openpilot.system.athena.rpc import handle
 
-AGENT_SOCKET = os.environ.get("VAMOS_AGENT_SOCKET", "/run/vamos/agent/agent.sock")
 STATE_INTERVAL_S = 0.2
 RECONNECT_S = 2.
 
@@ -84,6 +83,8 @@ def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor) -> None:
         message = json.loads(line)
         if message.get("type") == "call":
           pool.submit(run, message)
+        elif message.get("type") == "error":
+          cloudlog.error(f"programd: the agent refused the connection: {message.get('error')}")
   except (OSError, ValueError):
     cloudlog.exception("programd.read_failed")
   finally:
@@ -93,7 +94,7 @@ def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor) -> None:
 def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params, pool: ThreadPoolExecutor) -> None:
   connection = AgentConnection(sock)
   version = get_build_metadata().openpilot.version
-  connection.send({"type": "hello", "name": "openpilot", "version": version, "methods": method_names()})
+  connection.send({"type": "hello", "protocol": PROTOCOL, "name": "openpilot", "version": version, "methods": method_names()})
   # soundd owns the speaker while openpilot runs, so it speaks pairing itself.
   connection.send({"type": "subscribe", "events": ["pairing-speech"]})
   reader = threading.Thread(target=serve_calls, args=(connection, pool), daemon=True, name="programd-calls")

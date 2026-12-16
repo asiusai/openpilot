@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from openpilot.system.asius.session import b64 as b64url, canonical
+from openpilot.system.asius.session import b64 as b64url
 
 
 class InvalidRecordingError(ValueError):
@@ -550,15 +550,15 @@ INDEX_BYTES = 65536
 INDEX_UUID = b"ASIUS-INDEX-V001"
 
 
-def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path: str, key_id: str | None, private_key) -> tuple[bytes, dict[str, Any]]:
+def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path: str, key_id: str | None, keys) -> tuple[bytes, dict[str, Any]]:
   import json
   if (media["alg"] == "none") != (key_id is None):
     raise ValueError("MP4 index key ID does not match its encryption")
   indexed = media | {"owner": owner, "path": path, **({"keyId": key_id} if key_id is not None else {}),
-                     "signingKey": b64url(private_key.public_key().public_bytes_raw()),
+                     "signingKey": keys.signing_key,
                      "encryptedLength": payload_length + INDEX_BYTES,
                      "fragments": [fragment | {"offset": fragment["offset"] + INDEX_BYTES} for fragment in media["fragments"]]}
-  indexed["signature"] = b64url(private_key.sign(canonical(indexed)))
+  indexed["signature"] = keys.sign_storage("storage-index", indexed)
   encoded = json.dumps(indexed, separators=(",", ":")).encode()
   if len(encoded) > INDEX_BYTES - 28:
     raise ValueError("MP4 index exceeds reserved space")
@@ -566,19 +566,19 @@ def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path
   return box.ljust(INDEX_BYTES, b"\0"), indexed
 
 
-def embed_index(filename: str, media: dict[str, Any], owner: str, path: str, key_id: str | None, private_key) -> dict[str, Any]:
+def embed_index(filename: str, media: dict[str, Any], owner: str, path: str, key_id: str | None, keys) -> dict[str, Any]:
   """Sign the seek index. Plain recordings (alg none) have no key ID."""
   payload = Path(filename).read_bytes()
-  header, indexed = _make_index_box(len(payload), media, owner, path, key_id, private_key)
+  header, indexed = _make_index_box(len(payload), media, owner, path, key_id, keys)
   Path(filename).write_bytes(header + payload)
   return indexed
 
 
 def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None,
-                        owner: str, path: str, key_id: str | None, private_key) -> tuple[dict[str, Any], str, str, int]:
+                        owner: str, path: str, key_id: str | None, keys) -> tuple[dict[str, Any], str, str, int]:
   """Package, sign, hash, and write an indexed MP4 in one pass without re-reading the file."""
   output, media, source_checksum = _build_mp4(source, cenc)
-  header, indexed = _make_index_box(len(output), media, owner, path, key_id, private_key)
+  header, indexed = _make_index_box(len(output), media, owner, path, key_id, keys)
   digest = hashlib.sha256()
   digest.update(header)
   digest.update(output)
