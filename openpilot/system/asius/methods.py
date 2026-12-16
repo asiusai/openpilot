@@ -22,7 +22,7 @@ from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, in
 from openpilot.system.webrtc.in_car import offroad_alerts
 from openpilot.system.asius.param_editor import ParameterEditor
 from openpilot.system.asius.onboarding import Onboarding, onboarding_content, onboarding_status
-from openpilot.system.asius.navigation import (getNavigationPreview, getNavigationRoute, getNavigationState, getRecentNavDestinations,
+from openpilot.system.asius.navigation import (getNavigationRoute, getNavigationState, getRecentNavDestinations,
                                                previewNavigation, retrieveNavigationLocation, searchNavigation, setNavDestination)
 from openpilot.system.asius.navigation_proxy import NavigationRequests
 
@@ -135,9 +135,8 @@ def clearNavDestination() -> None:
 dispatcher.add_method(getMessage, service=one_of(*messaging.SERVICE_LIST), timeout=integer(0, 10_000))
 dispatcher.add_method(setNavDestination, latitude=number(-90, 90), longitude=number(-180, 180), name=_string, address=_string,
                       previewRevision=either(one_of(None), _string), routeIndex=either(one_of(None), integer(0, 2**31 - 1)))
-dispatcher.add_method(getNavigationRoute, revision=_string, offset=integer(0, 2**31 - 1))
+dispatcher.add_method(getNavigationRoute, revision=_string, offset=integer(0, 2**31 - 1), preview=boolean)
 dispatcher.add_method(previewNavigation, latitude=number(-90, 90), longitude=number(-180, 180), name=_string, address=_string)
-dispatcher.add_method(getNavigationPreview, revision=_string, offset=integer(0, 2**31 - 1))
 dispatcher.add_method(searchNavigation, query=_string, session=_string, latitude=either(one_of(None), number(-90, 90)),
                       longitude=either(one_of(None), number(-180, 180)), language=_string)
 dispatcher.add_method(retrieveNavigationLocation, mapboxId=_string, session=_string)
@@ -147,21 +146,6 @@ for method in (
   clearNavDestination,
 ):
   dispatcher.add_method(method)
-
-@dispatcher.add_method
-def getVersion() -> dict[str, str]:
-  build_metadata = get_build_metadata()
-  return {
-    "version": build_metadata.openpilot.version,
-    "remote": build_metadata.openpilot.git_normalized_origin,
-    "branch": build_metadata.channel,
-    "commit": build_metadata.openpilot.git_commit,
-    "commitDate": build_metadata.openpilot.git_commit_date.strip("'").split()[0],
-    "fork": FORK,
-    "termsVersion": terms_version,
-    "trainingVersion": training_version,
-  }
-
 
 # These values already have dedicated read access. Their writes stay restricted.
 READ_PARAMS_BLOCKED_KEYS = SAVE_PARAMS_BLOCKED_KEYS - {
@@ -280,13 +264,20 @@ STREAM_VALIDATORS = {"sdp": regex(r'[\x20-\x7e\r\n]*'), "cameras": list_of(one_o
                      "bridgeServicesOut": list_of(one_of(*messaging.SERVICE_LIST)), "enabled": boolean, "inCar": boolean}
 
 
-def stream_method(role: str):
+def stream_method(owner: str, role: str):
   """startStream for one caller. Only the write role sends messages into the car (testJoystick)."""
+  from openpilot.system.asius import local_video
   local = Dispatcher()
 
-  @local.add_method(**STREAM_VALIDATORS)
-  def startStream(sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True, inCar: bool = False) -> dict:
-    return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar, role=role)
+  @local.add_method(**STREAM_VALIDATORS, lease=either(one_of(None), local_video.LEASE))
+  def startStream(sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True,
+                  inCar: bool = False, lease: str | None = None) -> dict:
+    local_address = None
+    if lease is not None:
+      if len(cameras) != 1 or bridgeServicesOut or not inCar:
+        raise ValueError("Local stream requires one camera, no bridge services, and inCar=true")
+      local_address = local_video.wifi(owner, 'check', lease)['address']
+    return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar, local_address=local_address, role=role)
 
   return local["startStream"]
 
@@ -470,11 +461,11 @@ class LiveStateSampler:
             "navigation": navigation, "navigationRequests": NavigationRequests(self.params).pending()}
 
 
-@dispatcher.add_method(storage=_string)
-def setServiceHosts(storage: str) -> dict:
-  """The VamOS agent calls this from its setServiceHosts and keeps the API host itself."""
-  from openpilot.system.asius.service_registration import set_service_hosts
-  return set_service_hosts(storage)
+@dispatcher.add_method(storage=_string, terms=either(one_of(None), _string))
+def setStorageHost(storage: str, terms: str | None = None) -> dict:
+  """Sets the storage server host and optionally registers the device with Asius services."""
+  from openpilot.system.asius.service_registration import set_storage_host
+  return set_storage_host(storage, terms)
 
 
 @dispatcher.add_method

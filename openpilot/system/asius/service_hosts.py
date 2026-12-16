@@ -28,9 +28,7 @@ def read_agent_setting(key: str, default: str) -> str:
 
 
 def api_origin() -> str:
-  # The VamOS agent owns ApiHost and ApiEnabled (setServiceHosts). Defaults match the agent.
-  if read_agent_setting('ApiEnabled', '1')[:1] != '1':
-    raise RuntimeError(DISABLED)
+  # vamosd owns ApiHost (empty string disables the API). Default matches vamosd.
   origin = service_host(read_agent_setting('ApiHost', 'https://api.asius.ai'), 'https')
   if not origin:
     raise RuntimeError(DISABLED)
