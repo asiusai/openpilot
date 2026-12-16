@@ -38,8 +38,6 @@ LIVE_STATE_INTERVAL_S = 0.2
 FORK = "openpilot"  # Stable software identity for app controls.
 SAVE_PARAMS_BLOCKED_KEYS = {
   "AccessToken",
-  "ApiEnabled",
-  "ApiHost",
   "HasAcceptedTerms",
   "CompletedTrainingVersion",
   "AthenadUploadQueue",
@@ -47,8 +45,6 @@ SAVE_PARAMS_BLOCKED_KEYS = {
   "StorageHost",
   "StorageUploadEnabled",
   "StorageUploadState",
-  "GithubSshKeys",
-  "GithubUsername",
   "HardwareSerial",
   "IsOffroad",
   "LastAthenaPingTime",
@@ -83,16 +79,11 @@ LIVE_STATE_PARAM_KEYS = [
   "RecordFront",
   "RecordAudio",
   "IsMetric",
-  "SshEnabled",
-  "AdbEnabled",
   "JoystickDebugMode",
   "LongitudinalManeuverMode",
   "LateralManeuverMode",
   "AlphaLongitudinalEnabled",
   "ShowDebugInfo",
-  "GsmMetered",
-  "GsmRoaming",
-  "GsmApn",
 ]
 
 
@@ -177,8 +168,7 @@ def getVersion() -> dict[str, str]:
 
 # These values already have dedicated read access. Their writes stay restricted.
 READ_PARAMS_BLOCKED_KEYS = SAVE_PARAMS_BLOCKED_KEYS - {
-  "ApiEnabled", "ApiHost", "HasAcceptedTerms", "CompletedTrainingVersion",
-  "GithubUsername", "GithubSshKeys", "StorageHost", "StorageUploadEnabled",
+  "HasAcceptedTerms", "CompletedTrainingVersion", "StorageHost", "StorageUploadEnabled",
 }
 
 

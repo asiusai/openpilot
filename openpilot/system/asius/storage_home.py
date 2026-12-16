@@ -19,7 +19,7 @@ def run(exit_event: threading.Event, params: Params) -> None:
 def publish(params: Params) -> None:
   global _published
   try:
-    api, storage = api_origin(params), params.get('StorageHost', return_default=True)
+    api, storage = api_origin(), params.get('StorageHost', return_default=True)
     if _published == (api, storage):
       return
     from openpilot.system.asius.identity import get_device_identity
