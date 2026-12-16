@@ -139,21 +139,15 @@ def setup_git_options(cwd: str) -> None:
     run(["git", "config", option, value], cwd)
 
 
+# openpilot runs as the VamOS user program. VamOS mounts and removes the staging overlay for it
+# (VamOS docs/runtime.md, "Program helpers"). Every staging path belongs to the program.
+PROGRAM_OVERLAY = ["sudo", "-n", "/usr/bin/vamos-program-overlay"]
+
+
 def dismount_overlay() -> None:
   if os.path.ismount(OVERLAY_MERGED):
     cloudlog.info("unmounting existing overlay")
-    run(["sudo", "umount", "-l", OVERLAY_MERGED])
-
-
-def prepare_staging_permissions() -> None:
-  # Staging directories must belong to the updater, regardless of their owner
-  # in the installed tree (for example, artifacts from root-run diagnostics).
-  # Change only directories in the overlay; preserve the live checkout and do
-  # not follow links or copy up the generated files that Git will delete.
-  if Path(OVERLAY_MERGED).is_symlink() or not os.path.ismount(OVERLAY_MERGED):
-    raise RuntimeError("Update staging overlay is not mounted")
-  run(["sudo", "find", "-P", OVERLAY_MERGED, "-xdev", "-type", "d", "!", "-uid", str(os.getuid()),
-       "-exec", "chown", "--no-dereference", f"{os.getuid()}:{os.getgid()}", "{}", "+"])
+    run([*PROGRAM_OVERLAY, "unmount"])
 
 
 def init_overlay() -> None:
@@ -174,7 +168,8 @@ def init_overlay() -> None:
   params.put_bool("UpdateAvailable", False, block=True)
   set_consistent_flag(False)
   dismount_overlay()
-  run(["sudo", "rm", "-rf", STAGING_ROOT])
+  if os.path.isdir(OVERLAY_METADATA):
+    run([*PROGRAM_OVERLAY, "clean"])
   if os.path.isdir(STAGING_ROOT):
     shutil.rmtree(STAGING_ROOT)
 
@@ -195,11 +190,9 @@ def init_overlay() -> None:
   OVERLAY_INIT.touch()
 
   os.sync()
-  overlay_opts = f"lowerdir={BASEDIR},upperdir={OVERLAY_UPPER},workdir={OVERLAY_METADATA}"
-
-  mount_cmd = ["mount", "-t", "overlay", "-o", overlay_opts, "none", OVERLAY_MERGED]
-  run(["sudo"] + mount_cmd)
-  run(["sudo", "chmod", "755", os.path.join(OVERLAY_METADATA, "work")])
+  if os.path.dirname(BASEDIR) != "/data" or STAGING_ROOT != "/data/safe_staging":
+    raise RuntimeError("VamOS stages updates only for /data/<program> in /data/safe_staging")
+  run([*PROGRAM_OVERLAY, "mount", os.path.basename(BASEDIR)])
 
   git_diff = run(["git", "diff", "--submodule=diff"], OVERLAY_MERGED)
   params.put("GitDiff", git_diff, block=True)
@@ -430,7 +423,6 @@ class Updater:
     cloudlog.info("git fetch success: %s", git_fetch_output)
 
     cloudlog.info("git reset in progress")
-    prepare_staging_permissions()
     # Check out without running the installed LFS client, the new checkout installs its own below
     nolfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
     cmds = [
