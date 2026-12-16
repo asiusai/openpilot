@@ -295,6 +295,7 @@ class AgentLeds:
   def button_pressed(self, now: float) -> bool:
     if not self.connect(now):
       return False
+    assert self.sock is not None
     pressed = False
     try:
       while True:
