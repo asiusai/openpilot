@@ -15,7 +15,7 @@ from openpilot.system.loggerd.storage_upload_queue import ProgressReader
 from openpilot.system.asius.vamos import DeviceKeys, decode_storage_public_key, wall_time
 from openpilot.system.asius.session import b64 as b64url, canonical, unb64
 
-# Storage protocol version (documents, media, key grants). Registry: VamOS docs/agent.md.
+# Storage protocol version (documents, media, key grants). Registry: VamOS docs/vamosd.md.
 PROTOCOL_VERSION = 2
 GRANT_ALGORITHM = "XWING-HKDF-SHA384-A256GCM"
 ENCRYPTION_MAGIC = b"ASIUSDATA2\n"

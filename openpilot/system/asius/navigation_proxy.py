@@ -1,7 +1,7 @@
 """Device-initiated navigation HTTP fallback through an authorized app.
 
 Only search, place, and directions requests use this queue. MapboxTiles fetches tiles directly with a device signature.
-The RAM-backed database joins navd and programd without a new daemon.
+The RAM-backed database joins navd and appd without a new daemon.
 """
 import base64
 import hashlib
