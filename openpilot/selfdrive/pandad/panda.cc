@@ -125,20 +125,9 @@ void Panda::set_can_fd_auto(uint16_t bus, bool enabled) {
 }
 
 
-static uint8_t len_to_dlc(uint8_t len) {
-  if (len <= 8) {
-    return len;
-  }
-  if (len <= 24) {
-    return 8 + ((len - 8) / 4) + ((len % 4) ? 1 : 0);
-  } else {
-    return 11 + (len / 16) + ((len % 16) ? 1 : 0);
-  }
-}
-
 void Panda::pack_can_buffer(const capnp::List<cereal::CanData>::Reader &can_data_list,
                             std::function<void(uint8_t *, size_t)> write_func) {
-  int32_t pos = 0;
+  size_t pos = 0;
   uint8_t send_buf[2 * USB_TX_SOFT_LIMIT];
 
   for (const auto &cmsg : can_data_list) {
@@ -148,23 +137,16 @@ void Panda::pack_can_buffer(const capnp::List<cereal::CanData>::Reader &can_data
       continue;
     }
     auto can_data = cmsg.getDat();
-    uint8_t data_len_code = len_to_dlc(can_data.size());
     assert(can_data.size() <= 64);
-    assert(can_data.size() == dlc_to_len[data_len_code]);
+    assert(can_len_to_dlc(can_data.size()) != 0xFFU);
 
-    can_header header = {};
-    header.addr = cmsg.getAddress();
-    header.extended = (cmsg.getAddress() >= 0x800) ? 1 : 0;
-    header.data_len_code = data_len_code;
-    header.bus = bus;
-    header.checksum = 0;
-
-    memcpy(&send_buf[pos], (uint8_t *)&header, sizeof(can_header));
-    memcpy(&send_buf[pos + sizeof(can_header)], (uint8_t *)can_data.begin(), can_data.size());
-    uint32_t msg_size = sizeof(can_header) + can_data.size();
-
-    // set checksum
-    ((can_header *) &send_buf[pos])->checksum = calculate_checksum(&send_buf[pos], msg_size);
+    size_t msg_size = 0;
+    if (!can_pack_packet(&send_buf[pos], sizeof(send_buf) - pos,
+                         cmsg.getAddress(), bus,
+                         (const uint8_t *)can_data.begin(), can_data.size(),
+                         &msg_size)) {
+      continue;
+    }
 
     pos += msg_size;
 
@@ -192,7 +174,10 @@ bool Panda::can_receive(std::vector<can_frame>& out_vec) {
 
   if (PANDAD_MAXOUT) {
     static uint8_t junk[RECV_SIZE];
-    handle->bulk_read(0xab, junk, RECV_SIZE - recv);
+    uint32_t junk_len = can_maxout_junk_len(RECV_SIZE, recv);
+    if (junk_len > 0U) {
+      handle->bulk_read(0xab, junk, junk_len);
+    }
   }
 
   bool ret = true;
@@ -208,19 +193,18 @@ void Panda::can_reset_communications() {
 }
 
 bool Panda::unpack_can_buffer(uint8_t *data, uint32_t &size, std::vector<can_frame> &out_vec) {
-  int pos = 0;
+  size_t pos = 0;
 
-  while (pos <= size - sizeof(can_header)) {
+  while (true) {
     can_header header;
-    memcpy(&header, &data[pos], sizeof(can_header));
-
-    const uint8_t data_len = dlc_to_len[header.data_len_code];
-    if (pos + sizeof(can_header) + data_len > size) {
-      // we don't have all the data for this message yet
+    uint8_t data_len = 0;
+    uint8_t src = 0;
+    size_t msg_start = pos;
+    enum can_unpack_status status = can_unpack_packet(data, size, &pos, &header, NULL, &data_len, &src);
+    if (status == CAN_UNPACK_INCOMPLETE) {
       break;
     }
-
-    if (calculate_checksum(&data[pos], sizeof(can_header) + data_len) != 0) {
+    if (status == CAN_UNPACK_BAD_CHECKSUM) {
       LOGE("Panda CAN checksum failed");
       size = 0;
       can_reset_communications();
@@ -229,17 +213,8 @@ bool Panda::unpack_can_buffer(uint8_t *data, uint32_t &size, std::vector<can_fra
 
     can_frame &canData = out_vec.emplace_back();
     canData.address = header.addr;
-    canData.src = header.bus;
-    if (header.rejected) {
-      canData.src += CAN_REJECTED_BUS_OFFSET;
-    }
-    if (header.returned) {
-      canData.src += CAN_RETURNED_BUS_OFFSET;
-    }
-
-    canData.dat.assign((char *)&data[pos + sizeof(can_header)], data_len);
-
-    pos += sizeof(can_header) + data_len;
+    canData.src = src;
+    canData.dat.assign((char *)&data[msg_start + sizeof(can_header)], data_len);
   }
 
   // move the overflowing data to the beginning of the buffer for the next round
@@ -250,9 +225,5 @@ bool Panda::unpack_can_buffer(uint8_t *data, uint32_t &size, std::vector<can_fra
 }
 
 uint8_t Panda::calculate_checksum(uint8_t *data, uint32_t len) {
-  uint8_t checksum = 0U;
-  for (uint32_t i = 0U; i < len; i++) {
-    checksum ^= data[i];
-  }
-  return checksum;
+  return can_calculate_checksum(data, len);
 }
