@@ -172,7 +172,7 @@ class StorageApiClient:
 
   def register_upload(self, path: str, *, content_type: str, content_length: int, plaintext_length: int,
                       checksum: str, source_checksum: str | None = None, encryption: bool = True) -> dict[str, Any]:
-    request_path = f"/v1/{self.owner}/uploads"
+    request_path = f"/v1/{self.owner}/uploads/presign"
     body = {
       "path": path,
       "contentType": content_type,
