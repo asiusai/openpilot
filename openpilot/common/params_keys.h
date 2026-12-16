@@ -14,8 +14,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ApiCache_FirehoseStats", {PERSISTENT, JSON}},
     {"AssistNowToken", {PERSISTENT, STRING}},
     {"AthenadPid", {PERSISTENT, INT}},
-    {"ApiEnabled", {PERSISTENT, BOOL, "1"}},
-    {"ApiHost", {PERSISTENT, STRING, "https://api.asius.ai"}},
     {"AthenadUploadQueue", {PERSISTENT, JSON}},
     {"AthenadRecentlyViewedRoutes", {PERSISTENT, STRING}},
     {"BootCount", {PERSISTENT, INT}},

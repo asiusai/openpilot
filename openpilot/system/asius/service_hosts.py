@@ -1,8 +1,9 @@
 """The selected Asius API host. It serves registration, navigation and TURN."""
+import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from openpilot.common.params import Params
-
+AGENT_SETTINGS = Path(os.environ.get('VAMOS_DATA', '/data/vamos')) / 'settings'
 DISABLED = 'Asius API is disabled. Use Bluetooth or select an API server in the app.'
 
 
@@ -19,12 +20,18 @@ def service_host(value: str, scheme: str) -> str:
   return text.rstrip('/')
 
 
-def api_origin(params=None) -> str:
-  params = params if params is not None else Params()
-  if not params.get('ApiEnabled', return_default=True):
+def read_agent_setting(key: str, default: str) -> str:
+  try:
+    return (AGENT_SETTINGS / key).read_text()
+  except FileNotFoundError:
+    return default
+
+
+def api_origin() -> str:
+  # The VamOS agent owns ApiHost and ApiEnabled (setServiceHosts). Defaults match the agent.
+  if read_agent_setting('ApiEnabled', '1')[:1] != '1':
     raise RuntimeError(DISABLED)
-  origin = service_host(params.get('ApiHost', return_default=True) or '', 'https')
+  origin = service_host(read_agent_setting('ApiHost', 'https://api.asius.ai'), 'https')
   if not origin:
     raise RuntimeError(DISABLED)
   return origin
-
