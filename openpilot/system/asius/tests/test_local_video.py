@@ -9,7 +9,7 @@ from openpilot.system.athena.rpc import handle
 from openpilot.system.webrtc import helpers
 
 LEASE = 'a' * 48
-OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridge_services_out': [], 'inCar': True}
+OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridgeServicesOut': [], 'inCar': True}
 
 
 def call(method, owner='app', **params):
@@ -18,7 +18,7 @@ def call(method, owner='app', **params):
 
 @pytest.fixture
 def stream(monkeypatch):
-  wifi = Mock(return_value={'success': 1, 'address': '192.168.43.1'})
+  wifi = Mock(return_value={'address': '192.168.43.1'})
   post = Mock(return_value={'sdp': 'answer', 'type': 'answer'})
   monkeypatch.setattr(local_video, 'wifi', wifi)
   monkeypatch.setattr(helpers, 'wait_for_webrtcd', Mock())
@@ -56,8 +56,8 @@ def test_lease_methods_pass_the_owner(monkeypatch):
   wifi = Mock(return_value={'ssid': 'Asius-Live-1', 'password': 'p', 'lease': LEASE, 'address': '192.168.43.1'})
   monkeypatch.setattr(local_video, 'wifi', wifi)
   assert call('startLocalVideo', owner='phone')['result']['ssid'] == 'Asius-Live-1'
-  call('renewLocalVideo', owner='phone', lease=LEASE)
-  call('stopLocalVideo', owner='phone', lease=LEASE)
+  assert call('renewLocalVideo', owner='phone', lease=LEASE)['result'] is None
+  assert call('stopLocalVideo', owner='phone', lease=LEASE)['result'] is None
   assert [c.args for c in wifi.call_args_list] == [('phone', 'start'), ('phone', 'renew', LEASE), ('phone', 'stop', LEASE)]
 
 
