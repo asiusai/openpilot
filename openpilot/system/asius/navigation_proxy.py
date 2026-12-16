@@ -1,6 +1,6 @@
 """Device-initiated navigation HTTP fallback through an authorized app.
 
-Only search and directions use this queue. MapboxTiles fetches tiles directly with a device proof.
+Only search, place, and directions requests use this queue. MapboxTiles fetches tiles directly with a device signature.
 The RAM-backed database joins navd and programd without a new daemon.
 """
 import base64
@@ -32,11 +32,31 @@ CHUNK_BYTES = 3072
 MAX_ROUTE_BYTES = 8 * 1024 * 1024
 LEASE_SECONDS = 25
 MAX_PENDING = 4
-REQUEST_PATH = re.compile(r"/(?:search/searchbox/v1/(?:suggest|retrieve/[a-zA-Z0-9._%=-]{1,512})|directions/v5/mapbox/driving-traffic/[-0-9.,;]+)")
+# Asius navigation API (api/schema/api.ts): search, places, directions. The API maps the provider response.
+REQUEST_PATH = re.compile(r"/(?:search|places/[a-zA-Z0-9._%=-]{1,512}|directions)")
+ERRORS = {
+  'registration_required': 'Enable Asius services on the device to use navigation.',
+  'rate_limited': 'Navigation is busy. Try again shortly.',
+  'clock_skew': 'Navigation authentication failed. Check the device clock.',
+}
 
 
-def navigation_token(path):
-  return device_keys().sign_token('navigation', {'method': 'GET', 'path': path})
+def navigation_authorization(path):
+  """`path` is the API path with its query."""
+  return device_keys().authorization('GET', api_origin() + path)
+
+
+def error_code(response) -> str:
+  try:
+    return str(response.json()['error']['code'])
+  except (ValueError, KeyError, TypeError):
+    return 'internal'
+
+
+class NavigationError(ValueError):
+  def __init__(self, code: str):
+    super().__init__(ERRORS.get(code, 'Navigation service unavailable. Try again shortly.'))
+    self.code = code
 
 
 def _read_limited(response: requests.Response, max_bytes: int, error_cls=ValueError, message: str = "Navigation response is too large") -> bytes:
@@ -115,7 +135,7 @@ class NavigationRequests:
           raise ValueError("Navigation destination changed")
         if row["done"]:
           if row["status"] != 200:
-            raise ValueError("Navigation is busy. Try again shortly." if row["status"] == 429 else "Navigation service unavailable")
+            raise NavigationError('rate_limited' if row["status"] == 429 else 'registration_required' if row["status"] == 403 else 'internal')
           decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
           try:
             data = decoder.decompress(row["data"], MAX_ROUTE_BYTES + 1)
@@ -142,7 +162,7 @@ class NavigationRequests:
                  (peer, lease, time.monotonic() + LEASE_SECONDS, b"", requestId))
       # Sign at claim time so direct HTTP timeouts cannot expire the app's proof.
       return {"accepted": True, "lease": lease, "path": row["path"],
-              "authorization": f"Bearer {navigation_token(row['path'])}"}
+              "authorization": navigation_authorization(row["path"])}
 
   def write(self, peer, requestId, lease, status, total, digest, offset, chunk):
     if (type(status) is not int or status not in range(200, 600) or type(total) is not int or not 1 <= total <= MAX_ROUTE_BYTES or
@@ -188,10 +208,11 @@ def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_RO
   if len(forwarded) > 4096:
     raise ValueError("Navigation request is too large")
   try:
-    response = requests.get(url, headers={"Authorization": f"Bearer {navigation_token(forwarded)}"}, timeout=(2, 8),
+    response = requests.get(url, headers={"Authorization": navigation_authorization(forwarded)}, timeout=(2, 8),
                             allow_redirects=False, stream=True)
     try:
-      response.raise_for_status()
+      if response.status_code != 200:
+        raise NavigationError(error_code(response))
       if isinstance(response, requests.Response):
         return json.loads(_read_limited(response, max_bytes))
       _read_limited(response, max_bytes)
@@ -200,7 +221,7 @@ def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_RO
       response.close()
   except (requests.ConnectionError, requests.Timeout):
     # An HTTP error proves the server is reachable. Do not retry provider errors through every app.
-    result = NavigationRequests(params).request(forwarded, destination, timeout=90 if path.startswith('/directions/') else 30)
+    result = NavigationRequests(params).request(forwarded, destination, timeout=90 if path == '/directions' else 30)
     if len(json.dumps(result).encode()) > max_bytes:
       raise ValueError("Navigation response is too large") from None
     return result
@@ -220,9 +241,8 @@ class MapboxTiles:
   def _fetch(self, key):
     z, x, y = key
     try:
-      path = f'/v1/nav/maps/v4/mapbox.mapbox-streets-v8/{z}/{x}/{y}.vector.pbf'
-      response = requests.get(api_origin() + path,
-                              headers={'Authorization': f'Bearer {navigation_token(path)}'}, timeout=10,
+      path = f'/v1/nav/tiles/{z}/{x}/{y}.pbf'
+      response = requests.get(api_origin() + path, headers={'Authorization': navigation_authorization(path)}, timeout=10,
                               allow_redirects=False, stream=True)
       try:
         response.raise_for_status()
