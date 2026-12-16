@@ -236,8 +236,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   engaged_prev = False
   pwrsave = False
   network_metered_prev: bool | None = None
-  # Only a requested onroad cycle waits. The start of hardwared is not one: it cost 0.9 s of each start.
-  offroad_cycle_count = -ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency
+  offroad_cycle_count = 0
 
   params = Params()
   power_monitor = PowerMonitoring()
