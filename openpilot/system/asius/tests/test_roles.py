@@ -11,7 +11,7 @@ OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridgeServicesOut': []}
 
 def test_read_methods_are_registered():
   assert READ_METHODS <= set(method_names())
-  assert not {'saveParams', 'writeParamValue', 'installSoftwareUpdate', 'setStorageHost', 'completeTraining'} & READ_METHODS
+  assert not {'setParams', 'installSoftwareUpdate', 'setStorageHost', 'setOnboarding'} & READ_METHODS
 
 
 def test_only_write_role_sends_joystick(monkeypatch):
