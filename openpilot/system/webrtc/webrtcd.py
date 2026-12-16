@@ -59,10 +59,8 @@ class StreamSession:
 
     # create video tracks and add to sdp
     from openpilot.system.webrtc.device.video import LiveStreamVideoStreamTrack
-    from openpilot.system.webrtc.private_live import PrivateLive
-    self.private_live = PrivateLive(body.cameras[0], body.private_live) if body.private_live else None
     self.video_enabled = body.enabled
-    self.session_timeout = 86400 if self.private_live else None if "can" in body.bridge_services_out else SESSION_TIMEOUT_SECONDS
+    self.session_timeout = None if body.in_car or "can" in body.bridge_services_out else SESSION_TIMEOUT_SECONDS
     self.in_car_state = None
     self.in_car_request_id = 0
     self.in_car_request_at = 0.0
@@ -73,13 +71,12 @@ class StreamSession:
     for camera in body.cameras:
       track = LiveStreamVideoStreamTrack(camera, self.video_enabled)
       self.video_tracks.append(track)
-      if not self.private_live:
-        builder.add_video_stream(camera, track)
+      builder.add_video_stream(camera, track)
     self.stream = builder.stream()
     self.bitrate_controller = None
     # Dragon's Venus firmware can abort when the bitrate changes during encoding.
     # Keep the bitrate set at encoder startup. Other devices retain adaptation.
-    if body.cameras and not ASIUS_HARDWARE and not self.private_live:
+    if body.cameras and not ASIUS_HARDWARE:
       self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
 
     # start proxies
@@ -120,11 +117,7 @@ class StreamSession:
     return await self.stream.start()
 
   def send_event(self, message: str):
-    channel = self.stream.get_messaging_channel()
-    if self.private_live:
-      self.private_live.send(channel, b'\x00' + message.encode())
-    else:
-      channel.send(message)
+    self.stream.get_messaging_channel().send(message)
 
   def message_handler(self, message: bytes | str):
     try:
@@ -136,13 +129,11 @@ class StreamSession:
           self.shared_pub_master.send(service, message)
         return
 
-      payload = self.private_live.receive(message) if self.private_live else json.loads(message)
+      payload = json.loads(message)
       if isinstance(payload, dict):
         msg_type = payload.get("type")
 
         match msg_type:
-          case "frameAck" if self.private_live:
-            self.private_live.acknowledge(payload.get("frame"))
           case "canAck":
             if self.outgoing_bridge is not None:
               self.outgoing_bridge.acknowledge_can(payload.get("sequence"))
@@ -159,9 +150,7 @@ class StreamSession:
               camera = payload["data"]["camera"]
               if camera in self.video_tracks[0].camera_to_sock_mapping:
                 self.video_tracks[0].switch_camera(camera)
-                if self.private_live:
-                  self.private_live.camera = camera
-                  self.video_tracks[0].request_keyframe()
+                self.video_tracks[0].request_keyframe()
           case "livestreamSettings":
             if self.bitrate_controller is not None:
               self.bitrate_controller.set_quality(payload["data"]["quality"])
@@ -190,12 +179,9 @@ class StreamSession:
             if msg_type == "testJoystick" and ignition_state() is not False:
               return
             if self.incoming_bridge is not None:
-              self.incoming_bridge.send(json.dumps(payload) if self.private_live else message)
+              self.incoming_bridge.send(message)
     except Exception:
-      if self.private_live:
-        self.stream.get_messaging_channel().close()
-      else:
-        self.logger.exception("Cereal incoming proxy failure")
+      self.logger.exception("Cereal incoming proxy failure")
 
   async def run_normal_session(self):
     try:
@@ -226,17 +212,6 @@ class StreamSession:
           channel = self.stream.get_messaging_channel()
           self.outgoing_bridge.add_channel(channel)
           self.background_tasks.append(asyncio.create_task(self.outgoing_bridge.run()))
-      if self.private_live:
-        if not self.stream.has_messaging_channel():
-          raise RuntimeError("Private Live requires a messaging data channel")
-        channel = self.stream.get_messaging_channel()
-        task = asyncio.create_task(self.private_live.stream_video(channel, self.video_tracks[0]))
-        self.background_tasks.append(task)
-        def end_video(done):
-          if not done.cancelled() and done.exception() is not None:
-            self.logger.error("Private Live sender stopped: %s", type(done.exception()).__name__)
-            channel.close()
-        task.add_done_callback(end_video)
       if self.bitrate_controller is not None:
         self.background_tasks.append(asyncio.create_task(self.bitrate_controller.run()))
 
@@ -359,7 +334,7 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
     assert session.run_task is not None
     session.run_task.add_done_callback(remove_finished_session)
 
-  return _json_response({"sdp": answer.sdp, "type": answer.type, **({"liveKeys": session.private_live.export_keys()} if session.private_live else {})})
+  return _json_response({"sdp": answer.sdp, "type": answer.type})
 
 
 async def handle_get_schema(state: ServerState, services_param: str) -> tuple[int, bytes, str]:
