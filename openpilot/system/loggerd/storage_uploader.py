@@ -179,20 +179,17 @@ class StorageUploader(Uploader):
     return automatic
 
   def sync_access(self) -> dict:
+    # Every authorized app of every role reads the recordings ("Share with Asius" is an app with the storage role).
+    # Only write apps go in authorizedApps: the storage server lets them publish recordings.
     readers: list[dict[str, Any]] = []
+    authorized_apps: list[str] = []
     for key, app in sorted(load_authorized_apps().items()):
       reader: dict[str, Any] = {"publicKey": key, "storagePublicKey": app.get("storagePublicKey")}
       if not is_identity(key) or not can_wrap_for(reader):
         raise ValueError("Authorized app has no valid recording public key")
       readers.append(reader)
-    authorized_apps = [reader['publicKey'] for reader in readers]
-    if self.params.get_bool("ShareDrivingData"):
-      config = self.client.get_config()
-      reader = {"publicKey": config.get("sharingPublicKey"), "storagePublicKey": config.get("sharingStoragePublicKey")}
-      if not is_identity(reader['publicKey']) or not can_wrap_for(reader):
-        raise ValueError("Storage API returned an invalid sharing public key")
-      readers.append(reader)
-    readers = sorted({reader['publicKey']: reader for reader in readers}.values(), key=lambda reader: reader['publicKey'])
+      if app.get("role") == "write":
+        authorized_apps.append(key)
     state = self.params.get(STATE_PARAM)
     state = initial_state(readers, authorized_apps) if not isinstance(state, dict) else update_state(state, readers, authorized_apps)
     if state.get("publishedVersion") == state["version"] and state.get("publishedHost") == self.client.base_url:
