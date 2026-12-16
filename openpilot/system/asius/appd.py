@@ -1,6 +1,6 @@
-"""openpilot as a VamOS program: registers its app methods with the VamOS agent and sends live state and the busy lock.
+"""openpilot as a VamOS program: registers its app methods with vamosd and sends live state and the busy lock.
 
-The VamOS agent owns the app connection (relay and Bluetooth), pairing, and device settings. Contract: VamOS docs/agent.md.
+vamosd owns the app connection (relay and Bluetooth), pairing, and device settings. Contract: VamOS docs/vamosd.md.
 """
 from __future__ import annotations
 
@@ -22,13 +22,13 @@ STATE_INTERVAL_S = 0.2
 RECONNECT_S = 2.
 
 
-# Methods for apps with the read role (VamOS docs/agent.md, "Roles"): a car screen sees Live, recordings, and
+# Methods for apps with the read role (VamOS docs/vamosd.md, "Roles"): a car screen sees Live, recordings, and
 # settings and sets the navigation. It does not change settings or software and sends nothing into the car.
 READ_METHODS = frozenset({
-  "getVersion", "getMessage", "getParams", "getParamCatalog", "readParamValue", "getOnboarding",
-  "prepareLive", "startStream", "startLocalVideo", "renewLocalVideo", "stopLocalVideo", "startLocalStream",
+  "getMessage", "getParams", "getParamCatalog", "readParamValue", "getOnboarding",
+  "prepareLive", "startStream", "startLocalVideo", "renewLocalVideo", "stopLocalVideo",
   "getRouteUploadProgress", "requestRouteUpload",
-  "getNavigationState", "getNavigationRoute", "getNavigationPreview", "getRecentNavDestinations", "searchNavigation",
+  "getNavigationState", "getNavigationRoute", "getRecentNavDestinations", "searchNavigation",
   "retrieveNavigationLocation", "previewNavigation", "setNavDestination", "clearNavDestination",
   "claimNavigationRequest", "writeNavigationResponse", "releaseNavigationRequest",
 })
@@ -38,7 +38,7 @@ def peer_methods(sender: str, role: str = "write") -> dict:
   from openpilot.system.asius.local_video import methods as local_video_methods
   from openpilot.system.asius.navigation_proxy import NavigationRequests
   return methods.dispatcher | local_video_methods(sender, role) | NavigationRequests().methods(sender) | {
-    "startStream": methods.stream_method(role),
+    "startStream": methods.stream_method(sender, role),
     "writeParamValue": lambda **kwargs: methods.parameter_editor.write(sender, **kwargs),
   }
 
@@ -98,9 +98,9 @@ def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor) -> None:
         if message.get("type") == "call":
           pool.submit(run, message)
         elif message.get("type") == "error":
-          cloudlog.error(f"programd: the agent refused the connection: {message.get('error')}")
+          cloudlog.error(f"appd: vamosd refused the connection: {message.get('error')}")
   except (OSError, ValueError):
-    cloudlog.exception("programd.read_failed")
+    cloudlog.exception("appd.read_failed")
   finally:
     connection.close()
 
@@ -112,7 +112,7 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
                    "readMethods": sorted(READ_METHODS)})
   # soundd owns the speaker while openpilot runs, so it speaks pairing itself.
   connection.send({"type": "subscribe", "events": ["pairing-speech"]})
-  reader = threading.Thread(target=serve_calls, args=(connection, pool), daemon=True, name="programd-calls")
+  reader = threading.Thread(target=serve_calls, args=(connection, pool), daemon=True, name="appd-calls")
   reader.start()
   sampler = methods.LiveStateSampler(sm, params)
   busy = None
@@ -128,7 +128,7 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
     except OSError:
       break
     except Exception:
-      cloudlog.exception("programd.state_failed")
+      cloudlog.exception("appd.state_failed")
     connection.closed.wait(max(0., STATE_INTERVAL_S - (time.monotonic() - started)))
   connection.close()
 
@@ -140,12 +140,12 @@ def main() -> None:
   stop = threading.Event()
   threading.Thread(target=storage_home.run, args=(stop, params), daemon=True, name="storage_home").start()
   sm = messaging.SubMaster(methods.LIVE_STATE_SERVICES)
-  pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="programd-rpc")
+  pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="appd-rpc")
   while True:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
       sock.connect(AGENT_SOCKET)
-      cloudlog.event("programd.connected", socket=AGENT_SOCKET)
+      cloudlog.event("appd.connected", socket=AGENT_SOCKET)
       run_connection(sock, sm, params, pool)
     except OSError:
       sock.close()
