@@ -23,7 +23,7 @@ def wifi(owner: str, action: str, lease: str = '') -> dict:
   return result
 
 
-def methods(owner: str) -> Dispatcher:
+def methods(owner: str, role: str = "write") -> Dispatcher:
   """One app owns the hotspot. Its credentials and lease go only to that app, over its encrypted session."""
   from openpilot.system.asius.methods import STREAM_VALIDATORS, start_stream
   local = Dispatcher()
@@ -44,6 +44,6 @@ def methods(owner: str) -> Dispatcher:
   def startLocalStream(lease: str, sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True,
                        inCar: bool = False) -> dict:
     address = wifi(owner, 'check', lease)['address']
-    return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar, local_address=address)
+    return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar, local_address=address, role=role)
 
   return local

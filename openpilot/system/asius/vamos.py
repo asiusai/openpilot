@@ -73,6 +73,8 @@ def load_authorized_apps() -> dict[str, dict[str, str | int]]:
       record["label"] = app["label"]
     if isinstance(app.get("createdAt"), (int, float)):
       record["createdAt"] = int(app["createdAt"])
+    # VamOS roles: write, read, storage. A record without a role is write.
+    record["role"] = app["role"] if app.get("role") in ("write", "read", "storage") else "write"
     apps[public_key] = record
   _cache = (version, apps)
   return {key: dict(record) for key, record in apps.items()}
