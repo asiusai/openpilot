@@ -19,7 +19,7 @@ from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.version import get_build_metadata, terms_version, training_version
 from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, integer, list_of, number, one_of, regex
-from openpilot.system.webrtc.in_car import gpu_status, offroad_alerts
+from openpilot.system.webrtc.in_car import offroad_alerts
 from openpilot.system.asius.param_editor import ParameterEditor
 from openpilot.system.asius.onboarding import Onboarding, onboarding_content, onboarding_status
 from openpilot.system.asius.navigation import (getNavigationPreview, getNavigationRoute, getNavigationState, getRecentNavDestinations,
@@ -63,7 +63,6 @@ LIVE_STATE_SERVICES = [
   "onroadEvents",
   "selfdriveState",
   "driverMonitoringState",
-  "modelV2",
 ]
 parameter_editor = ParameterEditor(SAVE_PARAMS_BLOCKED_KEYS)
 LIVE_STATE_PARAM_KEYS = [
@@ -93,7 +92,7 @@ NETWORK_ONLY_METHODS = {"startStream"}
 LIVE_STATE_FIELDS = {
   "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC", "gpuTempC", "memoryTempC",
                   "freeSpacePercent",
-                  "memoryUsagePercent", "somPowerDrawW", "powerDrawW", "chestnutPresent", "usbState", "uptime"),
+                  "memoryUsagePercent", "somPowerDrawW", "powerDrawW", "usbState", "uptime"),
   "carState": ("vEgo", "vEgoCluster", "vCruiseCluster", "gearShifter", "canValid"),
   "peripheralState": ("pandaType", "voltage", "current"),
   "extrinsicsCalibration": ("calStatus", "calPerc", "rpyCalib", "height"),
@@ -130,9 +129,8 @@ def getMessage(service: str, timeout: int = 1000) -> dict:
     del sock
 
 
-def clearNavDestination() -> dict[str, int]:
+def clearNavDestination() -> None:
   Params().remove("NavDestination")
-  return {"success": 1}
 
 
 dispatcher.add_method(getMessage, service=one_of(*messaging.SERVICE_LIST), timeout=integer(0, 10_000))
@@ -159,7 +157,7 @@ def getVersion() -> dict[str, str]:
     "remote": build_metadata.openpilot.git_normalized_origin,
     "branch": build_metadata.channel,
     "commit": build_metadata.openpilot.git_commit,
-    "commit_date": build_metadata.openpilot.git_commit_date.strip("'").split()[0],
+    "commitDate": build_metadata.openpilot.git_commit_date.strip("'").split()[0],
     "fork": FORK,
     "termsVersion": terms_version,
     "trainingVersion": training_version,
@@ -202,26 +200,20 @@ def readParamValue(name: str, revision: str, offset: int = 0) -> dict:
   return parameter_editor.read(name, revision, offset)
 
 
-@dispatcher.add_method(params_to_update=dict_of(_string, _json_value))
-def saveParams(params_to_update: dict[str, str | bool | int | float | dict | list | None]) -> dict[str, str]:
-  params = Params()
-  results = {}
-
-  for key, value in params_to_update.items():
-    try:
-      if key in SAVE_PARAMS_BLOCKED_KEYS:
-        results[key] = "error: blocked"
-        continue
-      if value is None:
-        params.remove(key)
-        results[key] = "ok: removed"
-      else:
-        params.put(key, value, block=True)
-        results[key] = "ok"
-    except Exception as e:
-      results[key] = f"error: {e}"
-
-  return results
+@dispatcher.add_method(params=dict_of(_string, _json_value))
+def saveParams(params: dict[str, str | bool | int | float | dict | list | None]) -> None:
+  """Write all given params or fail before the first write. null removes a param."""
+  store = Params()
+  blocked = sorted(key for key in params if key in SAVE_PARAMS_BLOCKED_KEYS)
+  if blocked:
+    raise ValueError(f"Read-only params: {', '.join(blocked)}")
+  for key in params:
+    store.check_key(key)
+  for key, value in params.items():
+    if value is None:
+      store.remove(key)
+    else:
+      store.put(key, value, block=True)
 
 
 def _software_update_state(params: Params) -> dict[str, Any]:
@@ -248,37 +240,35 @@ def _software_update_state(params: Params) -> dict[str, Any]:
   return state
 
 
-def _signal_updated(signal_name: str) -> dict[str, int | str]:
+def _signal_updated(signal_name: str) -> None:
   result = subprocess.run(["pkill", f"-{signal_name}", "-f", "openpilot.system.updated.updated"], check=False)
   if result.returncode != 0:
     raise RuntimeError("Updater is unavailable. Retry when openpilot is offroad.")
-  return {"success": 1}
 
 
 @dispatcher.add_method
-def checkSoftwareUpdate() -> dict[str, int | str]:
-  return _signal_updated("SIGUSR1")
+def checkSoftwareUpdate() -> None:
+  _signal_updated("SIGUSR1")
 
 
 @dispatcher.add_method
-def downloadSoftwareUpdate() -> dict[str, int | str]:
-  return _signal_updated("SIGHUP")
+def downloadSoftwareUpdate() -> None:
+  _signal_updated("SIGHUP")
 
 
 @dispatcher.add_method(branch=_string)
-def setUpdateBranch(branch: str) -> dict[str, int | str]:
+def setUpdateBranch(branch: str) -> None:
   branch = branch.strip()
   if not branch:
-    return {"success": 0, "error": "branch is required"}
+    raise ValueError("Branch is required")
   Params().put("UpdaterTargetBranch", branch, block=True)
-  return checkSoftwareUpdate()
+  checkSoftwareUpdate()
 
 
 @dispatcher.add_method
-def installSoftwareUpdate() -> dict[str, int]:
+def installSoftwareUpdate() -> None:
   from openpilot.system.updated.install import request_install
   request_install()
-  return {"success": 1}
 
 
 @dispatcher.add_method(phoneOnline=boolean)
@@ -288,12 +278,12 @@ def prepareLive(phoneOnline: bool = True) -> dict:
 
 
 STREAM_VALIDATORS = {"sdp": regex(r'[\x20-\x7e\r\n]*'), "cameras": list_of(one_of("road", "wideRoad", "driver")),
-                     "bridge_services_out": list_of(one_of(*messaging.SERVICE_LIST)), "enabled": boolean, "inCar": boolean}
+                     "bridgeServicesOut": list_of(one_of(*messaging.SERVICE_LIST)), "enabled": boolean, "inCar": boolean}
 
 
 @dispatcher.add_method(**STREAM_VALIDATORS)
-def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True, inCar: bool = False) -> dict:
-  return start_stream(sdp, cameras, bridge_services_out, enabled, inCar)
+def startStream(sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True, inCar: bool = False) -> dict:
+  return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar)
 
 
 def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
@@ -344,8 +334,6 @@ def _live_services(sm: messaging.SubMaster) -> dict[str, Any]:
   services: dict[str, Any] = {}
   for service in LIVE_STATE_SERVICES:
     try:
-      if service == "modelV2":
-        continue  # Used for GPU readiness; never send model geometry over Bluetooth.
       if service in ("gpsLocation", "gpsLocationExternal") and not (sm.alive[service] and sm.valid[service]):
         services[service] = {"hasFix": False, "connected": bool(sm.alive[service])}
         if sm.alive[service]:
@@ -468,15 +456,16 @@ class LiveStateSampler:
     services = _live_services(self.sm)
     if navigation.get("status") != "ready" or self.sm.logMonoTime["navInstruction"] / 1e9 < navigation.get("publishedAt", 0):
       services.pop("navInstruction", None)
-    return {**self.snapshot, "services": services, "sampledAt": now, "gpu": gpu_status(self.sm, self.params),
+    return {**self.snapshot, "services": services, "sampledAt": now,
             "params": {**self.snapshot["params"], "NavDestination": navigation.get("destination")},
             "navigation": navigation, "navigationRequests": NavigationRequests(self.params).pending()}
 
 
-@dispatcher.add_method(api=_string, storage=_string)
-def setServiceHosts(api: str, storage: str) -> dict:
+@dispatcher.add_method(storage=_string)
+def setServiceHosts(storage: str) -> dict:
+  """The VamOS agent calls this from its setServiceHosts and keeps the API host itself."""
   from openpilot.system.asius.service_registration import set_service_hosts
-  return set_service_hosts(api, storage)
+  return set_service_hosts(storage)
 
 
 @dispatcher.add_method
