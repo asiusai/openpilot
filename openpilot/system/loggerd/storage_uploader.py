@@ -21,7 +21,8 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import get_upload_stream
-from openpilot.system.asius.identity import get_device_private_key, is_identity
+from openpilot.system.asius.identity import is_identity
+from openpilot.system.asius.vamos import device_keys
 from openpilot.system.asius.vamos import load_authorized_apps
 from openpilot.system.asius.service_hosts import service_host
 from openpilot.system.asius.session import unb64
@@ -52,8 +53,8 @@ class StorageUploader(Uploader):
   upload_attr_name = UPLOAD_ATTR_NAME
 
   def __init__(self, dongle_id: str, root: str):
-    self.private_key = get_device_private_key()
-    self.owner = self.private_key.identity()
+    self.keys = device_keys()
+    self.owner = self.keys.identity
     if dongle_id != self.owner:
       raise ValueError("DongleId does not match the device identity")
 
@@ -62,7 +63,7 @@ class StorageUploader(Uploader):
     storage_host = service_host(self.params.get("StorageHost", return_default=True) or "", "https")
     if not storage_host:
       raise RuntimeError("Storage host is not configured")
-    self.client = StorageApiClient(storage_host, self.private_key)
+    self.client = StorageApiClient(storage_host, self.keys)
     self.retry_after: dict[str, float] = {}
     self.counter_conflict = None
     self.policy_retry_after = 0.0
@@ -210,12 +211,12 @@ class StorageUploader(Uploader):
       return state
 
     try:
-      self.client.put_access(access_document(self.private_key, state, readers))
+      self.client.put_access(access_document(self.keys, state, readers))
     except requests.HTTPError as error:
       if error.response is None or error.response.status_code != 409:
         raise
-      state = recover_state(self.private_key, self.client.get_access(), readers, authorized_apps)
-      self.client.put_access(access_document(self.private_key, state, readers))
+      state = recover_state(self.keys, self.client.get_access(), readers, authorized_apps)
+      self.client.put_access(access_document(self.keys, state, readers))
 
     state["publishedVersion"] = state["version"]
     state["publishedHost"] = self.client.base_url
@@ -285,7 +286,7 @@ class StorageUploader(Uploader):
       # Plain MP4s keep the signed seek index and fragment hashes. Samples stay unencrypted.
       with tempfile.NamedTemporaryFile(prefix=".asius-mp4-", suffix=".mp4", dir=os.path.dirname(os.path.abspath(self.root))) as temporary:
         media, checksum, source_checksum, total_size = package_indexed_mp4(
-          fn, temporary.name, cenc, self.owner, object_path, key_id, self.private_key,
+          fn, temporary.name, cenc, self.owner, object_path, key_id, self.keys,
         )
         with open(temporary.name, "rb") as source:
           response = self.client.upload(object_path, source, total_size, checksum, content_type="video/mp4",
