@@ -15,6 +15,7 @@ STARTED_AT = time.monotonic()
 LED_FULL_SCALE_MA = 18.52
 AGENT_RECONNECT_SECONDS = 2.
 ORANGE_RGB = (255, 32, 0)
+CYAN_RGB = (0, 180, 180)  # Calibration: distinct from the orange attention warning.
 BOOT_BRIGHTNESS = 5  # Default before camera exposure is available.
 MIN_AUTO_BRIGHTNESS = 5  # Approximately 2%.
 MAX_AUTO_BRIGHTNESS = 127  # 50%, rounded down to stay within the cap.
@@ -40,7 +41,7 @@ class LedState:
 GREEN = LedState("green", 0, 180, 0)
 SETUP_PENDING = LedState("setup_pending", 180, 0, 180)
 BLUE = LedState("blue", 0, 0, 180)
-ORANGE = LedState("orange", *ORANGE_RGB)
+CALIBRATING = LedState("calibrating", *CYAN_RGB)
 RED = LedState("red", 180, 0, 0)
 DM_WARNING = LedState("dm_warning", *ORANGE_RGB)
 OFF = LedState("off", 0, 0, 0)
@@ -78,9 +79,9 @@ def uniform_channels(state: LedState, brightness: int) -> list[list[float]]:
 def calibration_channels(percent: float, brightness: int) -> list[list[float]]:
   brightness = max(0, min(MAX_AUTO_BRIGHTNESS, brightness))
   percent = clamp(percent, 0., 100.) if math.isfinite(percent) else 0.
-  # LED 1 always shows calibration; float levels keep the orange ratio (integer rounding erased green).
+  # LED 1 always shows calibration; float levels keep the color ratio exact at low brightness.
   levels = [1.] + [clamp(percent / 12.5 - i, 0., 1.) for i in range(1, 8)]
-  return [[channel * level * brightness / 255. for channel in ORANGE_RGB] for level in levels]
+  return [[channel * level * brightness / 255. for channel in CYAN_RGB] for level in levels]
 
 
 _manager_processes: dict = {"time": None, "processes": {}}
@@ -162,7 +163,7 @@ def calibration_state(sm) -> LedState | None:
   if sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.invalid:
     return RED
   if sm['extrinsicsCalibration'].calStatus != log.ExtrinsicsCalibration.Status.calibrated:
-    return ORANGE
+    return CALIBRATING
   return None
 
 
@@ -227,7 +228,7 @@ def led_state(sm, now: float, setup_complete: bool, offroad_asleep: bool) -> Led
 
 def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool) -> list[list[float]]:
   state = led_state(sm, now, setup_complete, offroad_asleep)
-  if state == ORANGE:
+  if state == CALIBRATING:
     return calibration_channels(sm['extrinsicsCalibration'].calPerc, brightness)
   return uniform_channels(state, brightness)
 
