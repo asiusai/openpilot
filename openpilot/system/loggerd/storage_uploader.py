@@ -28,6 +28,7 @@ from openpilot.system.asius.service_hosts import service_host
 from openpilot.system.asius.session import unb64
 from openpilot.system.loggerd.storage_api import (
   StorageApiClient,
+  StorageError,
   access_document,
   b64url,
   can_wrap_for,
@@ -38,20 +39,31 @@ from openpilot.system.loggerd.storage_api import (
 )
 from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, package_indexed_mp4
 from openpilot.system.loggerd.storage_upload_queue import (
-  AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, UPLOAD_ATTR_NAME, attribute_set,
+  AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, attribute_set,
   clear_failure, publish_error, record_failure, upload_failure,
 )
-from openpilot.system.loggerd.route_summary import summary_path, storage_path, save_json, recover_counters
+from openpilot.system.loggerd.route_summary import summary_path, storage_path, save_json
 from openpilot.system.loggerd.uploader import NetworkType, Uploader, allow_sleep, force_wifi
 
 STATE_PARAM = "StorageUploadState"
 ENCRYPTION_PARAM = "StorageEncryption"
 CENC_FILES = {"qcamera.mp4", "fcamera.mp4", "ecamera.mp4", "dcamera.mp4"}
+# Storage error codes that pause uploads (api/schema/errors.ts) and the message the app shows.
+PAUSE_ERRORS = {
+  "registration_required": "Enable Asius services in the app to upload recordings.",
+  "uploads_blocked": "Asius blocked new uploads from this device. Your recordings stay available.",
+  "storage_full": "Storage is full. Delete old routes or stop preserving routes.",
+}
+
+
+def object_path(key: str) -> str:
+  """The storage path of a segment file: recordings/<route>/files/<segment>/<name>."""
+  folder, name = key.split("/", 1)
+  route, segment = folder.rsplit("--", 1)
+  return f"recordings/{route}/files/{segment}/{name}"
 
 
 class StorageUploader(Uploader):
-  upload_attr_name = UPLOAD_ATTR_NAME
-
   def __init__(self, dongle_id: str, root: str):
     self.keys = device_keys()
     self.owner = self.keys.identity
@@ -65,20 +77,15 @@ class StorageUploader(Uploader):
       raise RuntimeError("Storage host is not configured")
     self.client = StorageApiClient(storage_host, self.keys)
     self.retry_after: dict[str, float] = {}
-    self.counter_conflict = None
     self.policy_retry_after = 0.0
 
   def defer_storage_policy(self, error: Exception, path: str = "") -> None:
-    if not isinstance(error, requests.HTTPError) or error.response is None or error.response.status_code not in (403, 507):
+    if not isinstance(error, StorageError) or error.code not in PAUSE_ERRORS:
       return
     # Keep requests queued. Recheck after a bounded delay so support approval or
     # deleting recordings resumes uploads without marking any file as complete.
     self.policy_retry_after = time.monotonic() + 60
-    try:
-      message = str(error.response.json().get("error", "Storage uploads are paused"))
-    except (ValueError, AttributeError):
-      message = "Storage uploads are paused"
-    publish_error(path, message)
+    publish_error(path, PAUSE_ERRORS[error.code])
 
   def list_upload_files(self, metered: bool) -> Iterator[tuple[str, str, str]]:
     # Preview and qlog are automatic on network connections. Viewing a route
@@ -128,49 +135,30 @@ class StorageUploader(Uploader):
       body = {'summary': json.loads(content), **etag}
     for attempt in range(2):
       try:
-        response = self.client.request('PUT', f'/v1/{self.owner}/routes/{route_id}', body)
+        response = self.client.request('PUT', f'/v1/{self.owner}/recordings/{route_id}', body)
         break
-      except requests.HTTPError as error:
-        if error.response is None:
-          raise
-        if error.response.status_code == 410:
+      except StorageError as error:
+        if error.code == 'recording_deleted':
           path.with_suffix('.deleted').touch()
           return
-        try:
-          detail = error.response.json()
-        except ValueError:
-          detail = {}
-        if not isinstance(detail, dict):
-          detail = {}
-        if error.response.status_code == 409 and 'maxCounter' in detail:
-          self.counter_conflict = (route_id, detail['maxCounter'])
-        elif error.response.status_code == 409 and detail.get('encrypted') is True and 'summary' in body and attempt == 0:
-          # Storage already has this route encrypted. Keep encryption; never downgrade a stored route.
+        if error.code == 'encryption_mismatch' and 'summary' in body and attempt == 0:
+          # Storage already has this recording encrypted. Keep encryption; never downgrade a stored recording.
           save_json(path.with_suffix('.encryption'), {'encrypted': True})
           body = {'encrypted': b64url(encrypt_object(self.owner, storage_path(route_id), content, self.sync_access())), **etag}
           continue
-        elif error.response.status_code == 412 and detail.get('etag'):
-          save_json(marker, {'etag': detail['etag']})
+        if error.code == 'precondition_failed' and error.etag:
+          save_json(marker, {'etag': error.etag})
           if attempt == 0:
-            body['etag'] = detail['etag']
+            body['etag'] = error.etag
             continue
         raise
     save_json(marker, {'fingerprint':fingerprint, 'etag':response.json()['etag']})
 
   def sync_summaries(self):
-    journal = Path(self.root) / '.summaries' / 'rename-plan.json'
-    if journal.exists() and not self.counter_conflict:
-      self.counter_conflict = ('', -1)
-    if self.counter_conflict:
-      if recover_counters(self.root, self.params, *self.counter_conflict):
-        self.counter_conflict = None
-      else:
-        return False
     for path in sorted((Path(self.root)/'.summaries').glob('*.json')):
-      if path.stem == 'rename-plan' or path.with_suffix('.deleted').exists():
+      if path.with_suffix('.deleted').exists():
         continue
       self.sync_summary(path.stem)
-    return True
 
   def next_file_to_upload(self, metered: bool) -> tuple[str, str, str] | None:
     automatic = None
@@ -212,8 +200,8 @@ class StorageUploader(Uploader):
 
     try:
       self.client.put_access(access_document(self.keys, state, readers))
-    except requests.HTTPError as error:
-      if error.response is None or error.response.status_code != 409:
+    except StorageError as error:
+      if error.code != "conflict":
         raise
       state = recover_state(self.keys, self.client.get_access(), readers, authorized_apps)
       self.client.put_access(access_document(self.keys, state, readers))
@@ -229,10 +217,9 @@ class StorageUploader(Uploader):
       clear_failure(fn)
       return response
     except Exception as error:
-      folder, name = key.split("/", 1)
-      route, segment = folder.rsplit("--", 1)
-      self.defer_storage_policy(error, f"routes/{route}/{segment}/{name}")
-      if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code == 410:
+      route = key.split("/", 1)[0].rsplit("--", 1)[0]
+      self.defer_storage_policy(error, object_path(key))
+      if isinstance(error, StorageError) and error.code == "recording_deleted":
         summary_path(self.root, route).with_suffix(".deleted").touch()
       record_failure(fn, isinstance(error, InvalidRecordingError))
       self.retry_after[fn] = time.monotonic() + 60
@@ -241,8 +228,8 @@ class StorageUploader(Uploader):
   def _upload_or_recover(self, key: str, fn: str) -> requests.Response:
     try:
       return self._upload_recording(key, fn)
-    except requests.HTTPError as error:
-      if error.response is None or error.response.status_code != 409:
+    except StorageError as error:
+      if error.code != "conflict":
         raise
       # Ordinary uploads cannot replace recordings. A lost completion response (or a
       # missing local xattr) must not re-encrypt and overwrite an uploaded file.
@@ -251,7 +238,7 @@ class StorageUploader(Uploader):
       cursor = None
       while True:
         suffix = "?cursor=" + quote(cursor, safe="") if cursor else ""
-        response = self.client.request("GET", f"/v1/{self.owner}/routes/{route_id}/files{suffix}")
+        response = self.client.request("GET", f"/v1/{self.owner}/recordings/{route_id}/files{suffix}")
         page = response.json()
         files.extend(page.get("files", []))
         cursor = page.get("cursor")
@@ -262,37 +249,37 @@ class StorageUploader(Uploader):
         source_checksum = b64url(hashlib.sha256(stream.read()).digest())
       finally:
         stream.close()
-      object_path = "routes/" + key.rsplit("--", 1)[0] + "/" + key.rsplit("--", 1)[1]
+      path = object_path(key)
       for file in files:
-        if file.get("path") == object_path and file.get("uploadedAt") and file.get("sourceSha256") == source_checksum:
-          return self.client.complete_upload(object_path, file["checksumSha256"])
+        if file.get("path") == path and file.get("uploadedAt") and file.get("sourceSha256") == source_checksum:
+          return self.client.complete_upload(path, file["checksumSha256"])
       raise
 
   def _upload_recording(self, key: str, fn: str) -> requests.Response:
     first_component = key.split("/", 1)[0]
     if not ROUTE_SEGMENT_RE.fullmatch(first_component):
       raise InvalidRecordingError("storage uploader only accepts route segments")
-    route_id, segment_text = first_component.rsplit("--", 1)
+    route_id = first_component.rsplit("--", 1)[0]
     self.sync_summary(route_id)
     if summary_path(self.root, route_id).with_suffix(".deleted").exists():
       raise RuntimeError("Route is deleted")
     state = self.sync_access()
-    object_path = f"routes/{route_id}/{segment_text}/{os.path.basename(key)}"
+    path = object_path(key)
     # Plain routes skip client-side encryption. Storage access checks stay the same.
     active = next(entry for entry in state["keys"] if entry["id"] == state["activeKey"]) if self.route_encrypted(route_id) else None
     key_id = active["id"] if active else None
-    if os.path.basename(object_path) in CENC_FILES:
-      cenc = derive_cenc_key(unb64(active["key"]), self.owner, active["id"], object_path) if active else None
+    if os.path.basename(path) in CENC_FILES:
+      cenc = derive_cenc_key(unb64(active["key"]), self.owner, active["id"], path) if active else None
       # Plain MP4s keep the signed seek index and fragment hashes. Samples stay unencrypted.
       with tempfile.NamedTemporaryFile(prefix=".asius-mp4-", suffix=".mp4", dir=os.path.dirname(os.path.abspath(self.root))) as temporary:
         media, checksum, source_checksum, total_size = package_indexed_mp4(
-          fn, temporary.name, cenc, self.owner, object_path, key_id, self.keys,
+          fn, temporary.name, cenc, self.owner, path, key_id, self.keys,
         )
         with open(temporary.name, "rb") as source:
-          response = self.client.upload(object_path, source, total_size, checksum, content_type="video/mp4",
+          response = self.client.upload(path, source, total_size, checksum, content_type="video/mp4",
                                         plaintext_length=media["plaintextLength"], source_checksum=source_checksum,
                                         encryption=active is not None)
-      cloudlog.event("storage_upload_cenc" if active else "storage_upload_plain", key=key, path=object_path, fragments=len(media["fragments"]))
+      cloudlog.event("storage_upload_cenc" if active else "storage_upload_plain", key=key, path=path, fragments=len(media["fragments"]))
       return response
 
     stream, _ = get_upload_stream(fn, key.endswith(".zst") and not fn.endswith(".zst"))
@@ -300,10 +287,10 @@ class StorageUploader(Uploader):
       plaintext = stream.read()
     finally:
       stream.close()
-    data = encrypt_object(self.owner, object_path, plaintext, state) if active else plaintext
-    response = self.client.upload(object_path, io.BytesIO(data), len(data), b64url(hashlib.sha256(data).digest()), plaintext_length=len(plaintext),
+    data = encrypt_object(self.owner, path, plaintext, state) if active else plaintext
+    response = self.client.upload(path, io.BytesIO(data), len(data), b64url(hashlib.sha256(data).digest()), plaintext_length=len(plaintext),
                                   source_checksum=b64url(hashlib.sha256(plaintext).digest()), encryption=active is not None)
-    cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=object_path, size=len(data))
+    cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=path, size=len(data))
     return response
 
 
@@ -337,9 +324,7 @@ def main(exit_event: threading.Event | None = None) -> None:
       continue
     try:
       uploader.sync_access()
-      if not uploader.sync_summaries():
-        exit_event.wait(2)
-        continue
+      uploader.sync_summaries()
     except Exception as error:
       uploader.defer_storage_policy(error)
       cloudlog.exception("storage access sync failed")

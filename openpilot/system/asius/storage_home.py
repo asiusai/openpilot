@@ -1,4 +1,5 @@
-"""Publish the selected storage server so private and public route viewers can find it."""
+"""Publish the selected storage server so viewers of private and public recordings can find it."""
+import json
 import threading
 
 import requests
@@ -24,9 +25,10 @@ def publish(params: Params) -> None:
       return
     from openpilot.system.asius.vamos import device_keys
     keys = device_keys()
-    device = keys.identity
-    token = keys.sign_token('storage-home', {'storage': storage})
-    response = requests.put(f'{api}/v1/devices/{device}/storage', headers={'Authorization': f'Bearer {token}'}, timeout=10, allow_redirects=False)
+    url = f'{api}/v1/devices/{keys.identity}/storage'
+    body = json.dumps({'storage': storage}, separators=(',', ':')).encode()
+    response = requests.put(url, data=body, headers={'Authorization': keys.authorization('PUT', url, body), 'Content-Type': 'application/json'},
+                            timeout=10, allow_redirects=False)
     if response.status_code != 200:
       cloudlog.event('storage_home.publish_failed', status=response.status_code)
       return

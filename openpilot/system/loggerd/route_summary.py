@@ -1,7 +1,6 @@
 """Local route summaries, independent of network access and upload settings."""
 
 import bz2
-import fcntl
 import json
 import math
 import os
@@ -10,7 +9,6 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,11 +20,11 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import atomic_write
-from openpilot.system.loggerd.storage_upload_queue import ROUTE_SEGMENT_RE, clear_stale_locks
+from openpilot.system.loggerd.storage_upload_queue import ROUTE_FILES, ROUTE_SEGMENT_RE, clear_stale_locks
 
 ROUTE = re.compile(r"^([0-9a-f]{8}--[0-9a-f]{10})--(\d+)$")
 # Increase this when segment_summary changes its result. All logs are then parsed again.
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 # A directory change in the same clock tick as a listing leaves the directory time unchanged.
 # Trust a listing only when the directory time stayed the same for this long.
 SETTLE_SECONDS = 3
@@ -40,7 +38,8 @@ def summary_path(root, route):
 
 
 def storage_path(route):
-  return f'summaries/{0xFFFFFFFF - int(route[:8], 16):08x}.json'
+  """The object path of a recording summary in Asius storage (api/schema/storage.ts)."""
+  return f'recordings/{route}/summary.json'
 
 
 def repository_url(remote):
@@ -85,21 +84,6 @@ def save_json(path, value):
     json.dump(value, stream, separators=(',', ':'), allow_nan=False)
     stream.flush()
     os.fsync(stream.fileno())
-
-
-@contextmanager
-def recording_lock(root, shared=False):
-  Path(root).mkdir(parents=True, exist_ok=True)
-  with (Path(root) / '.route-counter.lock').open('a') as stream:
-    try:
-      fcntl.flock(stream, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-    except BlockingIOError:
-      yield False
-      return
-    try:
-      yield True
-    finally:
-      fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 def _iter_log_events(path: str | Path):
@@ -210,6 +194,63 @@ def segment_summary(path):
     'ended': ended,
     'timeEstimated': estimated,
     'info': info,
+  }
+
+
+def recorded_files(folder):
+  """The uploadable files of a closed segment folder and their sizes."""
+  files = {}
+  try:
+    with os.scandir(folder) as entries:
+      for entry in entries:
+        if entry.name in ROUTE_FILES and entry.is_file(follow_symlinks=False):
+          files[entry.name] = entry.stat(follow_symlinks=False).st_size
+  except OSError:
+    pass
+  return files
+
+
+def recording_summary(route, parts, status, timed):
+  """The Asius recording summary (api/schema/storage.ts RecordingSummary). openpilot drive values are in `data`."""
+  values = [part for _, part in parts]
+  start = timed['startTime']
+  ends = [segment * 60 + part['durationSeconds'] for segment, part in parts if part['durationSeconds'] is not None]
+  duration = round(max(ends), 3) if ends else None
+  files = [{'file': f'{segment}/{name}', 'size': size} for segment, part in parts for name, size in sorted(part.get('files', {}).items())]
+  coords = [[round(t + segment * 60, 3), lat, lon] for segment, part in parts for t, lat, lon in part.get('coords', [])]
+  events: list[dict] = []
+  for segment, part in parts:
+    for event in part.get('events', []):
+      item = {**event, 'start': round(event['start'] + segment * 60, 3), 'end': round(event['end'] + segment * 60, 3)}
+      previous = events[-1] if events else None
+      if previous and 0 <= item['start'] - previous['end'] < 0.05 and all(previous.get(k) == item.get(k) for k in ('state', 'alert', 'severity')):
+        previous['end'] = item['end']
+      else:
+        events.append(item)
+  data = {
+    'info': {key: value for part in reversed(values) for key, value in part.get('info', {}).items()},
+    'coords': coords,
+    'events': events,
+    'startLocation': next((p['startLocation'] for p in values if p['startLocation']), None),
+    'endLocation': next((p['endLocation'] for p in reversed(values) if p['endLocation']), None),
+  }
+  for field in ('distanceMeters', 'engagedSeconds'):
+    valid = [part[field] for part in values if part[field] is not None]
+    data[field] = round(sum(valid), 3) if valid else None
+  latitudes, longitudes = [c[1] for c in coords], [c[2] for c in coords]
+  return {
+    'v': 1,
+    'recordingId': route,
+    'program': 'openpilot',
+    'status': status,
+    'startTime': start,
+    'timeEstimated': timed.get('timeEstimated', True),
+    'endTime': round(start + duration * 1000) if start is not None and duration is not None else None,
+    'durationSeconds': duration,
+    'sizeBytes': sum(file['size'] for file in files),
+    'files': files,
+    'bounds': {'west': min(longitudes), 'south': min(latitudes), 'east': max(longitudes), 'north': max(latitudes)} if coords else None,
+    'data': data,
   }
 
 
@@ -333,144 +374,79 @@ class SummaryCollector:
     # Routes with no folder left still have a summary to keep.
     routes = {**routes, **{route: [] for route, endings in files.items()
                            if 'segments' in endings and route not in routes and ROUTE.fullmatch(route + '--0')}}
-    with recording_lock(self.root, shared=True) as available:
-      if not available:
-        return
-      states = {folder: self.folder_state(folder, recheck) for folder in folders}
-      locked = any(active for active, _ in states.values())
-      # A running logger keeps a lock file in its segment. Search for the logger only then, and in each recheck.
-      idle = not self.logger_running(locked or recheck)
-      if idle and locked:
-        clear_stale_locks(self.root)
-        states = {folder: self.folder_state(folder) for folder in folders}
-      for route in self.routes.keys() - routes.keys():
-        del self.routes[route]
-      if recheck:
-        for path in self.directories.keys() - states.keys() - {root, summaries}:
-          del self.directories[path]
-      for route, segments in routes.items():
-        endings = files.get(route, set())
-        if 'deleted' in endings:
+    states = {folder: self.folder_state(folder, recheck) for folder in folders}
+    locked = any(active for active, _ in states.values())
+    # A running logger keeps a lock file in its segment. Search for the logger only then, and in each recheck.
+    idle = not self.logger_running(locked or recheck)
+    if idle and locked:
+      clear_stale_locks(self.root)
+      states = {folder: self.folder_state(folder) for folder in folders}
+    for route in self.routes.keys() - routes.keys():
+      del self.routes[route]
+    if recheck:
+      for path in self.directories.keys() - states.keys() - {root, summaries}:
+        del self.directories[path]
+    for route, segments in routes.items():
+      endings = files.get(route, set())
+      if 'deleted' in endings:
+        continue
+      # Do the work below only when the route changed, or when the logger state changes its status.
+      seen = (segments, [states[folder] for _, folder in segments], endings)
+      last = self.routes.pop(route, None)
+      if last is not None and last[0] == seen and (last[1] or last[2] == idle):
+        self.routes[route] = last
+        continue
+      state_path = summary_path(self.root, route).with_suffix('.segments')
+      saved = json.loads(state_path.read_text()) if state_path.exists() else {}
+      previous_saved = None
+      cache_path = state_path.with_suffix('.parsed')
+      parsed = load_parsed(cache_path)
+      previous_parsed = dict(parsed)
+      unsaved = self.unsaved.setdefault(route, {})
+      active = failed = False
+      for segment, folder in segments:
+        writing, fingerprint = states[folder]
+        if writing:
+          active = True
           continue
-        # Do the work below only when the route changed, or when the logger state changes its status.
-        seen = (segments, [states[folder] for _, folder in segments], endings)
-        last = self.routes.pop(route, None)
-        if last is not None and last[0] == seen and (last[1] or last[2] == idle):
-          self.routes[route] = last
+        if fingerprint is None:
           continue
-        state_path = summary_path(self.root, route).with_suffix('.segments')
-        saved = json.loads(state_path.read_text()) if state_path.exists() else {}
-        previous_saved = None
-        cache_path = state_path.with_suffix('.parsed')
-        parsed = load_parsed(cache_path)
-        previous_parsed = dict(parsed)
-        unsaved = self.unsaved.setdefault(route, {})
-        active = failed = False
-        for segment, folder in segments:
-          writing, fingerprint = states[folder]
-          if writing:
-            active = True
-            continue
-          if fingerprint is None:
-            continue
-          key = str(segment)
-          if key in saved and parsed.get(key) == list(fingerprint):
-            continue
-          if unsaved.get(key, (None,))[0] != fingerprint:
-            try:
-              unsaved[key] = (fingerprint, segment_summary(os.path.join(folder, fingerprint[0])))
-            except Exception:
-              cloudlog.exception('route summary log parse failed')
-              failed = True
-              continue
-          part = unsaved[key][1]
-          previous_saved = previous_saved or json.dumps(saved, sort_keys=True)
-          saved[key] = {**part, 'info': {**saved.get(key, {}).get('info', {}), **part['info']}}
-          parsed[key] = list(fingerprint)
-        if previous_saved is not None and json.dumps(saved, sort_keys=True) != previous_saved:
-          save_json(state_path, saved)
-        if parsed != previous_parsed:
-          save_json(cache_path, {'version': PARSER_VERSION, 'segments': parsed})
-        del self.unsaved[route]
-        parts = sorted((int(segment), value) for segment, value in saved.items())
-        # A failed log is tried again in the next pass.
-        done = None if failed else (seen, active or not parts or parts[-1][1]['ended'], idle)
-        if not parts:
-          if done is not None:
-            self.routes[route] = done
+        key = str(segment)
+        if key in saved and parsed.get(key) == list(fingerprint):
           continue
-        values = [part for _, part in parts]
-        timed = next((part for part in values if part['startTime'] is not None and not part.get('timeEstimated', True)), values[0])
-        start = timed['startTime']
-        # initData is a route-start timestamp repeated in every segment.
-        summary = {
-          'version': 1,
-          'routeId': route,
-          'status': 'complete' if not active and (idle or values[-1]['ended']) else 'unfinished',
-          'startTime': start,
-          'timeEstimated': timed.get('timeEstimated', True),
-          'info': {key: value for part in reversed(values) for key, value in part.get('info', {}).items()},
-        }
-        for field in ('distanceMeters', 'engagedSeconds'):
-          valid = [part[field] for part in values if part[field] is not None]
-          summary[field] = round(sum(valid), 3) if valid else None
-        ends = [segment * 60 + part['durationSeconds'] for segment, part in parts if part['durationSeconds'] is not None]
-        summary['durationSeconds'] = round(max(ends), 3) if ends else None
-        summary['coords'] = [[round(t + segment * 60, 3), lat, lon] for segment, part in parts for t, lat, lon in part.get('coords', [])]
-        events: list[dict] = []
-        summary['events'] = events
-        for segment, part in parts:
-          for event in part.get('events', []):
-            item = {**event, 'start': round(event['start'] + segment * 60, 3), 'end': round(event['end'] + segment * 60, 3)}
-            previous = events[-1] if events else None
-            if previous and 0 <= item['start'] - previous['end'] < 0.05 and all(previous.get(k) == item.get(k) for k in ('state', 'alert', 'severity')):
-              previous['end'] = item['end']
-            else:
-              events.append(item)
-        summary['startLocation'] = next((p['startLocation'] for p in values if p['startLocation']), None)
-        summary['endLocation'] = next((p['endLocation'] for p in reversed(values) if p['endLocation']), None)
-        path = summary_path(self.root, route)
-        old = json.loads(path.read_text()) if path.exists() else None
-        if old != summary:
-          save_json(path, summary)
+        if unsaved.get(key, (None,))[0] != fingerprint:
+          try:
+            unsaved[key] = (fingerprint, {**segment_summary(os.path.join(folder, fingerprint[0])), 'files': recorded_files(folder)})
+          except Exception:
+            cloudlog.exception('route summary log parse failed')
+            failed = True
+            continue
+        part = unsaved[key][1]
+        previous_saved = previous_saved or json.dumps(saved, sort_keys=True)
+        saved[key] = {**part, 'info': {**saved.get(key, {}).get('info', {}), **part['info']}}
+        parsed[key] = list(fingerprint)
+      if previous_saved is not None and json.dumps(saved, sort_keys=True) != previous_saved:
+        save_json(state_path, saved)
+      if parsed != previous_parsed:
+        save_json(cache_path, {'version': PARSER_VERSION, 'segments': parsed})
+      del self.unsaved[route]
+      parts = sorted((int(segment), value) for segment, value in saved.items())
+      # A failed log is tried again in the next pass.
+      done = None if failed else (seen, active or not parts or parts[-1][1]['ended'], idle)
+      if not parts:
         if done is not None:
           self.routes[route] = done
-
-
-def recover_counters(root, params, conflict_route, highest):
-  with recording_lock(root) as idle:
-    if not idle or not params.get_bool('IsOffroad'):
-      return False
-    directory = Path(root) / '.summaries'
-    journal = directory / 'rename-plan.json'
-    if journal.exists():
-      plan = json.loads(journal.read_text())
-    else:
-      candidates = sorted(
-        p.stem for p in directory.glob('*.json') if p.stem >= conflict_route and ROUTE.fullmatch(p.stem + '--0') and not p.with_suffix('.uploaded').exists()
-      )
-      next_count = max(highest + 1, int(params.get('RouteCount') or 0))
-      if next_count + len(candidates) > 0xFFFFFFFF:
-        raise RuntimeError('Route counter exhausted')
-      plan = {route: f'{next_count + i:08x}--{route.split("--")[1]}' for i, route in enumerate(candidates)}
-      save_json(journal, plan)
-    for old, new in plan.items():
-      for folder in Path(root).glob(old + '--*'):
-        folder.rename(folder.with_name(new + folder.name[len(old) :]))
-      source = summary_path(root, old)
-      if source.exists():
-        value = json.loads(source.read_text())
-        value['routeId'] = new
-        save_json(summary_path(root, new), value)
-        source.unlink()
-      for suffix in ('.segments', '.parsed', '.encryption'):
-        state = source.with_suffix(suffix)
-        if state.exists():
-          state.rename(summary_path(root, new).with_suffix(suffix))
-    if plan:
-      params.put('RouteCount', max(int(params.get('RouteCount') or 0), max(int(v[:8], 16) for v in plan.values()) + 1), block=True)
-    journal.unlink(missing_ok=True)
-    return True
+        continue
+      values = [part for _, part in parts]
+      # initData is a route-start timestamp repeated in every segment.
+      timed = next((part for part in values if part['startTime'] is not None and not part.get('timeEstimated', True)), values[0])
+      summary = recording_summary(route, parts, 'complete' if not active and (idle or values[-1]['ended']) else 'recording', timed)
+      path = summary_path(self.root, route)
+      old = json.loads(path.read_text()) if path.exists() else None
+      if old != summary:
+        save_json(path, summary)
+      if done is not None:
+        self.routes[route] = done
 
 
 def main():

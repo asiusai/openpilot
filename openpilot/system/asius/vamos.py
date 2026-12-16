@@ -4,6 +4,7 @@ The program never reads the device root secret. The agent signs and unwraps for 
 """
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
@@ -14,9 +15,10 @@ import time
 from functools import cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from openpilot.system.asius.identity import is_identity
-from openpilot.system.asius.session import unb64
+from openpilot.system.asius.session import b64, unb64
 
 AUTHORIZED_APPS = Path(os.environ.get("VAMOS_DATA", "/data/vamos")) / "authorized-apps.json"
 PAIRING = Path(os.environ.get("VAMOS_AGENT_RUN", "/run/vamos/agent")) / "pairing"
@@ -173,12 +175,15 @@ class DeviceKeys:
     """base64url X-Wing public key"""
     return self.public()["storageKey"]
 
-  def sign_token(self, purpose: str, claims: dict) -> str:
-    """An Asius JWT: navigation and turn (claims method, path), storage-home (claims storage)."""
-    return self.request("sign", {"purpose": purpose, "claims": claims})["token"]
+  def authorization(self, method: str, url: str, body: bytes = b"") -> str:
+    """`Authorization` value of one Asius API or storage request (API schema/request-proof.ts). `url` includes the query."""
+    parts = urlsplit(url)
+    request = {"aud": f"{parts.scheme}://{parts.netloc}", "method": method, "path": parts.path + (f"?{parts.query}" if parts.query else ""),
+               "bodyHash": b64(hashlib.sha256(body).digest())}
+    return self.request("sign", {"purpose": "request", "request": request})["authorization"]
 
   def sign_storage(self, purpose: str, document: dict) -> str:
-    """base64url signature of a storage-request, storage-access, or storage-index document"""
+    """base64url signature of a storage-access or storage-index document"""
     return self.request("sign", {"purpose": purpose, "document": document})["signature"]
 
   def unwrap_recording_key(self, key_id: str, grant: dict) -> bytes:

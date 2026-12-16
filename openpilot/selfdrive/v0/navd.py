@@ -113,20 +113,13 @@ class AsiusRouteEngine(RouteEngine):
     if lang is not None:
       lang = lang.replace('main_', '')
 
-    params = {
-      'geometries': 'geojson',
-      'overview': 'full',
-      'steps': 'true',
-      'banner_instructions': 'true',
-      'alternatives': 'false',
-      'language': lang,
-    }
+    origin, target = self.last_position, destination
+    params = {'from': f'{origin[0]:.6f},{origin[1]:.6f}', 'to': f'{target[0]:.6f},{target[1]:.6f}', 'alternatives': 'false', 'language': lang}
     if self.last_bearing is not None:
-      params['bearings'] = f"{(self.last_bearing + 360) % 360:.0f},90;"
+      params['bearing'] = str(round(self.last_bearing) % 360)
 
-    coords_str = ';'.join(f'{lon},{lat}' for lon, lat in (self.last_position, destination))
     try:
-      r = request_json('/directions/v5/mapbox/driving-traffic/' + coords_str, params, params=self.params, destination=request)
+      r = request_json('/directions', params, params=self.params, destination=request)
       if self.params.get("NavDestination") != request:
         return
       if len(r['routes']):
