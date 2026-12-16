@@ -1,7 +1,7 @@
 from openpilot.common.params import Params
-from openpilot.common.hardware import AGNOS, PC
+from openpilot.common.hardware import PC
 from openpilot.common.swaglog import cloudlog
-from openpilot.system.asius.identity import get_device_identity, provision_agnos_identity
+from openpilot.system.asius.identity import get_device_identity
 
 # The value of openpilot.system.athena.registration. That module loads the HTTP and
 # JWT libraries, which this registration does not use: 0.3 s of each manager start.
@@ -11,8 +11,6 @@ UNREGISTERED_DONGLE_ID = "UnregisteredDevice"
 def register(show_spinner=False) -> str:
   params = Params()
   try:
-    if AGNOS and provision_agnos_identity():
-      cloudlog.warning("created the device identity")
     dongle_id = get_device_identity()
   except Exception:
     dongle_id = UNREGISTERED_DONGLE_ID
