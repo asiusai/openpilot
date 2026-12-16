@@ -5,7 +5,7 @@ from openpilot.common.params import Params
 from openpilot.common.version import terms_version, training_version
 
 
-TERMS_URL = "https://comma.ai/terms"
+TERMS_URL = "https://asius.ai/terms-of-service"
 
 # The app shows these pages before the first drive, as the comma four setup does.
 TRAINING_PAGES = [
@@ -45,8 +45,8 @@ TRAINING_PAGES = [
 def onboarding_content() -> dict:
   return {
     "terms": {"version": terms_version, "title": "openpilot terms", "url": TERMS_URL, "items": [
-      "openpilot is open-source driver assistance software from comma.ai.",
-      "Read and accept its terms before you use it.",
+      "openpilot is open-source driver assistance software.",
+      "Read and accept the Asius terms before you use it.",
     ]},
     "training": {"version": training_version, "pages": TRAINING_PAGES},
   }
