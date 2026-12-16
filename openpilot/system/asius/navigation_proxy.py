@@ -22,8 +22,7 @@ import requests
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
-from openpilot.system.asius.identity import get_device_identity
-from openpilot.system.asius.vamos import sign_jwt
+from openpilot.system.asius.vamos import device_keys
 from openpilot.system.asius.service_hosts import api_origin
 
 PROXY_METHODS = {"claimNavigationRequest", "writeNavigationResponse", "releaseNavigationRequest"}
@@ -37,8 +36,7 @@ REQUEST_PATH = re.compile(r"/(?:search/searchbox/v1/(?:suggest|retrieve/[a-zA-Z0
 
 
 def navigation_token(path):
-  return sign_jwt({'type': 'navigation', 'aud': 'asius-navigation', 'identity': get_device_identity(),
-                   'method': 'GET', 'path': path}, expiry_seconds=60)
+  return device_keys().sign_token('navigation', {'method': 'GET', 'path': path})
 
 
 def _read_limited(response: requests.Response, max_bytes: int, error_cls=ValueError, message: str = "Navigation response is too large") -> bytes:

@@ -1,19 +1,18 @@
 import json
 import math
-import os
 import signal
 import socket
 import time
 from dataclasses import dataclass
 
 from openpilot.cereal import log
+from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL as AGENT_PROTOCOL
 
 STARTUP_GRACE = 30.
 OFFROAD_SLEEP_TIMEOUT = 30.
 RUNTIME_HZ = 20.
 STARTED_AT = time.monotonic()
 LED_FULL_SCALE_MA = 18.52
-AGENT_SOCKET = os.environ.get("VAMOS_AGENT_SOCKET", "/run/vamos/agent/agent.sock")
 AGENT_RECONNECT_SECONDS = 2.
 ORANGE_RGB = (255, 32, 0)
 BOOT_BRIGHTNESS = 5  # Default before camera exposure is available.
@@ -270,6 +269,7 @@ class AgentLeds:
       sock.connect(self.path)
       sock.setblocking(False)
       self.sock, self.buffer, self.last = sock, b"", None
+      self._send({"type": "hello", "protocol": AGENT_PROTOCOL, "name": "openpilot", "methods": []})
       self._send({"type": "subscribe", "events": ["button"]})
       return True
     except OSError:

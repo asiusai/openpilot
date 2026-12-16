@@ -1,10 +1,7 @@
-from pathlib import Path
-
-from openpilot.system.asius.pqc import BASE58, ROOT_FILE_BYTES, RootIdentity
+from openpilot.system.asius.pqc import BASE58
 
 IDENTITY_HASH_BYTES = 32
 DONGLE_ID_LEN = 44
-PRIVATE_KEY_PATH = Path("/persist/asius/identity.seed")
 
 
 def base58_decode(value: str) -> int:
@@ -35,12 +32,7 @@ def is_identity(value: str | None) -> bool:
     return False
 
 
-def get_device_private_key() -> RootIdentity:
-  with PRIVATE_KEY_PATH.open('rb') as source:
-    return RootIdentity.from_file_bytes(source.read(ROOT_FILE_BYTES + 1))
-
-
 def get_device_identity() -> str:
-  # VamOS provisions the identity before workloads start. Never create a key in
-  # the root overlay when /persist is missing, read-only, or damaged.
-  return get_device_private_key().identity()
+  # The VamOS agent holds the device key. The program never reads or creates one.
+  from openpilot.system.asius.vamos import device_keys
+  return device_keys().identity

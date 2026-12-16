@@ -1,18 +1,29 @@
-"""Read-only access to VamOS agent state: paired apps and Bluetooth pairing. The agent writes it (VamOS docs/agent.md)."""
+"""VamOS agent access: device keys over the program socket, and read-only agent state (paired apps, Bluetooth pairing).
+
+The program never reads the device root secret. The agent signs and unwraps for it (VamOS docs/agent.md, "Device keys").
+"""
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
+import socket
+import threading
 import time
+from functools import cache
 from pathlib import Path
+from typing import Any
 
-from openpilot.system.asius import xwing
-from openpilot.system.asius.identity import get_device_private_key, is_identity
-from openpilot.system.asius.session import b64, canonical, unb64
+from openpilot.system.asius.identity import is_identity
+from openpilot.system.asius.session import unb64
 
 AUTHORIZED_APPS = Path(os.environ.get("VAMOS_DATA", "/data/vamos")) / "authorized-apps.json"
 PAIRING = Path(os.environ.get("VAMOS_AGENT_RUN", "/run/vamos/agent")) / "pairing"
+AGENT_SOCKET = os.environ.get("VAMOS_AGENT_SOCKET", "/run/vamos/agent/agent.sock")
+PROTOCOL = 1  # program socket protocol (VamOS docs/agent.md)
+CONNECT_TIMEOUT_S = 30.
+REQUEST_TIMEOUT_S = 10.
 CONFIRM_SECONDS = 30.
 ANNOUNCEMENTS = ('started', 'success', 'failed', 'busy')
 
@@ -21,7 +32,8 @@ def wall_time() -> float:
   return time.time()  # noqa: TID251
 
 
-def decode_storage_public_key(value: str) -> xwing.PublicKey:
+def decode_storage_public_key(value: str):
+  from openpilot.system.asius import xwing
   if not isinstance(value, str) or len(value) != 1622:
     raise ValueError('Invalid recording public key')
   return xwing.PublicKey(unb64(value))
@@ -64,13 +76,118 @@ def load_authorized_apps() -> dict[str, dict[str, str | int]]:
   return {key: dict(record) for key, record in apps.items()}
 
 
-def sign_jwt(payload: dict, expiry_seconds: int) -> str:
-  now = int(wall_time())
-  key = get_device_private_key()
-  header = {"alg": "ML-DSA-65", "typ": "JWT", "key": b64(key.public_key().public_bytes_raw())}
-  body = {**payload, "iat": now, "nbf": now, "exp": now + expiry_seconds}
-  signed = f"{b64(canonical(header))}.{b64(canonical(body))}"
-  return f"{signed}.{b64(key.sign(signed.encode()))}"
+class AgentError(RuntimeError):
+  pass
+
+
+class DeviceKeys:
+  """The device identity through the VamOS agent. One connection per process; requests are serialized."""
+
+  def __init__(self, path: str = AGENT_SOCKET):
+    self.path = path
+    self.lock = threading.Lock()
+    self.ids = itertools.count(1)
+    self.file: Any = None
+    self.device: dict[str, str] | None = None
+
+  def _connect(self) -> None:
+    deadline = time.monotonic() + CONNECT_TIMEOUT_S
+    while True:
+      sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      try:
+        sock.settimeout(REQUEST_TIMEOUT_S)
+        sock.connect(self.path)
+        break
+      except OSError:
+        sock.close()
+        if time.monotonic() >= deadline:
+          raise AgentError("The VamOS agent is not running") from None
+        time.sleep(0.5)
+    self.file = sock.makefile("rwb")
+    reply = self._exchange({"type": "hello", "protocol": PROTOCOL, "name": "openpilot", "methods": []}, "hello")
+    device = reply.get("device")
+    if not isinstance(device, dict) or not all(isinstance(device.get(k), str) for k in ("identity", "signingKey", "storageKey")):
+      raise AgentError("The device identity is unavailable")
+    self.device = device
+
+  def _exchange(self, message: dict, reply_type: str, reply_id: int | None = None) -> dict:
+    self.file.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+    self.file.flush()
+    while True:
+      line = self.file.readline()
+      if not line:
+        raise AgentError("The VamOS agent closed the connection")
+      reply = json.loads(line)
+      if reply.get("type") == "error":
+        raise AgentError(str((reply.get("error") or {}).get("message", "Agent error")))
+      if reply.get("type") == reply_type and reply.get("id") == reply_id:
+        return reply
+
+  def _close(self) -> None:
+    if self.file is not None:
+      try:
+        self.file.close()
+      except OSError:
+        pass
+    self.file = None
+
+  def public(self) -> dict[str, str]:
+    with self.lock:
+      if self.file is None:
+        try:
+          self._connect()
+        except (OSError, ValueError):
+          self._close()
+          raise
+      assert self.device is not None
+      return self.device
+
+  def request(self, method: str, params: dict) -> dict:
+    with self.lock:
+      for attempt in range(2):
+        try:
+          if self.file is None:
+            self._connect()
+          request_id = next(self.ids)
+          reply = self._exchange({"type": "request", "id": request_id, "method": method, "params": params}, "reply", request_id)
+          break
+        except (OSError, ValueError, AgentError):
+          self._close()
+          if attempt:
+            raise
+    if "error" in reply:
+      raise AgentError(str((reply["error"] or {}).get("message", "Agent error")))
+    return reply["result"]
+
+  @property
+  def identity(self) -> str:
+    return self.public()["identity"]
+
+  @property
+  def signing_key(self) -> str:
+    """base64url ML-DSA-65 public key"""
+    return self.public()["signingKey"]
+
+  @property
+  def storage_key(self) -> str:
+    """base64url X-Wing public key"""
+    return self.public()["storageKey"]
+
+  def sign_token(self, purpose: str, claims: dict) -> str:
+    """An Asius JWT: navigation and turn (claims method, path), storage-home (claims storage)."""
+    return self.request("sign", {"purpose": purpose, "claims": claims})["token"]
+
+  def sign_storage(self, purpose: str, document: dict) -> str:
+    """base64url signature of a storage-request, storage-access, or storage-index document"""
+    return self.request("sign", {"purpose": purpose, "document": document})["signature"]
+
+  def unwrap_recording_key(self, key_id: str, grant: dict) -> bytes:
+    return unb64(self.request("unwrapRecordingKey", {"keyId": key_id, "grant": grant})["key"])
+
+
+@cache
+def device_keys() -> DeviceKeys:
+  return DeviceKeys()
 
 
 def read_confirmation(root: Path = PAIRING, now: float | None = None) -> dict | None:

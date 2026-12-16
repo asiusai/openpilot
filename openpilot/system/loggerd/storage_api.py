@@ -8,12 +8,12 @@ from urllib.parse import urlsplit
 
 import requests
 from cryptography.hazmat.primitives import hashes
-from openpilot.system.asius.pqc import RootIdentity
+from cryptography.hazmat.primitives.asymmetric import mldsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from openpilot.system.loggerd.storage_upload_queue import ProgressReader
-from openpilot.system.asius.vamos import decode_storage_public_key, wall_time
+from openpilot.system.asius.vamos import DeviceKeys, decode_storage_public_key, wall_time
 from openpilot.system.asius.session import b64 as b64url, canonical, unb64
 
 PROTOCOL_VERSION = 2
@@ -43,9 +43,9 @@ def wrap_folder_key(owner: str, key_id: str, recipient: dict[str, str], folder_k
   return {key: value for key, value in aad.items() if key != "owner"} | {"ciphertext": b64url(ciphertext)}
 
 
-def access_document(private_key: RootIdentity, state: dict[str, Any], readers: list[dict[str, str]]) -> dict[str, Any]:
-  owner = private_key.identity()
-  device = {"publicKey": owner, "storagePublicKey": b64url(private_key.storage_key().public_key().public_bytes_raw())}
+def access_document(signer: DeviceKeys, state: dict[str, Any], readers: list[dict[str, str]]) -> dict[str, Any]:
+  owner = signer.identity
+  device = {"publicKey": owner, "storagePublicKey": signer.storage_key}
   recipients = list({reader["publicKey"]: reader for reader in [*readers, device]}.values())
   keys = []
   for entry in state["keys"]:
@@ -58,24 +58,23 @@ def access_document(private_key: RootIdentity, state: dict[str, Any], readers: l
   unsigned = {
     "v": PROTOCOL_VERSION,
     "owner": owner,
-    "signingKey": b64url(private_key.public_key().public_bytes_raw()),
+    "signingKey": signer.signing_key,
     "version": state["version"],
     "updatedAt": int(wall_time() * 1000),
     "activeKey": state["activeKey"],
     "authorizedApps": state.get("authorizedApps", []),
     "keys": keys,
   }
-  return unsigned | {"signature": b64url(private_key.sign(canonical(unsigned)))}
+  return unsigned | {"signature": signer.sign_storage("storage-access", unsigned)}
 
 
-def recover_state(private_key: RootIdentity, document: dict[str, Any], readers: list[dict[str, str]],
+def recover_state(signer: DeviceKeys, document: dict[str, Any], readers: list[dict[str, str]],
                   authorized_apps: list[str] | None = None) -> dict[str, Any]:
-  owner = private_key.identity()
-  if (document.get("v") != PROTOCOL_VERSION or document.get("owner") != owner
-      or document.get("signingKey") != b64url(private_key.public_key().public_bytes_raw())):
+  owner = signer.identity
+  if document.get("v") != PROTOCOL_VERSION or document.get("owner") != owner or document.get("signingKey") != signer.signing_key:
     raise ValueError("access document owner mismatch")
   unsigned = {key: value for key, value in document.items() if key != "signature"}
-  private_key.public_key().verify(unb64(document["signature"]), canonical(unsigned))
+  mldsa.MLDSA65PublicKey.from_public_bytes(unb64(signer.signing_key)).verify(unb64(document["signature"]), canonical(unsigned))
   recovered = []
   previous_active_recipients: set[str] = set()
   for entry in document["keys"]:
@@ -84,13 +83,7 @@ def recover_state(private_key: RootIdentity, document: dict[str, Any], readers: 
     grant = next(grant for grant in entry["grants"] if grant["to"] == owner)
     if grant.get('v') != PROTOCOL_VERSION or grant.get('alg') != GRANT_ALGORITHM or grant.get('from') != owner or grant.get('keyId') != entry['id']:
       raise ValueError('Invalid recording grant')
-    shared = private_key.storage_key().decapsulate(unb64(grant['kem']))
-    wrap_key = HKDF(algorithm=hashes.SHA384(), length=32, salt=f"asius-data-access-xwing-v1:{owner}:{entry['id']}".encode(),
-                    info=f"{owner}:{owner}".encode()).derive(shared)
-    aad = {key: value for key, value in grant.items() if key != 'ciphertext'} | {'owner': owner}
-    iv = unb64(grant["iv"])
-    ciphertext = unb64(grant["ciphertext"])
-    folder_key = AESGCM(wrap_key).decrypt(iv, ciphertext, canonical(aad))
+    folder_key = signer.unwrap_recording_key(entry['id'], grant)
     recovered.append({"id": entry["id"], "createdAt": entry["createdAt"], "key": b64url(folder_key)})
   active_key = document["activeKey"]
   current_recipients = {reader["publicKey"] for reader in readers}
@@ -144,10 +137,10 @@ def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any
 
 
 class StorageApiClient:
-  def __init__(self, base_url: str, private_key: RootIdentity):
+  def __init__(self, base_url: str, keys: DeviceKeys):
     self.base_url = base_url.rstrip("/")
-    self.private_key = private_key
-    self.owner = private_key.identity()
+    self.keys = keys
+    self.owner = keys.identity
     self.session = requests.Session()
     self._config: dict[str, Any] | None = None
 
@@ -156,14 +149,14 @@ class StorageApiClient:
     claims = {
       "v": PROTOCOL_VERSION,
       "identity": self.owner,
-      "signingKey": b64url(self.private_key.public_key().public_bytes_raw()),
+      "signingKey": self.keys.signing_key,
       "method": method,
       "path": path,
       "bodyHash": b64url(hashlib.sha256(encoded).digest()),
       "scope": "asius-storage-request-pq-v1",
       "timestamp": int(wall_time()),
     }
-    signature = b64url(self.private_key.sign(canonical(claims)))
+    signature = self.keys.sign_storage("storage-request", claims)
     token = b64url(canonical(claims | {"signature": signature}))
     return encoded, f"Data {token}"
 
