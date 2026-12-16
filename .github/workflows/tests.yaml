@@ -219,3 +219,20 @@ jobs:
         with:
           name: ui-report-${{ inputs.run_number || '1' }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master' || github.event.number }}
           path: openpilot/selfdrive/ui/tests/diff/report
+
+  cbmc:
+    name: cbmc (pandad)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install CBMC 6.11.0
+        run: |
+          curl -fsSL https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/ubuntu-24.04-cbmc-6.11.0-Linux.deb -o /tmp/cbmc.deb
+          echo "b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8  /tmp/cbmc.deb" | sha256sum -c -
+          sudo dpkg -i /tmp/cbmc.deb
+          rm -f /tmp/cbmc.deb
+      - name: Run pandad CBMC formal proofs
+        run: ./openpilot/selfdrive/pandad/cbmc/run_cbmc.sh
