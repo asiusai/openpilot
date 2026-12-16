@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from typing import Any, BinaryIO
@@ -137,6 +136,18 @@ def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any
   return ENCRYPTION_MAGIC + len(encoded_header).to_bytes(4, "big") + encoded_header + ciphertext
 
 
+class StorageError(requests.HTTPError):
+  """A failed storage request. `code` is the Asius error code (api/schema/errors.ts); clients match only the code."""
+
+  def __init__(self, response: requests.Response):
+    try:
+      error = response.json()["error"]
+      self.code, self.etag = str(error["code"]), error.get("etag")
+    except (ValueError, KeyError, TypeError):
+      self.code, self.etag = "internal", None
+    super().__init__(f"Storage request failed: {self.code}", response=response)
+
+
 class StorageApiClient:
   def __init__(self, base_url: str, keys: DeviceKeys):
     self.base_url = base_url.rstrip("/")
@@ -145,27 +156,13 @@ class StorageApiClient:
     self.session = requests.Session()
     self._config: dict[str, Any] | None = None
 
-  def authorization(self, method: str, path: str, body: Any = None) -> tuple[bytes, str]:
-    encoded = b"" if body is None else canonical(body)
-    claims = {
-      "v": PROTOCOL_VERSION,
-      "identity": self.owner,
-      "signingKey": self.keys.signing_key,
-      "method": method,
-      "path": path,
-      "bodyHash": b64url(hashlib.sha256(encoded).digest()),
-      "scope": "asius-storage-request-pq-v1",
-      "timestamp": int(wall_time()),
-    }
-    signature = self.keys.sign_storage("storage-request", claims)
-    token = b64url(canonical(claims | {"signature": signature}))
-    return encoded, f"Data {token}"
-
   def request(self, method: str, path: str, body: Any = None) -> requests.Response:
-    encoded, authorization = self.authorization(method, path, body)
-    headers = {"Authorization": authorization, **({"Content-Type": "application/json"} if encoded else {})}
-    response = self.session.request(method, self.base_url + path, data=encoded or None, headers=headers, timeout=30, allow_redirects=False)
-    response.raise_for_status()
+    encoded = b"" if body is None else canonical(body)
+    url = self.base_url + path
+    headers = {"Authorization": self.keys.authorization(method, url, encoded), **({"Content-Type": "application/json"} if encoded else {})}
+    response = self.session.request(method, url, data=encoded or None, headers=headers, timeout=30, allow_redirects=False)
+    if not response.ok:
+      raise StorageError(response)
     return response
 
   def put_access(self, document: dict[str, Any]) -> None:
@@ -177,7 +174,8 @@ class StorageApiClient:
   def get_config(self) -> dict[str, Any]:
     if self._config is None:
       response = self.session.get(f"{self.base_url}/v1/config", timeout=10, allow_redirects=False)
-      response.raise_for_status()
+      if not response.ok:
+        raise StorageError(response)
       self._config = response.json()
     return self._config
 
@@ -220,7 +218,10 @@ class StorageApiClient:
       raise RuntimeError("Storage server returned an invalid upload URL")
     stream = ProgressReader(source, path, content_length)
     response = self.session.put(upload_url, data=stream, headers=signed["headers"], timeout=120, allow_redirects=False)
-    response.raise_for_status()
+    if not response.ok:
+      raise StorageError(response)
+    # Self-hosted storage answers 204, S3 answers 200. The uploader counts only 200 as success.
+    response.status_code = 200
     self.complete_upload(path, checksum)
     stream.complete()
     return response
