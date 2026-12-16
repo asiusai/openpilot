@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from openpilot.system.asius.session import b64 as b64url
+from openpilot.system.loggerd.storage_api import PROTOCOL_VERSION
 
 
 class InvalidRecordingError(ValueError):
@@ -524,7 +525,7 @@ def _build_mp4(source: str | Path, cenc: tuple[bytes, bytes] | None) -> tuple[by
     fragment["timeMs"] = round(start_time * 1000)
     fragment["durationMs"] = max(1, round(duration * 1000))
   media = {
-    "v": 2,
+    "v": PROTOCOL_VERSION,
     **({"alg": "CENC-A256CTR", "kid": b64url(cenc[1])} if cenc is not None else {"alg": "none"}),
     "codec": primary.codec,
     "startOffsetMs": recording_start_offset(clear, moov),
