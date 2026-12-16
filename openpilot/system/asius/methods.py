@@ -67,7 +67,6 @@ LIVE_STATE_SERVICES = [
 parameter_editor = ParameterEditor(SAVE_PARAMS_BLOCKED_KEYS)
 LIVE_STATE_PARAM_KEYS = [
   "NavigationEnabled",
-  "ShareDrivingData",
   "OpenpilotEnabledToggle",
   "DisengageOnAccelerator",
   "AlwaysOnDM",
@@ -281,13 +280,19 @@ STREAM_VALIDATORS = {"sdp": regex(r'[\x20-\x7e\r\n]*'), "cameras": list_of(one_o
                      "bridgeServicesOut": list_of(one_of(*messaging.SERVICE_LIST)), "enabled": boolean, "inCar": boolean}
 
 
-@dispatcher.add_method(**STREAM_VALIDATORS)
-def startStream(sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True, inCar: bool = False) -> dict:
-  return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar)
+def stream_method(role: str):
+  """startStream for one caller. Only the write role sends messages into the car (testJoystick)."""
+  local = Dispatcher()
+
+  @local.add_method(**STREAM_VALIDATORS)
+  def startStream(sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True, inCar: bool = False) -> dict:
+    return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar, role=role)
+
+  return local["startStream"]
 
 
 def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
-                 inCar: bool = False, local_address: str | None = None) -> dict:
+                 inCar: bool = False, local_address: str | None = None, role: str = "write") -> dict:
   from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
   if len(set(cameras)) != len(cameras):
     raise ValueError("cameras must contain unique road, wideRoad or driver names")
@@ -295,7 +300,7 @@ def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], e
   cp_bytes = Params().get("CarParamsPersistent")
   if cp_bytes is not None:
     with _car_capnp.CarParams.from_bytes(cp_bytes) as CP:
-      if CP.notCar and not inCar and cameras:
+      if CP.notCar and not inCar and cameras and role == "write":
         bridge_services_in.append("testJoystick")
   # webrtcd owns the streaming lifetime, including ignition transitions.
   wait_for_webrtcd()
@@ -482,9 +487,9 @@ def acceptTerms(version: str) -> dict:
   return onboarding.accept(version)
 
 
-@dispatcher.add_method(version=_string, recordFront=boolean, shareDrivingData=boolean)
-def completeTraining(version: str, recordFront: bool, shareDrivingData: bool) -> dict:
-  return onboarding.complete(version, recordFront, shareDrivingData)
+@dispatcher.add_method(version=_string, recordFront=boolean)
+def completeTraining(version: str, recordFront: bool) -> dict:
+  return onboarding.complete(version, recordFront)
 
 
 @dispatcher.add_method
