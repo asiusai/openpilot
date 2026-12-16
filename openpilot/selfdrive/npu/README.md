@@ -38,7 +38,7 @@ the weights of the matrices and filters in their natural order, int16 or int8, w
 as the DSP reads them. Its metadata has the SHA-256 of its source, the places of the outputs, and the program of [`layout.py`](layout.py).
 `layout.py` puts the tensors into the tiles of the matrix engine when `hexagond` loads them, and checks the SHA-256 of the result (`dsp_sha256`).
 Any safetensors reader opens the files, for example `safetensors` or tinygrad's `safe_load`. `tools/lfs.sh` skips comma's model files
-on a Dragon and these files on a comma device. The tests download a skipped file when they need it.
+on a Dragon. The tests download a skipped file when they need it.
 
 The conversion runs on a PC, in [`convert`](convert):
 
