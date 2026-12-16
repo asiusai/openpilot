@@ -31,7 +31,7 @@ def peer_methods(sender: str) -> dict:
 
 
 def method_names() -> list[str]:
-  names = set(methods.dispatcher) | set(peer_methods("")) - {"echo"}
+  names = set(methods.dispatcher) | set(peer_methods(""))
   return sorted(names)
 
 

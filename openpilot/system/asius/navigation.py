@@ -62,20 +62,14 @@ def getRecentNavDestinations():
   return read_recent(Params())
 
 
-def setNavDestination(latitude, longitude, name, address, previewRevision=None, routeIndex=None):
-  try:
-    place = destination(latitude, longitude, name, address)
-  except ValueError as error:
-    return {"success": 0, "error": str(error)}
+def setNavDestination(latitude, longitude, name, address, previewRevision=None, routeIndex=None) -> None:
+  place = destination(latitude, longitude, name, address)
   params = Params()
   with history_lock(params):
     request = {**place, "requestId": secrets.token_hex(16)}
     selected = None
     if previewRevision is not None or routeIndex is not None:
-      try:
-        selected = PreviewStore(params).select(previewRevision, routeIndex, request)
-      except ValueError as error:
-        return {"success": 0, "error": str(error)}
+      selected = PreviewStore(params).select(previewRevision, routeIndex, request)
     recent = [item for item in read_recent(params) if (item["latitude"], item["longitude"]) != (latitude, longitude)]
     params.put(RECENT_DESTINATIONS, [place, *recent][:MAX_RECENT_DESTINATIONS], block=True)
     params.put_bool("NavigationEnabled", True, block=True)
@@ -83,7 +77,6 @@ def setNavDestination(latitude, longitude, name, address, previewRevision=None, 
     if selected is not None:
       route, origin = selected
       RouteStore(params).publish(request, route=route, origin=origin, last_known=True)
-  return {"success": 1}
 
 
 def searchNavigation(query, session, latitude=None, longitude=None, language="en"):
