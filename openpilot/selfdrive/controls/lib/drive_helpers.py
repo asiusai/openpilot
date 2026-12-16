@@ -54,6 +54,19 @@ def get_accel_from_plan(speeds, accels, t_idxs, action_t=DT_MDL):
     a_target = 0.0
   return a_target
 
+
+def get_accel_from_plan_horizon(a_now, speeds, accels, x, y, x_stds, t_idxs, action_t):
+  # Distance along the path (x alone is short in curves and turns)
+  dist = x[0] + np.concatenate(([0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))))
+  ahead = t_idxs >= 2.0
+  t = t_idxs[ahead]
+  # Position reached if current accel holds until new accel acts after action_t
+  x_hold = speeds[0] * t + accels[0] * action_t * (t - action_t / 2)
+  # Slow down early enough not to overshoot the plan, with 1.5 std slack
+  a_slow = min(float(np.min(2 * (dist[ahead] + 1.5 * x_stds[ahead] - x_hold) / (t - action_t) ** 2)), 0.0)
+  # Stop accelerating first if the plan slows down later
+  return max(a_now, 0.0) * float(np.interp(-a_slow, [0.0, 0.3], [1.0, 0.0])) + min(a_now, a_slow)
+
 def curv_from_psis(psi_target, psi_rate, vego, action_t):
   vego = np.clip(vego, MIN_SPEED, np.inf)
   curv_from_psi = psi_target / (vego * action_t)

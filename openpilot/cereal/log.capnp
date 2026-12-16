@@ -141,6 +141,15 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     locationdPermanentErrorDEPRECATED @86;
     paramsdPermanentErrorDEPRECATED @88;
     actuatorsApiUnavailableDEPRECATED @89;
+    turnArmedLeft @107;
+    turnArmedRight @108;
+    desireStarted @109;
+    turning @110;
+    navTurnLeft @111;
+    navTurnRight @112;
+    navKeepLeft @113;
+    navKeepRight @114;
+    navSlowingForTurn @115;
   }
 }
 
@@ -1129,6 +1138,9 @@ struct ModelDataV2 {
     hardBrakePredicted @7 :Bool;
     laneChangeState @8 :LaneChangeState;
     laneChangeDirection @9 :LaneChangeDirection;
+    turnDirection @10 :LaneChangeDirection;
+    desirePulse @11 :Desire;
+    navDesire @12 :Desire;
 
 
     deprecated :group {
@@ -1167,6 +1179,7 @@ struct ModelDataV2 {
     desiredCurvature @0 :Float32;
     desiredAcceleration @1 :Float32;
     shouldStop @2 :Bool;
+    actionAcceleration @3 :Float32;
   }
 
   deprecated :group {
@@ -1248,6 +1261,8 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   shouldStop @37: Bool;
   allowThrottle @38: Bool;
   allowBrake @39: Bool;
+  navTurnSpeed @41 :Float32;  # m/s target entry speed for upcoming nav turn (0 when inactive)
+  navSlowing @42 :Bool;
 
 
   solverExecutionTime @35 :Float32;
@@ -1258,6 +1273,7 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
     lead1 @2;
     lead2 @3;
     e2e @4;
+    nav @5;
   }
 
 
@@ -2457,6 +2473,12 @@ struct NavInstruction {
   speedLimitSign @11 :SpeedLimitSign;
 
   allManeuvers @12 :List(Maneuver);
+
+  maneuverId @13 :UInt64;       # unique per route step, 0 when inactive
+  maneuverAngle @14 :Float32;   # signed turn angle in degrees (+ right, - left)
+  maneuverSpeed @15 :Float32;   # recommended turn entry speed in m/s (0 when no slowdown)
+  maneuverExit @16 :UInt8;      # roundabout exit index (0 if not a roundabout)
+  clearToManeuver @17 :Bool;    # true when no enterable turn-side side street lies before the maneuver
 
   struct Lane {
     directions @0 :List(Direction);

@@ -19,12 +19,18 @@ def main():
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP)
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance'])
-  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters'],
-                           poll='modelV2')
+  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState',
+                            'vehicleParameters', 'navInstruction'],
+                           poll='modelV2',
+                           ignore_alive=['navInstruction'],
+                           ignore_avg_freq=['navInstruction'],
+                           ignore_valid=['navInstruction'])
 
   while True:
     sm.update()
     if sm.updated['modelV2']:
+      if sm.frame % 20 == 0:
+        longitudinal_planner.nav_desires_enabled = params.get_bool("NavDesiresEnabled")
       longitudinal_planner.update(sm)
       longitudinal_planner.publish(sm, pm)
 

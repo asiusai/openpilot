@@ -151,6 +151,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"StorageEncryption", {PERSISTENT, BOOL, "1"}},
     {"StorageUploadState", {PERSISTENT | DONT_LOG, JSON}},
     {"NavRecentDestinations", {PERSISTENT, JSON}},
+    {"NavDesiresEnabled", {PERSISTENT, BOOL, "1"}},
     {"TeslaCoopSteering", {PERSISTENT, BOOL, "1"}},
     {"UpdaterProgress", {CLEAR_ON_MANAGER_START, INT}},
 };

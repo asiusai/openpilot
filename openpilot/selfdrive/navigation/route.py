@@ -33,11 +33,56 @@ def cumulative_distance(route: np.ndarray) -> np.ndarray:
 
 
 def along_path(path: np.ndarray, point) -> tuple[float, float]:
-  """(meters along a (longitude, latitude) path to a point, and the point's distance from the path):
-  the path up to the start of the nearest segment, then straight to the point."""
+  """(meters along a (longitude, latitude) path to a point, and the point's distance from the path)."""
   local, p = local_meters(path, path[0]), local_meters(point, path[0])
-  segment, _, lateral = nearest_segment(local[:-1], local[1:], p)
-  return float(cumulative_distance(path)[segment] + np.linalg.norm(local_meters(point, path[segment]))), lateral
+  cum = cumulative_distance(path)
+  segment, frac, lateral = nearest_segment(local[:-1], local[1:], p)
+  seg_len = float(cum[segment + 1] - cum[segment])
+  along = float(cum[segment]) + frac * seg_len
+  if segment == len(path) - 2 and frac >= 1.0:
+    vec = local[-1] - local[-2]
+    norm = float(np.hypot(vec[0], vec[1]))
+    if norm > 1e-6:
+      overshoot = float(np.dot(p - local[-1], vec) / norm)
+      if overshoot > 0.0:
+        along += overshoot
+  elif segment == 0 and frac <= 0.0:
+    vec = local[1] - local[0]
+    norm = float(np.hypot(vec[0], vec[1]))
+    if norm > 1e-6:
+      undershoot = float(np.dot(p - local[0], vec) / norm)
+      if undershoot < 0.0:
+        along += undershoot
+  return along, lateral
+
+
+def angle_diff_deg(b1: float, b2: float) -> float:
+  """Signed angle from bearing b1 to bearing b2 in degrees (-180, 180], + right / - left."""
+  return float(((b2 - b1 + 180.0) % 360.0) - 180.0)
+
+
+def chord_bearing(path: np.ndarray, from_end: bool = False, window_m: float = 22.0) -> float | None:
+  """Bearing in degrees clockwise from north over a window_m chord at the start or end of a (lon, lat) path."""
+  pts = np.asarray(path, dtype=np.float64).reshape((-1, 2))
+  if len(pts) < 2:
+    return None
+  dist = cumulative_distance(pts)
+  total = float(dist[-1])
+  if total < 2.0:
+    return None
+  local = local_meters(pts, pts[-1 if from_end else 0])
+  if from_end:
+    s0 = max(0.0, total - window_m)
+    p0 = np.array([np.interp(s0, dist, local[:, 0]), np.interp(s0, dist, local[:, 1])])
+    p1 = local[-1]
+  else:
+    s1 = min(total, window_m)
+    p0 = local[0]
+    p1 = np.array([np.interp(s1, dist, local[:, 0]), np.interp(s1, dist, local[:, 1])])
+  vec = p1 - p0
+  if np.hypot(vec[0], vec[1]) < 1.0:
+    return None
+  return float(np.degrees(np.arctan2(vec[0], vec[1])) % 360.0)
 
 
 class RouteTracker:

@@ -602,6 +602,78 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.WARNING: below_steer_speed_alert,
   },
 
+  EventName.desireStarted: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, .2),
+  },
+
+  EventName.turning: {
+    ET.WARNING: Alert(
+      "Turning",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  EventName.turnArmedLeft: {
+    ET.WARNING: Alert(
+      "openpilot will turn left",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  EventName.turnArmedRight: {
+    ET.WARNING: Alert(
+      "openpilot will turn right",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  EventName.navTurnLeft: {
+    ET.WARNING: Alert(
+      "Navigation: Turning Left",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  EventName.navTurnRight: {
+    ET.WARNING: Alert(
+      "Navigation: Turning Right",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  EventName.navKeepLeft: {
+    ET.WARNING: Alert(
+      "Navigation: Keeping Left",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  EventName.navKeepRight: {
+    ET.WARNING: Alert(
+      "Navigation: Keeping Right",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  EventName.navSlowingForTurn: {
+    ET.WARNING: Alert(
+      "Slowing for Turn",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
   EventName.preLaneChangeLeft: {
     ET.WARNING: Alert(
       "Steer Left to Start Lane Change Once Safe",
@@ -1051,6 +1123,69 @@ if HARDWARE.get_device_type() == 'mici':
         "",
         AlertStatus.userPrompt, AlertSize.small,
         Priority.LOW, VisualAlert.none, AudibleAlert.none, .2),
+    },
+    EventName.desireStarted: {
+      ET.WARNING: Alert(
+        "",
+        "",
+        AlertStatus.normal, AlertSize.none,
+        Priority.MID, VisualAlert.none, AudibleAlert.prompt, .2),
+    },
+    EventName.turning: {
+      ET.WARNING: Alert(
+        "Turning",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+    },
+    EventName.turnArmedLeft: {
+      ET.WARNING: Alert(
+        "openpilot will turn left",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+    },
+    EventName.turnArmedRight: {
+      ET.WARNING: Alert(
+        "openpilot will turn right",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+    },
+    EventName.navTurnLeft: {
+      ET.WARNING: Alert(
+        "Nav: Turn Left",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+    },
+    EventName.navTurnRight: {
+      ET.WARNING: Alert(
+        "Nav: Turn Right",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+    },
+    EventName.navKeepLeft: {
+      ET.WARNING: Alert(
+        "Nav: Keep Left",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+    },
+    EventName.navKeepRight: {
+      ET.WARNING: Alert(
+        "Nav: Keep Right",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+    },
+    EventName.navSlowingForTurn: {
+      ET.WARNING: Alert(
+        "Slowing for Turn",
+        "",
+        AlertStatus.normal, AlertSize.small,
+        Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
     },
     EventName.preLaneChangeLeft: {
       ET.WARNING: Alert(

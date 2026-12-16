@@ -39,7 +39,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
-from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
+from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, get_accel_from_plan_horizon, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
@@ -55,20 +55,30 @@ BIG_MODEL_TIMEOUT = 60
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                           lat_action_t: float, long_action_t: float, v_ego: float) -> log.ModelDataV2.Action:
+  plan, plan_stds = model_output['plan'][0], model_output['plan_stds'][0]
+  action_accel = float(model_output['action'][0,1]) if 'action' in model_output else float('nan')
   if 'action' not in model_output:
-    plan = model_output['plan'][0]
-    desired_accel = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
-                                        plan[:,Plan.ACCELERATION][:,0],
-                                        ModelConstants.T_IDXS,
-                                        action_t=long_action_t)
+    base_accel = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
+                                     plan[:,Plan.ACCELERATION][:,0],
+                                     ModelConstants.T_IDXS,
+                                     action_t=long_action_t)
     desired_curvature = get_curvature_from_plan(plan[:,Plan.T_FROM_CURRENT_EULER][:,2],
                                                 plan[:,Plan.ORIENTATION_RATE][:,2],
                                                 ModelConstants.T_IDXS,
                                                 v_ego,
                                                 lat_action_t)
   else:
-    desired_accel = model_output['action'][0,1]
+    base_accel = action_accel
     desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
+  # Use the full plan horizon to slow down early when the model predicts braking (e.g. approaching turns/stops)
+  desired_accel = get_accel_from_plan_horizon(base_accel,
+                                              plan[:,Plan.VELOCITY][:,0],
+                                              plan[:,Plan.ACCELERATION][:,0],
+                                              plan[:,Plan.POSITION][:,0],
+                                              plan[:,Plan.POSITION][:,1],
+                                              plan_stds[:,Plan.POSITION][:,0],
+                                              np.array(ModelConstants.T_IDXS),
+                                              long_action_t)
   stop = should_stop(v_ego, desired_accel)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   if v_ego > MIN_LAT_CONTROL_SPEED:
@@ -78,7 +88,8 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
 
   return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature),
                                 desiredAcceleration=float(desired_accel),
-                                shouldStop=bool(stop))
+                                shouldStop=bool(stop),
+                                actionAcceleration=float(action_accel))
 
 
 class ChestnutGpuState:
@@ -319,10 +330,12 @@ def main(demo=False):
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay"])
+                  "carControl", "controlsState", "lateralDelay", "navInstruction"],
+                 ignore_alive=["navInstruction"], ignore_avg_freq=["navInstruction"], ignore_valid=["navInstruction"])
 
   publish_state = PublishState()
   params = Params()
+  nav_desires_enabled = params.get_bool("NavDesiresEnabled")
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
 
   # setup filter to track dropped frames
@@ -467,9 +480,23 @@ def main(demo=False):
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob)
+      turn_prob = desire_state[log.Desire.turnLeft] + desire_state[log.Desire.turnRight]
+      desire_pred = np.array(modelv2_send.modelV2.meta.desirePrediction).reshape(ModelConstants.DESIRE_PRED_LEN, ModelConstants.DESIRE_PRED_WIDTH)
+      turn_pred = (float(desire_pred[:, log.Desire.turnLeft].max()), float(desire_pred[:, log.Desire.turnRight].max()))
+      keep_pred = (float(desire_pred[:, log.Desire.keepLeft].max()), float(desire_pred[:, log.Desire.keepRight].max()))
+      plan_speedup = float(np.interp(2.0, ModelConstants.T_IDXS, model_output['plan'][0][:, Plan.VELOCITY][:, 0])) - v_ego
+      if run_count % 20 == 1:
+        nav_desires_enabled = params.get_bool("NavDesiresEnabled")
+      nav_instruction = sm['navInstruction'] if (sm.valid['navInstruction'] and sm.alive['navInstruction']) else None
+      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob,
+                turn_prob, turn_pred, plan_speedup, keep_pred,
+                nav_instruction=nav_instruction, nav_desires_enabled=nav_desires_enabled)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
+      modelv2_send.modelV2.meta.turnDirection = DH.turn_direction
+      modelv2_send.modelV2.meta.navDesire = DH.nav_desire
+      if DH.desire in (log.Desire.turnLeft, log.Desire.turnRight, log.Desire.keepLeft, log.Desire.keepRight):
+        modelv2_send.modelV2.meta.desirePulse = DH.desire
 
       fill_driving_model_data(drivingdata_send, modelv2_send)
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, extrinsics_calibration_seen)

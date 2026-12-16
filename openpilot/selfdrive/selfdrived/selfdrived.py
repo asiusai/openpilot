@@ -117,6 +117,8 @@ class SelfdriveD:
 
     self.initialized = False
     self.enabled = False
+    self.prev_lane_change_state = LaneChangeState.off
+    self.prev_turn_direction = LaneChangeDirection.none
     self.active = False
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
@@ -319,6 +321,33 @@ class SelfdriveD:
     if self.excessive_actuation:
       self.events.add(EventName.excessiveActuation)
     # ******************************************************************************************
+
+    # Handle blinker and navigation turn / keep events
+    meta = self.sm['modelV2'].meta
+    if CS.leftBlinker != CS.rightBlinker and CS.vEgo < 17.9 and self.enabled and meta.turnDirection == LaneChangeDirection.none:
+      self.events.add(EventName.turnArmedLeft if CS.leftBlinker else EventName.turnArmedRight)
+    elif self.enabled and meta.navDesire != log.Desire.none and meta.turnDirection == LaneChangeDirection.none:
+      if meta.navDesire == log.Desire.turnLeft:
+        self.events.add(EventName.navTurnLeft)
+      elif meta.navDesire == log.Desire.turnRight:
+        self.events.add(EventName.navTurnRight)
+      elif meta.navDesire == log.Desire.keepLeft:
+        self.events.add(EventName.navKeepLeft)
+      elif meta.navDesire == log.Desire.keepRight:
+        self.events.add(EventName.navKeepRight)
+
+    if self.enabled and self.sm['longitudinalPlan'].navSlowing:
+      self.events.add(EventName.navSlowingForTurn)
+
+    lane_change_started = meta.laneChangeState == LaneChangeState.laneChangeStarting and self.prev_lane_change_state != LaneChangeState.laneChangeStarting
+    turn_started = meta.turnDirection != LaneChangeDirection.none and self.prev_turn_direction == LaneChangeDirection.none
+    desire_pulsed = self.sm.updated['modelV2'] and meta.desirePulse != log.Desire.none
+    if lane_change_started or turn_started or desire_pulsed:
+      self.events.add(EventName.desireStarted)
+    if meta.turnDirection != LaneChangeDirection.none:
+      self.events.add(EventName.turning)
+    self.prev_lane_change_state = meta.laneChangeState
+    self.prev_turn_direction = meta.turnDirection
 
     # Handle lane change
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:

@@ -371,6 +371,65 @@ class TestRouteEngine(unittest.TestCase):
       self.engine.update()
       self.assertEqual(self.engine.last_position, (2, 2))
 
+  def test_turn_geometry_transition_intervening_and_lanes(self):
+    # Step 0: 150 m north with an enterable right side street at 100 m and turn-only right lane.
+    # Step 1: 100 m east (90 deg right turn). Intentionally inflate step['distance'] by +40 m to verify
+    # geometry-length distance has zero bias at the corner.
+    m = METER
+    steps = [
+      {
+        'geometry': {'coordinates': [[0, 0], [0, 100 * m], [0, 150 * m]]},
+        'distance': 190.0,
+        'duration': 15.0,
+        'bannerInstructions': [{'distanceAlongGeometry': 150, 'primary': {'text': 'East St', 'type': 'turn', 'modifier': 'right'}}],
+        'intersections': [
+          {'location': [0, 100 * m], 'bearings': [0, 90, 180], 'entry': [True, True, False], 'in': 2, 'out': 0,
+           'lanes': [{'valid': False, 'indications': ['straight']}, {'valid': True, 'indications': ['right']}]},
+        ],
+      },
+      {
+        'geometry': {'coordinates': [[0, 150 * m], [100 * m, 150 * m]]},
+        'distance': 100.0,
+        'duration': 10.0,
+        'maneuver': {'type': 'turn', 'modifier': 'right', 'bearing_before': 0, 'bearing_after': 90},
+        'bannerInstructions': [],
+      },
+    ]
+    self.engine.last_position, self.engine.last_bearing = (0, 0), 0
+    with patch('requests.get', return_value=mapbox_response(steps)):
+      self.engine.calculate_route((100 * m, 150 * m))
+
+    # Before the intermediate right side street (at 70 m): clearToManeuver must be False
+    self.engine.last_position = (0, 70 * m)
+    self.engine.send_instruction()
+    ni = self.last_message('navInstruction').navInstruction
+    self.assertAlmostEqual(ni.maneuverDistance, 80.0, delta=1.0)
+    self.assertAlmostEqual(ni.maneuverAngle, 90.0, delta=2.0)
+    self.assertGreater(ni.maneuverSpeed, 4.0)
+    self.assertLess(ni.maneuverSpeed, 6.0)
+    self.assertFalse(ni.clearToManeuver)
+    self.assertEqual(len(ni.lanes), 2)
+    self.assertEqual((ni.lanes[0].active, ni.lanes[1].active), (False, True))
+    self.assertNotEqual(ni.maneuverId, 0)
+
+    # Past the intermediate right side street (at 115 m): clearToManeuver turns True
+    self.engine.last_position = (0, 115 * m)
+    self.engine.send_instruction()
+    ni = self.last_message('navInstruction').navInstruction
+    self.assertAlmostEqual(ni.maneuverDistance, 35.0, delta=1.0)
+    self.assertTrue(ni.clearToManeuver)
+
+    # At the exact corner (150 m): distance is 0 despite +40 m inflated step['distance']
+    self.engine.last_position = (0, 150 * m)
+    self.engine.send_instruction()
+    self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.maneuverDistance, 0.0, delta=0.5)
+
+    # After turning 90 deg right onto step 1 (15 m east): advances cleanly to step 1 without reroute
+    self.engine.last_position = (15 * m, 150 * m)
+    self.assertFalse(self.engine.should_recompute())
+    self.engine.send_instruction()
+    self.assertEqual(self.engine.step_idx, 1)
+
 
 class TestTiles(unittest.TestCase):
   def test_pmtiles_format(self):

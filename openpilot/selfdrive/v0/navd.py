@@ -141,9 +141,8 @@ class AsiusRouteEngine(RouteEngine):
     assert self.last_position is not None
     origin = {'longitude': self.last_position[0], 'latitude': self.last_position[1]}
     if self.store.publish(request, route=route, origin=origin, last_known=self.last_known):
-      self.route = steps
-      self.route_geometry = geometry
-      self.step_idx = min(range(len(geometry)), key=lambda i: along_path(geometry[i], self.last_position)[1]) if resume else 0
+      step_idx = min(range(len(geometry)), key=lambda i: along_path(geometry[i], self.last_position)[1]) if resume else 0
+      self._set_route_data(route, steps, geometry, step_idx=step_idx)
 
   def send_instruction(self):
     if not self.started or self.last_known:
@@ -155,12 +154,19 @@ class AsiusRouteEngine(RouteEngine):
     if self.step_idx is None:
       return True
 
-    assert self.route is not None and self.route_geometry is not None and self.last_position is not None
+    assert self.route is not None and self.route_geometry is not None and self.step_lengths is not None and self.last_position is not None
     # Don't recompute in last segment, assume destination is reached
     if self.step_idx == len(self.route) - 1:
       return False
 
     path = self.route_geometry[self.step_idx]
+    along_cur, lat_cur = along_path(path, self.last_position)
+    # Don't trigger a spurious reroute while turning onto the next step
+    if self.step_idx + 1 < len(self.route) and (self.step_lengths[self.step_idx] - along_cur) < 25.0:
+      if along_path(self.route_geometry[self.step_idx + 1], self.last_position)[1] <= REROUTE_DISTANCE:
+        self.reroute_counter = 0
+        return False
+
     wrong_way = False
     if self.last_bearing is not None and self.last_speed >= 3 and len(path) > 1:
       local = local_meters(path, self.last_position)
@@ -168,7 +174,7 @@ class AsiusRouteEngine(RouteEngine):
       direction = local[index + 1] - local[index]
       heading = np.degrees(np.arctan2(direction[0], direction[1]))
       wrong_way = abs((self.last_bearing - heading + 180) % 360 - 180) > 100
-    if wrong_way or along_path(path, self.last_position)[1] > REROUTE_DISTANCE:
+    if wrong_way or lat_cur > REROUTE_DISTANCE:
       self.reroute_counter += 1
     else:
       self.reroute_counter = 0
