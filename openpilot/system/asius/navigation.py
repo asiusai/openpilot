@@ -86,13 +86,13 @@ def searchNavigation(query, session, latitude=None, longitude=None, language="en
     raise ValueError("Invalid search session")
   if not isinstance(language, str) or not 2 <= len(language) <= 8 or not language.replace("-", "").isalpha():
     raise ValueError("Invalid language")
-  params = {"q": query, "session_token": session, "limit": "6", "language": language}
+  params = {"q": query, "session": session, "limit": "6", "language": language}
   if latitude is not None or longitude is not None:
     point = destination(latitude, longitude, "Search", "")
-    params["proximity"] = f'{point["longitude"]},{point["latitude"]}'
-  result = request_json("/search/searchbox/v1/suggest", params, max_bytes=256 * 1024)
-  return {"suggestions": [{key: item[key] for key in ("mapbox_id", "name", "place_formatted", "full_address") if key in item}
-                          for item in result.get("suggestions", [])[:6]]}
+    params["near"] = f'{point["longitude"]:.6f},{point["latitude"]:.6f}'
+  result = request_json("/search", params, max_bytes=256 * 1024)
+  # The app method keeps its result names: mapbox_id is the Asius place ID.
+  return {"suggestions": [{"mapbox_id": item["id"], "name": item["name"], "full_address": item["address"]} for item in result.get("suggestions", [])[:6]]}
 
 
 def retrieveNavigationLocation(mapboxId, session):
@@ -101,9 +101,8 @@ def retrieveNavigationLocation(mapboxId, session):
     raise ValueError("Invalid location")
   if not isinstance(session, str) or not 1 <= len(session) <= 128:
     raise ValueError("Invalid search session")
-  result = request_json(f"/search/searchbox/v1/retrieve/{quote(mapboxId, safe='')}", {"session_token": session}, max_bytes=256 * 1024)
-  longitude, latitude = result["features"][0]["geometry"]["coordinates"]
-  point = destination(latitude, longitude, "Location", "")
+  result = request_json(f"/places/{quote(mapboxId, safe='')}", {"session": session}, max_bytes=256 * 1024)
+  point = destination(result["latitude"], result["longitude"], "Location", "")
   return {"latitude": point["latitude"], "longitude": point["longitude"]}
 
 
@@ -305,9 +304,8 @@ def previewNavigation(latitude, longitude, name, address):
   if origin is None:
     raise ValueError("Waiting for device GPS. Try again when a position is available.")
   language = (store.routes.params.get("LanguageSetting") or "en").replace("main_", "")
-  coordinates = f'{origin[0]},{origin[1]};{place["longitude"]},{place["latitude"]}'
-  result = request_json(f"/directions/v5/mapbox/driving-traffic/{coordinates}", {
-    "geometries": "geojson", "overview": "full", "steps": "true", "banner_instructions": "true", "alternatives": "true", "language": language,
+  result = request_json("/directions", {
+    "from": f'{origin[0]:.6f},{origin[1]:.6f}', "to": f'{place["longitude"]:.6f},{place["latitude"]:.6f}', "alternatives": "true", "language": language,
   })
   return store.save(place, origin, result.get("routes", []))
 
