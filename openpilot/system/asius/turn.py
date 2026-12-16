@@ -14,15 +14,20 @@ def prepare_live(phone_online: bool = True) -> dict:
     return {'mode': 'unavailable', 'error': 'Connect the app to the internet to use Live.'}
 
   try:
-    token = device_keys().sign_token('turn', {'method': 'POST', 'path': TURN_PATH})
-    with requests.post(api_origin() + TURN_PATH, headers={'Authorization': f'Bearer {token}'}, timeout=(3, 6),
+    url = api_origin() + TURN_PATH
+    with requests.post(url, headers={'Authorization': device_keys().authorization('POST', url)}, timeout=(3, 6),
                        allow_redirects=False, stream=True) as response:
       if response.status_code != 200:
+        try:
+          code = response.json()['error']['code']
+        except (ValueError, KeyError, TypeError):
+          code = 'internal'
         error = {
-          401: 'Device TURN authentication failed. Check the device clock and software.',
-          403: 'Enable Asius services on the device to use internet video.',
-          429: 'Video connection limit reached. Try again in one minute.',
-        }.get(response.status_code, 'Video connection service is unavailable. Try again.')
+          'unauthorized': 'Device TURN authentication failed. Update the device software.',
+          'clock_skew': 'Device TURN authentication failed. Check the device clock.',
+          'registration_required': 'Enable Asius services on the device to use internet video.',
+          'rate_limited': 'Video connection limit reached. Try again in one minute.',
+        }.get(code, 'Video connection service is unavailable. Try again.')
         return {'mode': 'unavailable', 'error': error}
       body = bytearray()
       for chunk in response.iter_content(4096):

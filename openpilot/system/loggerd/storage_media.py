@@ -532,17 +532,11 @@ def _build_mp4(source: str | Path, cenc: tuple[bytes, bytes] | None) -> tuple[by
     "contentType": f'video/mp4; codecs="{primary.codec}"',
     "plaintextLength": len(clear),
     **({"discardedBytes": len(clear) - top_level[-1].end} if top_level[-1].end < len(clear) else {}),
-    "encryptedLength": len(output),
+    "storedLength": len(output),
     "checksumSha256": b64url(hashlib.sha256(output).digest()),
     "fragments": fragments,
   }
   return output, media, source_checksum
-
-
-def package_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None) -> dict[str, Any]:
-  output, media, _ = _build_mp4(source, cenc)
-  Path(destination).write_bytes(output)
-  return media
 
 
 # A bounded MP4 UUID box stores the signed seek index before the media payload.
@@ -557,7 +551,7 @@ def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path
     raise ValueError("MP4 index key ID does not match its encryption")
   indexed = media | {"owner": owner, "path": path, **({"keyId": key_id} if key_id is not None else {}),
                      "signingKey": keys.signing_key,
-                     "encryptedLength": payload_length + INDEX_BYTES,
+                     "storedLength": payload_length + INDEX_BYTES,
                      "fragments": [fragment | {"offset": fragment["offset"] + INDEX_BYTES} for fragment in media["fragments"]]}
   indexed["signature"] = keys.sign_storage("storage-index", indexed)
   encoded = json.dumps(indexed, separators=(",", ":")).encode()
@@ -565,14 +559,6 @@ def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path
     raise ValueError("MP4 index exceeds reserved space")
   box = struct.pack(">I4s", INDEX_BYTES, b"uuid") + INDEX_UUID + struct.pack(">I", len(encoded)) + encoded
   return box.ljust(INDEX_BYTES, b"\0"), indexed
-
-
-def embed_index(filename: str, media: dict[str, Any], owner: str, path: str, key_id: str | None, keys) -> dict[str, Any]:
-  """Sign the seek index. Plain recordings (alg none) have no key ID."""
-  payload = Path(filename).read_bytes()
-  header, indexed = _make_index_box(len(payload), media, owner, path, key_id, keys)
-  Path(filename).write_bytes(header + payload)
-  return indexed
 
 
 def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None,

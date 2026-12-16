@@ -10,7 +10,7 @@ from pathlib import Path
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.utils import atomic_write
 
-UPLOAD_ATTR_NAME = "user.asius_upload"
+UPLOAD_ATTR_NAME = "user.upload"  # the marker of the upstream uploader
 REQUEST_ATTR_NAME = "user.asius_upload_requested"
 ERROR_ATTR_NAME = "user.asius_upload_error"
 ATTR_VALUE = b"1"
