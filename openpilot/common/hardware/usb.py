@@ -3,8 +3,7 @@ from pathlib import Path
 
 from openpilot.common.hardware import ASIUS_HARDWARE
 
-# Revision of https://github.com/asiusai/asm2464pd-firmware; build with `make -C handmade wrapped`.
-CHESTNUT_FW_VERSION = "c13f3d22"
+CHESTNUT_FW_VERSION = "8516b768"
 CHESTNUT_USB_IDS = ((0xADD1, 0x0001), (0x3801, 0x0001))
 CHESTNUT_ROM_USB_IDS = ((0x174C, 0x2464), (0x174C, 0x2463))
 CHESTNUT_USB_PRODUCT = f"custom {CHESTNUT_FW_VERSION}-CLEAN"
