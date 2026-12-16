@@ -339,8 +339,12 @@ def _live_services(sm: messaging.SubMaster) -> dict[str, Any]:
         if sm.alive[service]:
           services[service]["sampleMonoTime"] = int(sm.logMonoTime[service]) / 1e9
         continue
-      if (service in ("deviceState", "carState", "navInstruction", "selfdriveState", "onroadEvents", "driverMonitoringState", "extrinsicsCalibration")
+      if (service in ("deviceState", "carState", "navInstruction", "selfdriveState", "onroadEvents", "extrinsicsCalibration")
           and not (sm.alive[service] and sm.valid[service])):
+        continue
+      # Offroad, dmonitoringd runs only for the driver view and its car inputs are dead, so the message is never valid.
+      # The face result comes from the driver model alone; the app setup check needs it, also over Bluetooth only.
+      if service == "driverMonitoringState" and not sm.alive[service]:
         continue
       if sm.recv_frame[service] > 0:
         data = sm[service]
