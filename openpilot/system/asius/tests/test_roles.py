@@ -2,7 +2,7 @@ import json
 from unittest.mock import Mock
 
 from openpilot.system.asius import methods
-from openpilot.system.asius.programd import READ_METHODS, method_names, peer_methods
+from openpilot.system.asius.appd import READ_METHODS, method_names, peer_methods
 from openpilot.system.athena.rpc import handle
 from openpilot.system.webrtc import helpers
 
@@ -11,7 +11,7 @@ OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridgeServicesOut': []}
 
 def test_read_methods_are_registered():
   assert READ_METHODS <= set(method_names())
-  assert not {'saveParams', 'writeParamValue', 'installSoftwareUpdate', 'setServiceHosts', 'completeTraining'} & READ_METHODS
+  assert not {'saveParams', 'writeParamValue', 'installSoftwareUpdate', 'setStorageHost', 'completeTraining'} & READ_METHODS
 
 
 def test_only_write_role_sends_joystick(monkeypatch):

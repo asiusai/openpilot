@@ -92,7 +92,7 @@ def and_(*fns):
 
 procs = [
   DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", always_run, enabled=False),
-  PythonProcess("programd", "openpilot.system.asius.programd", always_run, enabled=ASIUS_HARDWARE),
+  PythonProcess("appd", "openpilot.system.asius.appd", always_run, enabled=ASIUS_HARDWARE),
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], logging if ASIUS_HARDWARE else only_onroad,

@@ -1,6 +1,6 @@
-"""VamOS agent access: device keys over the program socket, and read-only agent state (paired apps, Bluetooth pairing).
+"""vamosd access: device keys over the program socket, and read-only vamosd state (paired apps, Bluetooth pairing).
 
-The program never reads the device root secret. The agent signs and unwraps for it (VamOS docs/agent.md, "Device keys").
+The program never reads the device root secret. vamosd signs and unwraps for it (VamOS docs/vamosd.md, "Device keys").
 """
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ from openpilot.system.asius.identity import is_identity
 from openpilot.system.asius.session import b64, unb64
 
 AUTHORIZED_APPS = Path(os.environ.get("VAMOS_DATA", "/data/vamos")) / "authorized-apps.json"
-PAIRING = Path(os.environ.get("VAMOS_AGENT_RUN", "/run/vamos/agent")) / "pairing"
-AGENT_SOCKET = os.environ.get("VAMOS_AGENT_SOCKET", "/run/vamos/agent/agent.sock")
-PROTOCOL = 1  # program socket protocol (VamOS docs/agent.md)
+PAIRING = Path(os.environ.get("VAMOSD_RUN", "/run/vamos/vamosd")) / "pairing"
+AGENT_SOCKET = os.environ.get("VAMOSD_SOCKET", "/run/vamos/vamosd/vamosd.sock")
+PROTOCOL = 1  # program socket protocol (VamOS docs/vamosd.md)
 CONNECT_TIMEOUT_S = 30.
 REQUEST_TIMEOUT_S = 10.
 CONFIRM_SECONDS = 30.

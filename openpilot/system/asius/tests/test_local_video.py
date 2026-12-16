@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.system.asius import local_video
-from openpilot.system.asius.programd import peer_methods
+from openpilot.system.asius.appd import peer_methods
 from openpilot.system.athena.rpc import handle
 from openpilot.system.webrtc import helpers
 
@@ -28,7 +28,7 @@ def stream(monkeypatch):
 
 def test_local_stream_checks_the_lease_and_answers_on_the_hotspot(stream):
   wifi, post = stream
-  assert call('startLocalStream', owner='app', lease=LEASE, **OFFER)['result']['type'] == 'answer'
+  assert call('startStream', owner='app', lease=LEASE, **OFFER)['result']['type'] == 'answer'
   wifi.assert_called_once_with('app', 'check', LEASE)
   body = post.call_args.args[0]
   assert body.local_address == '192.168.43.1' and body.cameras == ['road'] and body.in_car
@@ -42,7 +42,7 @@ def test_local_stream_checks_the_lease_and_answers_on_the_hotspot(stream):
 ])
 def test_invalid_requests_never_start_a_stream(stream, params):
   _, post = stream
-  assert 'error' in call('startLocalStream', **params)
+  assert 'error' in call('startStream', **params)
   post.assert_not_called()
 
 
