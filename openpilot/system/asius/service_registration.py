@@ -4,8 +4,8 @@ from openpilot.common.params import Params
 from openpilot.system.asius.service_hosts import service_host
 
 
-def set_service_hosts(api: str, storage: str, params=None) -> dict:
-  # The agent stores api and forwards both hosts. The program keeps only the storage host.
+def set_service_hosts(storage: str, params=None) -> dict:
+  # The agent owns the API host (ApiHost, ApiEnabled in /data/vamos/settings) and forwards only the storage host.
   params = params if params is not None else Params()
   storage = service_host(storage, 'https')
   # An empty URL disables uploads. Disable them before the host changes.
