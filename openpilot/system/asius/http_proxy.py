@@ -1,8 +1,10 @@
-"""Device-initiated navigation HTTP fallback through an authorized app.
+"""Device-initiated HTTP proxy through an authorized app.
 
-Only search, place, and directions requests use this queue. MapboxTiles fetches tiles directly with a device signature.
-The RAM-backed database joins navd and appd without a new daemon.
+Any device process can queue an HTTPS request when direct internet is unavailable.
+The RAM-backed SQLite database joins callers (such as navd) and appd without a new daemon.
 """
+from __future__ import annotations
+
 import base64
 import hashlib
 import json
@@ -16,17 +18,18 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import requests
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
-from openpilot.system.asius.vamos import device_keys
 from openpilot.system.asius.service_hosts import api_origin
+from openpilot.system.asius.vamos import device_keys
 
-PROXY_METHODS = {"claimNavigationRequest", "writeNavigationResponse", "releaseNavigationRequest"}
-BLOCKING_METHODS = {"searchNavigation", "retrieveNavigationLocation", "previewNavigation"}
+PROXY_METHODS = {"claimHttpRequest", "sendHttpResponse"}
+ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "DELETE"})
 REQUEST_SECONDS = 90
 CHUNK_BYTES = 3072
 MAX_ROUTE_BYTES = 8 * 1024 * 1024
@@ -41,7 +44,7 @@ ERRORS = {
 }
 
 
-def navigation_authorization(path):
+def navigation_authorization(path: str) -> str:
   """`path` is the API path with its query."""
   return device_keys().authorization('GET', api_origin() + path)
 
@@ -59,7 +62,7 @@ class NavigationError(ValueError):
     self.code = code
 
 
-def _read_limited(response: requests.Response, max_bytes: int, error_cls=ValueError, message: str = "Navigation response is too large") -> bytes:
+def _read_limited(response: requests.Response, max_bytes: int, error_cls=ValueError, message: str = "Response is too large") -> bytes:
   if not isinstance(response, requests.Response):
     content = response.content
     if len(content) > max_bytes:
@@ -73,12 +76,12 @@ def _read_limited(response: requests.Response, max_bytes: int, error_cls=ValueEr
   return bytes(body)
 
 
-class NavigationRequests:
+class ProxyRequests:
   def __init__(self, params=None, root=None):
     self.params = params if params is not None else Params()
     namespace = hashlib.sha256(self.params.get_param_path().encode()).hexdigest()[:16]
     base = Path(root) if root is not None else (Path(Paths.shm_path()) / f"asius-{os.getuid()}")
-    self.path = base / f"asius-navigation-{namespace}.sqlite3"
+    self.path = base / f"asius-proxy-{namespace}.sqlite3"
 
   @contextmanager
   def database(self):
@@ -95,8 +98,12 @@ class NavigationRequests:
       pass
     db.row_factory = sqlite3.Row
     try:
-      db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, path TEXT, destination TEXT, expires REAL, " +
-                 "owner TEXT, lease TEXT, lease_until REAL, status INTEGER, total INTEGER, digest TEXT, data BLOB, done INTEGER)")
+      db.execute(
+        "CREATE TABLE IF NOT EXISTS requests ("
+        "id TEXT PRIMARY KEY, method TEXT, url TEXT, headers TEXT, body TEXT, sign_api INTEGER, "
+        "destination TEXT, expires REAL, owner TEXT, lease TEXT, lease_until REAL, "
+        "status INTEGER, total INTEGER, digest TEXT, data BLOB, done INTEGER)"
+      )
       db.execute("BEGIN IMMEDIATE")
       db.execute("DELETE FROM requests WHERE expires <= ?", (time.monotonic(),))
       yield db
@@ -107,95 +114,145 @@ class NavigationRequests:
     finally:
       db.close()
 
-  def current(self, row):
+  def current(self, row) -> bool:
     return row is not None and (row["destination"] is None or json.loads(row["destination"]) == self.params.get("NavDestination"))
 
-  def pending(self):
+  def pending(self) -> list[str]:
     if not self.path.exists():
       return []
     with self.database() as db:
       return [row["id"] for row in db.execute("SELECT * FROM requests WHERE done = 0 AND lease_until < ?", (time.monotonic(),))
               if self.current(row)]
 
-  def request(self, path, destination=None, timeout=REQUEST_SECONDS):
+  def request(
+    self,
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    *,
+    destination=None,
+    timeout: float = REQUEST_SECONDS,
+    sign_api: bool = False,
+  ) -> tuple[int, bytes]:
+    if method not in ALLOWED_METHODS:
+      raise ValueError(f"Unsupported HTTP method: {method}")
+    if not isinstance(url, str) or not url.startswith("https://") or len(url) > 4096:
+      raise ValueError("Proxy URL must be https:// and at most 4096 characters")
+    encoded_headers = json.dumps(headers) if headers else None
+    encoded_body = base64.b64encode(body).decode("ascii") if body is not None else None
     request_id = secrets.token_hex(16)
     with self.database() as db:
       if db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] >= MAX_PENDING:
-        raise ValueError("Too many navigation requests. Try again.")
-      db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, NULL, NULL, 0, 0, 0, '', ?, 0)",
-                 (request_id, path, json.dumps(destination) if destination is not None else None,
-                  time.monotonic() + timeout, b""))
+        raise ValueError("Too many proxy requests. Try again.")
+      db.execute(
+        "INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, 0, '', ?, 0)",
+        (
+          request_id, method, url, encoded_headers, encoded_body, int(sign_api),
+          json.dumps(destination) if destination is not None else None,
+          time.monotonic() + timeout, b"",
+        ),
+      )
     try:
       while True:
         with self.database() as db:
           row = db.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
         if row is None:
-          raise ValueError("Cannot reach navigation. Connect an app with internet access.")
+          raise ValueError("Cannot reach server. Connect an app with internet access.")
         if not self.current(row):
           raise ValueError("Navigation destination changed")
         if row["done"]:
-          if row["status"] != 200:
-            raise NavigationError('rate_limited' if row["status"] == 429 else 'registration_required' if row["status"] == 403 else 'internal')
           decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
           try:
             data = decoder.decompress(row["data"], MAX_ROUTE_BYTES + 1)
           except zlib.error:
-            raise ValueError("Invalid compressed navigation response") from None
+            raise ValueError("Invalid compressed proxy response") from None
           if len(data) > MAX_ROUTE_BYTES or not decoder.eof or decoder.unused_data:
-            raise ValueError("Invalid navigation response")
-          result = json.loads(data)
-          if not isinstance(result, dict):
-            raise ValueError("Invalid navigation response")
-          return result
+            raise ValueError("Invalid proxy response")
+          return int(row["status"]), data
         time.sleep(0.05)
     finally:
       with self.database() as db:
         db.execute("DELETE FROM requests WHERE id = ?", (request_id,))
 
-  def claim(self, peer, requestId):
+  def claim(self, peer: str, requestId: str) -> dict[str, Any]:
     with self.database() as db:
       row = db.execute("SELECT * FROM requests WHERE id = ?", (requestId,)).fetchone()
       if not self.current(row) or row["done"] or row["lease_until"] >= time.monotonic():
         return {"accepted": False}
       lease = secrets.token_hex(16)
-      db.execute("UPDATE requests SET owner = ?, lease = ?, lease_until = ?, status = 0, total = 0, digest = '', data = ? WHERE id = ?",
-                 (peer, lease, time.monotonic() + LEASE_SECONDS, b"", requestId))
-      # Sign at claim time so direct HTTP timeouts cannot expire the app's proof.
-      return {"accepted": True, "lease": lease, "path": row["path"],
-              "authorization": navigation_authorization(row["path"])}
+      db.execute(
+        "UPDATE requests SET owner = ?, lease = ?, lease_until = ?, status = 0, total = 0, digest = '', data = ? WHERE id = ?",
+        (peer, lease, time.monotonic() + LEASE_SECONDS, b"", requestId),
+      )
+      result: dict[str, Any] = {
+        "accepted": True,
+        "lease": lease,
+        "method": row["method"],
+        "url": row["url"],
+      }
+      headers = json.loads(row["headers"]) if row["headers"] else {}
+      if row["sign_api"]:
+        # Sign at claim time so direct HTTP timeouts cannot expire the app's proof.
+        headers["Authorization"] = device_keys().authorization(row["method"], row["url"])
+      if headers:
+        result["headers"] = headers
+      if row["body"] is not None:
+        result["body"] = row["body"]
+      return result
 
-  def write(self, peer, requestId, lease, status, total, digest, offset, chunk):
-    if (type(status) is not int or status not in range(200, 600) or type(total) is not int or not 1 <= total <= MAX_ROUTE_BYTES or
-        type(offset) is not int or offset < 0 or offset % CHUNK_BYTES or not isinstance(chunk, str) or len(chunk) > 4096 or
-        not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None):
-      raise ValueError("Invalid navigation response chunk")
+  def send(
+    self,
+    peer: str,
+    requestId: str,
+    lease: str,
+    status: int | None = None,
+    total: int | None = None,
+    digest: str | None = None,
+    offset: int | None = None,
+    chunk: str | None = None,
+    cancel: bool = False,
+  ) -> dict[str, Any]:
+    if cancel:
+      with self.database() as db:
+        db.execute(
+          "UPDATE requests SET owner = NULL, lease = NULL, lease_until = 0 WHERE id = ? AND owner = ? AND lease = ? AND done = 0",
+          (requestId, peer, lease),
+        )
+      return {"cancelled": True}
+
+    if (
+      type(status) is not int or status not in range(200, 600) or
+      type(total) is not int or not 1 <= total <= MAX_ROUTE_BYTES or
+      type(offset) is not int or offset < 0 or offset % CHUNK_BYTES or
+      not isinstance(chunk, str) or len(chunk) > 4096 or
+      not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+    ):
+      raise ValueError("Invalid proxy response chunk")
     part = base64.b64decode(chunk, validate=True)
     if not 1 <= len(part) <= CHUNK_BYTES or offset + len(part) > total or (offset + len(part) < total and len(part) != CHUNK_BYTES):
-      raise ValueError("Invalid navigation response size")
+      raise ValueError("Invalid proxy response size")
     with self.database() as db:
       row = db.execute("SELECT * FROM requests WHERE id = ?", (requestId,)).fetchone()
       if (not self.current(row) or row["done"] or row["owner"] != peer or row["lease"] != lease or row["lease_until"] < time.monotonic()):
-        raise ValueError("Navigation request expired")
+        raise ValueError("Proxy request expired")
       if offset != len(row["data"]) or (offset and (row["status"], row["total"], row["digest"]) != (status, total, digest)):
-        raise ValueError("Navigation response changed")
+        raise ValueError("Proxy response changed")
       data = row["data"] + part
       done = len(data) == total
       if done and hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("Navigation response integrity check failed")
-      db.execute("UPDATE requests SET status = ?, total = ?, digest = ?, data = ?, done = ?, lease_until = ? WHERE id = ?",
-                 (status, total, digest, data, done, time.monotonic() + LEASE_SECONDS, requestId))
+        raise ValueError("Proxy response integrity check failed")
+      db.execute(
+        "UPDATE requests SET status = ?, total = ?, digest = ?, data = ?, done = ?, lease_until = ? WHERE id = ?",
+        (status, total, digest, data, done, time.monotonic() + LEASE_SECONDS, requestId),
+      )
       return {"nextOffset": len(data), "done": done}
 
-  def release(self, peer, requestId, lease):
-    with self.database() as db:
-      db.execute("UPDATE requests SET owner = NULL, lease = NULL, lease_until = 0 WHERE id = ? AND owner = ? AND lease = ? AND done = 0",
-                 (requestId, peer, lease))
-    return {"released": True}
-
-  def methods(self, peer):
-    return {"claimNavigationRequest": lambda **kwargs: self.claim(peer, **kwargs),
-            "writeNavigationResponse": lambda **kwargs: self.write(peer, **kwargs),
-            "releaseNavigationRequest": lambda **kwargs: self.release(peer, **kwargs)}
+  def methods(self, peer: str) -> dict[str, Any]:
+    return {
+      "claimHttpRequest": lambda **kwargs: self.claim(peer, **kwargs),
+      "sendHttpResponse": lambda **kwargs: self.send(peer, **kwargs),
+    }
 
 
 def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_ROUTE_BYTES):
@@ -221,9 +278,14 @@ def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_RO
       response.close()
   except (requests.ConnectionError, requests.Timeout):
     # An HTTP error proves the server is reachable. Do not retry provider errors through every app.
-    result = NavigationRequests(params).request(forwarded, destination, timeout=90 if path == '/directions' else 30)
-    if len(json.dumps(result).encode()) > max_bytes:
+    status, raw = ProxyRequests(params).request(url, destination=destination, timeout=90 if path == '/directions' else 30, sign_api=True)
+    if status != 200:
+      raise NavigationError('rate_limited' if status == 429 else 'registration_required' if status == 403 else 'internal')
+    if len(raw) > max_bytes:
       raise ValueError("Navigation response is too large") from None
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+      raise ValueError("Invalid navigation response")
     return result
   except requests.RequestException:
     raise ValueError("Navigation service unavailable. Try again shortly.") from None

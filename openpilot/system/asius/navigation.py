@@ -12,7 +12,7 @@ from pathlib import Path
 
 from openpilot.common.params import Params
 from openpilot.common.utils import atomic_write
-from openpilot.system.asius.navigation_proxy import CHUNK_BYTES, MAX_ROUTE_BYTES, request_json
+from openpilot.system.asius.http_proxy import CHUNK_BYTES, MAX_ROUTE_BYTES, request_json
 
 RECENT_DESTINATIONS = "NavRecentDestinations"
 MAX_RECENT_DESTINATIONS = 20
@@ -20,7 +20,7 @@ PREVIEW_SECONDS = 300
 MAX_PREVIEWS = 4
 
 
-def destination(latitude, longitude, name, address):
+def _destination(latitude, longitude, name, address):
   if any(type(value) not in (int, float) or not math.isfinite(value) for value in (latitude, longitude)):
     raise ValueError("Invalid destination coordinates")
   if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
@@ -40,7 +40,7 @@ def read_recent(params):
   recent = []
   for place in saved if isinstance(saved, list) else []:
     try:
-      place = destination(**place)
+      place = _destination(**place)
       if not any((item["latitude"], item["longitude"]) == (place["latitude"], place["longitude"]) for item in recent):
         recent.append(place)
     except (TypeError, ValueError):
@@ -58,19 +58,24 @@ def history_lock(params):
     yield
 
 
-def getRecentNavDestinations():
+def getRecentNavigationDestinations():
   return read_recent(Params())
 
 
-def setNavDestination(latitude, longitude, name, address, previewRevision=None, routeIndex=None) -> None:
-  place = destination(latitude, longitude, name, address)
+def setNavigationDestination(destination: dict | None = None) -> None:
   params = Params()
+  if destination is None:
+    params.remove("NavDestination")
+    return
+  place = _destination(destination["latitude"], destination["longitude"], destination["name"], destination["address"])
+  preview_revision = destination.get("previewRevision")
+  route_index = destination.get("routeIndex")
   with history_lock(params):
     request = {**place, "requestId": secrets.token_hex(16)}
     selected = None
-    if previewRevision is not None or routeIndex is not None:
-      selected = PreviewStore(params).select(previewRevision, routeIndex, request)
-    recent = [item for item in read_recent(params) if (item["latitude"], item["longitude"]) != (latitude, longitude)]
+    if preview_revision is not None or route_index is not None:
+      selected = PreviewStore(params).select(preview_revision, route_index, request)
+    recent = [item for item in read_recent(params) if (item["latitude"], item["longitude"]) != (place["latitude"], place["longitude"])]
     params.put(RECENT_DESTINATIONS, [place, *recent][:MAX_RECENT_DESTINATIONS], block=True)
     params.put_bool("NavigationEnabled", True, block=True)
     params.put("NavDestination", request, block=True)
@@ -88,7 +93,7 @@ def searchNavigation(query, session, latitude=None, longitude=None, language="en
     raise ValueError("Invalid language")
   params = {"q": query, "session": session, "limit": "6", "language": language}
   if latitude is not None or longitude is not None:
-    point = destination(latitude, longitude, "Search", "")
+    point = _destination(latitude, longitude, "Search", "")
     params["near"] = f'{point["longitude"]:.6f},{point["latitude"]:.6f}'
   result = request_json("/search", params, max_bytes=256 * 1024)
   # The app method keeps its result names: mapbox_id is the Asius place ID.
@@ -102,7 +107,7 @@ def retrieveNavigationLocation(mapboxId, session):
   if not isinstance(session, str) or not 1 <= len(session) <= 128:
     raise ValueError("Invalid search session")
   result = request_json(f"/places/{quote(mapboxId, safe='')}", {"session": session}, max_bytes=256 * 1024)
-  point = destination(result["latitude"], result["longitude"], "Location", "")
+  point = _destination(result["latitude"], result["longitude"], "Location", "")
   return {"latitude": point["latitude"], "longitude": point["longitude"]}
 
 
@@ -207,10 +212,6 @@ def getNavigationRoute(revision, offset=0, preview=False):
   return RouteStore().chunk(revision, offset)
 
 
-def getNavigationState():
-  return RouteStore().state()
-
-
 class PreviewStore:
   # Device-calculated route choices. Browsing never replaces active guidance.
   def __init__(self, params):
@@ -300,7 +301,7 @@ class PreviewStore:
 
 
 def previewNavigation(latitude, longitude, name, address):
-  place = destination(latitude, longitude, name, address)
+  place = _destination(latitude, longitude, name, address)
   store = PreviewStore(Params())
   origin = store.routes.position()
   if origin is None:

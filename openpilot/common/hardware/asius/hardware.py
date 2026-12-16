@@ -4,8 +4,8 @@ from functools import cached_property
 from openpilot.common.hardware.base import ThermalConfig, ThermalZone
 from openpilot.common.hardware.comma.hardware import HardwareComma
 
-# openpilot runs as the VamOS user program, without general sudo. Hardware changes go through the VamOS
-# helpers in /etc/sudoers.d/program (VamOS docs/runtime.md, "Program helpers").
+# openpilot runs as the VamOS user stack, without general sudo. Hardware changes go through the VamOS
+# helpers in /etc/sudoers.d/stack (VamOS docs/runtime.md, "Stack helpers").
 VAMOS_HARDWARE = ["sudo", "-n", "/usr/bin/vamos-hardware"]
 
 
