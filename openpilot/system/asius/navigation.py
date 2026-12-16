@@ -201,7 +201,9 @@ class RouteStore:
     return None
 
 
-def getNavigationRoute(revision, offset=0):
+def getNavigationRoute(revision, offset=0, preview=False):
+  if preview:
+    return PreviewStore(Params()).chunk(revision, offset)
   return RouteStore().chunk(revision, offset)
 
 
@@ -308,7 +310,3 @@ def previewNavigation(latitude, longitude, name, address):
     "from": f'{origin[0]:.6f},{origin[1]:.6f}', "to": f'{place["longitude"]:.6f},{place["latitude"]:.6f}', "alternatives": "true", "language": language,
   })
   return store.save(place, origin, result.get("routes", []))
-
-
-def getNavigationPreview(revision, offset=0):
-  return PreviewStore(Params()).chunk(revision, offset)
