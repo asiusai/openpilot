@@ -1,7 +1,9 @@
 import subprocess
 from functools import cached_property
+from pathlib import Path
 
 from openpilot.common.hardware.base import ThermalConfig, ThermalZone
+from openpilot.common.utils import sudo_write
 from openpilot.common.hardware.asius.gpu import GpuUsage
 from openpilot.common.hardware.comma.hardware import HardwareComma, affine_irq
 
@@ -44,6 +46,12 @@ class HardwareAsius(HardwareComma):
   def set_power_save(self, powersave_enabled):
     subprocess.run(["sudo", "/usr/bin/vamos-hardware", "gpu-power-save", "on" if powersave_enabled else "off"], check=True)
     super().set_power_save(powersave_enabled)
+    if not powersave_enabled:
+      # The comma code sets policy0 and policy4. The Dragon has a third frequency domain: give it the same governor and cap.
+      for policy in Path('/sys/devices/system/cpu/cpufreq').glob('policy*'):
+        if policy.name not in ('policy0', 'policy4'):
+          sudo_write('performance', str(policy / 'scaling_governor'))
+          sudo_write('1689600', str(policy / 'scaling_max_freq'))
     for cpu in (DSP_IRQ_CPU, MODEL_CPU):
       set_resume_latency(cpu, 0 if powersave_enabled else 100)
     if not powersave_enabled:
