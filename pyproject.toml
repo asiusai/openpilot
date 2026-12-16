@@ -38,7 +38,6 @@ dependencies = [
   "PyJWT[crypto]",
   "cryptography==50.0.2",  # Asius ML-DSA and ML-KEM provider
   "websocket_client",
-  "dbus-fast==5.0.22",  # Asius Bluetooth transport
 
   # joystickd
   "inputs",
