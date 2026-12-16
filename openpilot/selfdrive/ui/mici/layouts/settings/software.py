@@ -1,4 +1,3 @@
-from openpilot.system.updated.install import request_install
 import subprocess
 import threading
 import raylib_nb as rl
@@ -187,7 +186,7 @@ class InstallUpdateButton(BigButton):
     self.set_enabled(False)
 
     def run():
-      request_install()
+      ui_state.params.put_bool("DoReboot", True, block=True)
 
     threading.Thread(target=run, daemon=True).start()
 
