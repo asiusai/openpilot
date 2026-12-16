@@ -1,4 +1,4 @@
-"""The selected Asius API host. It serves the relay, registration, navigation and TURN."""
+"""The selected Asius API host. It serves registration, navigation and TURN."""
 from urllib.parse import urlsplit
 
 from openpilot.common.params import Params
@@ -28,9 +28,3 @@ def api_origin(params=None) -> str:
     raise RuntimeError(DISABLED)
   return origin
 
-
-def relay_url(origin: str) -> str:
-  origin = service_host(origin, 'https')
-  if not origin:
-    raise ValueError('API URL must use https://')
-  return 'wss://' + origin.removeprefix('https://')

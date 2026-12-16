@@ -1,16 +1,13 @@
 """Asius post-quantum identities and persistent root-secret format.
 
-The root recovers permanent signing and storage keys. Ephemeral
-session keys and content keys always use independent operating-system randomness.
+The root recovers permanent signing and storage keys. VamOS creates the root secret.
 """
 
 import hashlib
 import hmac
-import os
 from dataclasses import dataclass, field
 from functools import cached_property
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import mldsa
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -20,7 +17,6 @@ ROOT_BYTES = 64
 ROOT_MAGIC = b"ASIUSID\x01"
 ROOT_FILE_BYTES = len(ROOT_MAGIC) + ROOT_BYTES + 32
 SIGNING_PUBLIC_BYTES = 1952
-SIGNATURE_BYTES = 3309
 IDENTITY_CONTEXT = b"asius-identity-v1\x00ML-DSA-65\x00"
 ROOT_SALT = b"asius-root-keys-v1"
 SIGNING_CONTEXT = b"identity:ML-DSA-65"
@@ -47,12 +43,6 @@ def identity_from_public(public: bytes) -> str:
   return base58_encode(int.from_bytes(hashlib.sha256(IDENTITY_CONTEXT + public).digest(), "big")).rjust(44, BASE58[0])
 
 
-def verify_signature(identity: str, public: bytes, signature: bytes, message: bytes) -> None:
-  if len(signature) != SIGNATURE_BYTES or not hmac.compare_digest(identity_from_public(public), identity):
-    raise InvalidSignature("Signature identity mismatch")
-  mldsa.MLDSA65PublicKey.from_public_bytes(public).verify(signature, message)
-
-
 @dataclass(frozen=True)
 class RootIdentity:
   seed: bytes = field(repr=False)
@@ -62,10 +52,6 @@ class RootIdentity:
       raise ValueError("Identity requires a 64-byte root secret")
 
   @classmethod
-  def generate(cls) -> "RootIdentity":
-    return cls(os.urandom(ROOT_BYTES))
-
-  @classmethod
   def from_file_bytes(cls, data: bytes) -> "RootIdentity":
     if len(data) != ROOT_FILE_BYTES or not data.startswith(ROOT_MAGIC):
       raise ValueError("Invalid identity file format")
@@ -73,11 +59,6 @@ class RootIdentity:
     if not hmac.compare_digest(hashlib.sha256(body).digest(), checksum):
       raise ValueError("Identity file checksum mismatch")
     return cls(body[len(ROOT_MAGIC):])
-
-  def file_bytes(self) -> bytes:
-    body = ROOT_MAGIC + self.seed
-    # This checksum detects storage damage. It is not access protection.
-    return body + hashlib.sha256(body).digest()
 
   def derive(self, context: bytes, length: int) -> bytes:
     return HKDF(hashes.SHA384(), length, ROOT_SALT, context).derive(self.seed)
