@@ -4,15 +4,16 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.system.asius import local_video
-from openpilot.system.asius import methods as rpc
+from openpilot.system.asius.programd import peer_methods
+from openpilot.system.athena.rpc import handle
 from openpilot.system.webrtc import helpers
 
 LEASE = 'a' * 48
-OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridge_services_out': [], 'inCar': True, 'privateLive': 'h264'}
+OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridge_services_out': [], 'inCar': True}
 
 
 def call(method, owner='app', **params):
-  return json.loads(rpc.handle({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}, rpc.dispatcher_for_peer(owner)))
+  return json.loads(handle({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}, peer_methods(owner)))
 
 
 @pytest.fixture
@@ -30,14 +31,14 @@ def test_local_stream_checks_the_lease_and_answers_on_the_hotspot(stream):
   assert call('startLocalStream', owner='app', lease=LEASE, **OFFER)['result']['type'] == 'answer'
   wifi.assert_called_once_with('app', 'check', LEASE)
   body = post.call_args.args[0]
-  assert body.local_address == '192.168.43.1' and body.cameras == ['road'] and body.private_live == 'h264'
+  assert body.local_address == '192.168.43.1' and body.cameras == ['road'] and body.in_car
   assert body.bridge_services_in == [] and body.bridge_services_out == []
 
 
 @pytest.mark.parametrize('params', [
   dict(OFFER, lease='short'),
   dict(OFFER, lease=LEASE, cameras=['unknown']),
-  dict(OFFER, lease=LEASE, privateLive=None),  # camera Live must stay encrypted
+  dict(OFFER, lease=LEASE, privateLive='h264'),  # the replaced private Live protocol is gone
 ])
 def test_invalid_requests_never_start_a_stream(stream, params):
   _, post = stream

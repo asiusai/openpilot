@@ -42,8 +42,8 @@ def methods(owner: str) -> Dispatcher:
 
   @local.add_method(lease=LEASE, **STREAM_VALIDATORS)
   def startLocalStream(lease: str, sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
-                       inCar: bool = False, privateLive: str | None = None) -> dict:
+                       inCar: bool = False) -> dict:
     address = wifi(owner, 'check', lease)['address']
-    return start_stream(sdp, cameras, bridge_services_out, enabled, inCar, privateLive, local_address=address)
+    return start_stream(sdp, cameras, bridge_services_out, enabled, inCar, local_address=address)
 
   return local

@@ -298,25 +298,19 @@ def prepareLive(phoneOnline: bool = True) -> dict:
 
 
 STREAM_VALIDATORS = {"sdp": regex(r'[\x20-\x7e\r\n]*'), "cameras": list_of(one_of("road", "wideRoad", "driver")),
-                     "bridge_services_out": list_of(one_of(*messaging.SERVICE_LIST)), "enabled": boolean, "inCar": boolean,
-                     "privateLive": one_of("h264", "jpeg")}
+                     "bridge_services_out": list_of(one_of(*messaging.SERVICE_LIST)), "enabled": boolean, "inCar": boolean}
 
 
 @dispatcher.add_method(**STREAM_VALIDATORS)
-def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
-                inCar: bool = False, privateLive: str | None = None) -> dict:
-  return start_stream(sdp, cameras, bridge_services_out, enabled, inCar, privateLive)
+def startStream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True, inCar: bool = False) -> dict:
+  return start_stream(sdp, cameras, bridge_services_out, enabled, inCar)
 
 
 def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
-                 inCar: bool = False, privateLive: str | None = None, local_address: str | None = None) -> dict:
+                 inCar: bool = False, local_address: str | None = None) -> dict:
   from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
   if len(set(cameras)) != len(cameras):
     raise ValueError("cameras must contain unique road, wideRoad or driver names")
-  if any(service.endswith("EncodeData") or service == "thumbnail" for service in bridge_services_out):
-    raise ValueError("Camera data requires a private Live stream")
-  if (cameras or inCar or privateLive) and not (privateLive in ("h264", "jpeg") and len(cameras) == 1 and not bridge_services_out):
-    raise ValueError("Camera Live requires an updated app and private stream")
   bridge_services_in = []
   cp_bytes = Params().get("CarParamsPersistent")
   if cp_bytes is not None:
@@ -326,7 +320,7 @@ def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], e
   # webrtcd owns the streaming lifetime, including ignition transitions.
   wait_for_webrtcd()
   return post_stream_request(StreamRequestBody(sdp, cameras, enabled, bridge_services_in, bridge_services_out, in_car=inCar,
-                                                private_live=privateLive, local_address=local_address))
+                                                local_address=local_address))
 
 
 @dispatcher.add_method
