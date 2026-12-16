@@ -1141,6 +1141,7 @@ struct ModelDataV2 {
     turnDirection @10 :LaneChangeDirection;
     desirePulse @11 :Desire;
     navDesire @12 :Desire;
+    autoBlinkerDirection @13 :LaneChangeDirection;
 
 
     deprecated :group {

@@ -216,6 +216,125 @@ class TestNavDesires(unittest.TestCase):
     a_h = get_accel_from_plan_horizon(0.4, v, a, x, y, x_std, t, 0.5)
     self.assertLess(a_h, 0.0)
 
+  def test_desire_helper_auto_blinker_lifecycle(self):
+    dh = DesireHelper()
+    for _ in range(15):
+      dh.update(make_cs(vEgo=10.0), True, 0.0, nav_instruction=make_nav(maneuverDistance=100.0), nav_desires_enabled=True)
+    # Far away (100 m) -> no auto-blinker yet
+    self.assertEqual(dh.auto_blinker_direction, log.LaneChangeDirection.none)
+
+    # Blocked by earlier side street at 50 m -> wait until close
+    dh.update(make_cs(vEgo=10.0), True, 0.0, nav_instruction=make_nav(maneuverDistance=50.0, clearToManeuver=False), nav_desires_enabled=True)
+    self.assertEqual(dh.auto_blinker_direction, log.LaneChangeDirection.none)
+
+    # Clear at 48 m (TTC 4.8 s) -> auto-blinker turns right on
+    dh.update(make_cs(vEgo=10.0), True, 0.0, nav_instruction=make_nav(maneuverDistance=48.0, clearToManeuver=True), nav_desires_enabled=True)
+    self.assertEqual(dh.auto_blinker_direction, log.LaneChangeDirection.right)
+
+    # Fires turn pulse at 30 m -> stays on even after navd steps to the next straight segment
+    dh.update(make_cs(vEgo=8.0), True, 0.0, nav_instruction=make_nav(maneuverDistance=30.0), nav_desires_enabled=True)
+    self.assertEqual(dh.desire, log.Desire.turnRight)
+    self.assertEqual(dh.auto_blinker_direction, log.LaneChangeDirection.right)
+
+    straight_next = make_nav(maneuverId=2, maneuverType='continue', maneuverModifier='straight', maneuverAngle=0.0, maneuverDistance=200.0)
+    dh.update(make_cs(vEgo=6.0), True, 0.0, turn_prob=0.8, nav_instruction=straight_next, nav_desires_enabled=True)
+    self.assertEqual(dh.auto_blinker_direction, log.LaneChangeDirection.right)
+
+    # Turn completes (turn_prob drops after 0.5 s) -> auto-blinker turns off
+    for _ in range(15):
+      dh.update(make_cs(vEgo=6.0), True, 0.0, turn_prob=0.0, nav_instruction=straight_next, nav_desires_enabled=True)
+    self.assertEqual(dh.auto_blinker_direction, log.LaneChangeDirection.none)
+
+  def test_tesla_auto_blinker_and_feedback_mask(self):
+    from opendbc.car.can_definitions import CanData
+    from opendbc.car.tesla.auto_blinker import LEFT, NONE, RIGHT, TeslaAutoBlinker
+    from opendbc.car.tesla.teslacan import (
+      BODY_CONTROLS_ADDR, TURN_INDICATOR_CANCEL, TURN_INDICATOR_NONE, TURN_INDICATOR_RIGHT,
+      TURN_REASON_CANCEL_MANUAL_BLINKER, TURN_REASON_COMMANDED_LANE_CHANGE, body_controls_checksum, body_controls_valid,
+    )
+    from opendbc.car.tesla.values import CANBUS
+
+    def stock_frame(cnt, src=CANBUS.autopilot_party):
+      # Real Model 3 stock payload: headlights ON, high-beam OFF, wipers=15, camera heater=0xf, overrideWiper=1
+      b = bytearray([0xF1, 0x88, 0x3E, 0x20, 0x00, 0x00, (cnt & 0x0F) << 4, 0x00])
+      b[7] = body_controls_checksum(b)
+      return [(0, [CanData(BODY_CONTROLS_ADDR, bytes(b), src)])]
+
+    ab = TeslaAutoBlinker()
+    dh = DesireHelper()
+    # Warm up DesireHelper at 25 mph (above LANE_CHANGE_SPEED_MIN = 20 mph!)
+    for _ in range(15):
+      dh.update(make_cs(vEgo=11.5), True, 0.0, nav_instruction=make_nav(maneuverDistance=100.0), nav_desires_enabled=True)
+
+    # Stock 0x3E9 arrives on bus 2 with counter 5
+    ab.observe_can(stock_frame(5))
+    pub_l, pub_r = ab.filter_blinkers(False, False)
+    self.assertEqual((pub_l, pub_r), (False, False))
+
+    # Nav requests RIGHT at 45 m while driving 25 mph -> immediate TX on bus 0 with counter 6 and preserved body bits
+    msgs = ab.control(RIGHT, True)
+    self.assertEqual(len(msgs), 1)
+    m = msgs[0]
+    self.assertEqual(m.address, BODY_CONTROLS_ADDR)
+    self.assertEqual(m.src, CANBUS.party)
+    self.assertTrue(body_controls_valid(m.dat))
+    self.assertEqual(m.dat[0], 0xF1)
+    self.assertEqual(m.dat[1], 0x88 | TURN_INDICATOR_RIGHT)
+    self.assertEqual(m.dat[2], 0x3E)
+    self.assertEqual(m.dat[3], 0x20)
+    self.assertEqual((m.dat[4] >> 1) & 0x1F, TURN_REASON_COMMANDED_LANE_CHANGE)
+    self.assertEqual(m.dat[6] >> 4, 6)
+
+    # Car turns on right blinker -> UI_warning reports raw_right=True; mask hides it so DesireHelper does NOT preLaneChange!
+    pub_l, pub_r = ab.filter_blinkers(False, True)
+    self.assertEqual((pub_l, pub_r), (False, False))
+    dh.update(make_cs(vEgo=11.5, leftBlinker=pub_l, rightBlinker=pub_r), True, 0.0,
+              nav_instruction=make_nav(maneuverDistance=45.0), nav_desires_enabled=True)
+    self.assertEqual(dh.lane_change_state, log.LaneChangeState.off)
+    self.assertEqual(dh.desire, log.Desire.turnRight)
+
+    # Turn ends -> control(NONE) sends CANCEL on next stock frame (cnt 6 -> 7) with reason 15
+    ab.observe_can(stock_frame(6))
+    ab.filter_blinkers(False, True)
+    msgs = ab.control(NONE, True)
+    self.assertEqual(len(msgs), 1)
+    self.assertEqual(msgs[0].dat[1] & 0x07, TURN_INDICATOR_CANCEL)
+    self.assertEqual((msgs[0].dat[4] >> 1) & 0x1F, TURN_REASON_CANCEL_MANUAL_BLINKER)
+    self.assertEqual(msgs[0].dat[6] >> 4, 7)
+
+    # Lamp turns dark for 20 frames (0.2 s) -> unmasked cleanly, then NONE releases party bus ownership
+    for _ in range(20):
+      pub_l, pub_r = ab.filter_blinkers(False, False)
+      self.assertEqual((pub_l, pub_r), (False, False))
+    ab.observe_can(stock_frame(7))
+    msgs = ab.control(NONE, True)
+    self.assertEqual(len(msgs), 1)
+    self.assertEqual(msgs[0].dat[1] & 0x07, TURN_INDICATOR_NONE)
+    self.assertEqual(msgs[0].dat[6] >> 4, 8)
+
+    # Driver overrides with opposite LEFT blinker while auto-blinker is RIGHT -> immediate yield, NO CANCEL sent
+    ab.observe_can(stock_frame(8))
+    ab.filter_blinkers(False, False)
+    self.assertEqual(len(ab.control(RIGHT, True)), 1)
+    ab.filter_blinkers(False, True)
+    pub_l, pub_r = ab.filter_blinkers(True, False)
+    self.assertEqual((pub_l, pub_r), (True, False))
+    ab.observe_can(stock_frame(9))
+    msgs = ab.control(RIGHT, True)
+    # Only a NONE release frame (never CANCEL and never overriding driver's LEFT)
+    self.assertEqual(len(msgs), 1)
+    self.assertEqual(msgs[0].dat[1] & 0x07, TURN_INDICATOR_NONE)
+
+    # Vehicle CAN (bus 1) is preferred over Party bus (bus 2) when present
+    ab2 = TeslaAutoBlinker()
+    ab2.observe_can(stock_frame(2, src=CANBUS.autopilot_party))
+    ab2.observe_can(stock_frame(10, src=CANBUS.vehicle))
+    ab2.filter_blinkers(False, False)
+    msgs = ab2.control(LEFT, True)
+    self.assertEqual(len(msgs), 1)
+    self.assertEqual(msgs[0].src, CANBUS.vehicle)
+    self.assertEqual(msgs[0].dat[6] >> 4, 11)
+
 
 if __name__ == '__main__':
   unittest.main()

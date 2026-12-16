@@ -18,7 +18,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
-from opendbc.car.tesla.values import TeslaFlags
+from opendbc.car.tesla.values import TeslaFlags, TeslaSafetyFlags
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 
@@ -113,6 +113,11 @@ class Car:
     # Tesla cooperative steering: driver torque moves the steering angle. Read once per car start.
     if self.CP.brand == "tesla" and self.params.get_bool("TeslaCoopSteering"):
       self.CP.flags |= TeslaFlags.COOP_STEERING.value
+
+    # Tesla auto-blinkers (testing toggle): turn blinkers on/off for navigation maneuvers via DAS_bodyControls.
+    if self.CP.brand == "tesla" and self.params.get_bool("AutoBlinkers"):
+      self.CP.flags |= TeslaFlags.AUTO_BLINKERS.value
+      self.CP.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.AUTO_BLINKERS.value
 
     self.CP.alternativeExperience = 0
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
