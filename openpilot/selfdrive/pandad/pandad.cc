@@ -260,7 +260,7 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, 
 
   static uint64_t last_cabin_camera_t = 0;
   static uint16_t prev_fan_speed = 999;
-  static int automatic_ir_pwr = 0;
+  static int ir_pwr = 0;
   static int prev_ir_pwr = 999;
   static uint32_t prev_frame_id = UINT32_MAX;
   static bool driver_view = false;
@@ -298,15 +298,13 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, 
       last_cabin_camera_t = event.getLogMonoTime();
 
       if (cur_integ_lines <= CUTOFF_IL) {
-        automatic_ir_pwr = 0;
+        ir_pwr = 0;
       } else if (cur_integ_lines > SATURATE_IL) {
-        automatic_ir_pwr = 100;
+        ir_pwr = Hardware::get_ir_power(100);
       } else {
-        automatic_ir_pwr = 100 * (cur_integ_lines - CUTOFF_IL) / (SATURATE_IL - CUTOFF_IL);
+        ir_pwr = Hardware::get_ir_power(100 * (cur_integ_lines - CUTOFF_IL) / (SATURATE_IL - CUTOFF_IL));
       }
     }
-
-    int ir_pwr = Hardware::get_ir_power(automatic_ir_pwr);
 
     // Disable IR on input timeout or when requested offroad.
     if (nanos_since_boot() - last_cabin_camera_t > 1e9 || (!is_onroad && params.getBool("DisableDriverCameraIR"))) {
