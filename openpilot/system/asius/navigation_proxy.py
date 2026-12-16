@@ -183,7 +183,7 @@ class NavigationRequests:
 def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_ROUTE_BYTES):
   if REQUEST_PATH.fullmatch(path) is None:
     raise ValueError("Unsupported navigation request")
-  url = requests.Request('GET', api_origin(params) + '/v1/nav' + path, params=query).prepare().url
+  url = requests.Request('GET', api_origin() + '/v1/nav' + path, params=query).prepare().url
   assert url is not None
   parsed = urlsplit(url)
   forwarded = parsed.path + ('?' + parsed.query if parsed.query else '')
