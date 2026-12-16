@@ -16,7 +16,6 @@ from typing import Any
 
 from openpilot.system.webrtc.device.bitrate import LivestreamBitrateController
 from openpilot.system.webrtc.device.messaging import CerealIncomingMessageProxy, CerealOutgoingMessageProxy, DynamicPubMaster
-from openpilot.system.asius.access_policy import ignition_state
 from openpilot.system.webrtc.helpers import StreamRequestBody
 from openpilot.system.webrtc.schema import generate_field
 from openpilot.common.params import Params
@@ -123,8 +122,6 @@ class StreamSession:
     try:
       if self.raw and isinstance(message, bytes):
         service = messaging.log_from_bytes(message).which()
-        if service == "testJoystick" and ignition_state() is not False:
-          return
         if service in self.incoming_bridge_services:
           self.shared_pub_master.send(service, message)
         return
@@ -175,8 +172,6 @@ class StreamSession:
               track.timing_sei_enabled = bool(payload["data"]["enabled"])
           case _:
             if msg_type not in self.incoming_bridge_services:
-              return
-            if msg_type == "testJoystick" and ignition_state() is not False:
               return
             if self.incoming_bridge is not None:
               self.incoming_bridge.send(message)
