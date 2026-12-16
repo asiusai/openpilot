@@ -33,17 +33,17 @@ def methods(owner: str) -> Dispatcher:
     return wifi(owner, 'start')
 
   @local.add_method(lease=LEASE)
-  def renewLocalVideo(lease: str) -> dict:
-    return wifi(owner, 'renew', lease)
+  def renewLocalVideo(lease: str) -> None:
+    wifi(owner, 'renew', lease)
 
   @local.add_method(lease=LEASE)
-  def stopLocalVideo(lease: str) -> dict:
-    return wifi(owner, 'stop', lease)
+  def stopLocalVideo(lease: str) -> None:
+    wifi(owner, 'stop', lease)
 
   @local.add_method(lease=LEASE, **STREAM_VALIDATORS)
-  def startLocalStream(lease: str, sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
+  def startLocalStream(lease: str, sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True,
                        inCar: bool = False) -> dict:
     address = wifi(owner, 'check', lease)['address']
-    return start_stream(sdp, cameras, bridge_services_out, enabled, inCar, local_address=address)
+    return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar, local_address=address)
 
   return local

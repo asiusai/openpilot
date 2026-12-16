@@ -8,12 +8,9 @@ import time
 from openpilot.cereal import messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
-from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 
 with open(os.path.join(BASEDIR, "openpilot/selfdrive/selfdrived/alerts_offroad.json")) as _f:
   OFFROAD_ALERTS = json.load(_f)
-
-CHESTNUT_ALERTS = tuple(k for k, a in OFFROAD_ALERTS.items() if k.startswith('Offroad_Chestnut') and a['severity'] >= 0)
 
 
 def offroad_alerts(params) -> list[dict]:
@@ -26,38 +23,10 @@ def offroad_alerts(params) -> list[dict]:
   return alerts
 
 
-def gpu_status(sm, params) -> str:
-  now = time.monotonic()
-  if not sm.seen['deviceState'] or not sm.valid['deviceState'] or now - sm.logMonoTime['deviceState'] / 1e9 >= 5:
-    return 'unknown'
-  device = sm['deviceState']
-  if any(params.get(key) is not None for key in CHESTNUT_ALERTS):
-    return 'failed'
-  active = params.get('ChestnutActive')
-  loading = params.get('ChestnutLoading') is True
-  if not device.chestnutPresent:
-    return 'failed' if device.started and active is not None else 'disconnected'
-  if not chestnut_compiled():
-    return 'uncompiled'
-  if not device.started:
-    return 'ready'
-  if loading:
-    return 'loading'
-  if active is False:
-    return 'failed'
-  model_seen = sm.seen['modelV2']
-  model_fresh = model_seen and sm.valid['modelV2'] and now - sm.logMonoTime['modelV2'] / 1e9 < 1
-  if model_fresh and sm['modelV2'].big and active is True:
-    return 'active'
-  if active is True or model_seen:
-    return 'failed'
-  return 'loading'
-
-
 SERVICES = ['deviceState', 'carState', 'selfdriveState', 'driverMonitoringState', 'extrinsicsCalibration',
             'modelV2', 'carOutput', 'narrowRoadCameraState', 'wideRoadCameraState']
 FIELDS = {
-  'deviceState': ['deviceType', 'started', 'chestnutPresent', 'usbState', 'networkType', 'thermalStatus', 'gpuTempC', 'cpuTempC', 'freeSpacePercent'],
+  'deviceState': ['deviceType', 'started', 'usbState', 'networkType', 'thermalStatus', 'gpuTempC', 'cpuTempC', 'freeSpacePercent'],
   'carState': ['vEgo', 'vEgoCluster', 'vCruiseCluster', 'steeringAngleDeg', 'leftBlinker', 'rightBlinker'],
   'selfdriveState': ['enabled', 'state', 'alertText1', 'alertText2', 'alertSize', 'alertStatus', 'alertType', 'alertHudVisual'],
   'driverMonitoringState': ['activePolicy', 'isRHD', 'alertLevel', 'lockout', 'lockoutMinutesRemaining', 'visionPolicyState'],
@@ -135,6 +104,6 @@ class InCarTelemetry:
     elif car.get('vEgo', 0) > 10:
       self.wide = False
     camera = 'wideRoad' if self.wide else 'road'
-    return {'services': services, 'gpu': gpu_status(self.sm, self.params), 'confidence': confidence, 'torque': torque,
+    return {'services': services, 'confidence': confidence, 'torque': torque,
             'alert': alert, 'offroadAlerts': self.alerts if not started else [], 'camera': camera,
             'isMetric': self.params.get_bool('IsMetric'), 'alwaysOnDM': self.params.get_bool('AlwaysOnDM')}
