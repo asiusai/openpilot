@@ -108,7 +108,7 @@ procs = [
 
   PythonProcess("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.v0.navd" if ASIUS_HARDWARE else "openpilot.selfdrive.navigation.navd", navd),
-  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
+  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation, enabled=not ASIUS_HARDWARE),
   PythonProcess("dmonitoringmodeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),

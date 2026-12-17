@@ -161,7 +161,6 @@ class TestEndToEnd(TileServerCase):
     destination = {'latitude': 0.01, 'longitude': 0}
     self.enterContext(patch('requests.get', return_value=mapbox_response([
       {'geometry': {'coordinates': [[0, -0.01], [0, 0.01]]}, 'distance': 2224, 'duration': 100, 'bannerInstructions': []}])))
-    self.enterContext(patch('openpilot.selfdrive.navigation.mapsd.MapboxTiles', side_effect=lambda: PMTiles(RemoteTiles())))
     with OpenpilotPrefix():
       pm = messaging.PubMaster(['navInstruction', 'navRoute', 'gpsLocationExternal'])
       sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute'])
