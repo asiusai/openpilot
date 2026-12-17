@@ -27,6 +27,16 @@ SYSTEM_FAULT_EVENTS = {
   'paramsdTemporaryError', 'fanMalfunction', 'overheat', 'lowMemory', 'outOfSpace',
   'canError', 'canBusMissing', 'relayMalfunction',
 }
+# Steering indicator, like the mici torque bar: while engaged, the lit LEDs shrink toward the turn side as the
+# steering use grows, and the color moves from green to yellow. Red: the steering limit alert is shown.
+STEER_FILTER_TAU = 0.1        # s, same as the mici torque bar
+STEER_FULL_WIDTH = 0.15       # steering use below this keeps all eight LEDs lit
+STEER_YELLOW = (0.6, 0.9)     # steering use where green fades to yellow
+STEER_MIN_WIDTH = 1.          # one LED at the end at full steering use
+DEFAULT_MAX_LAT_ACCEL = 3.0   # m/s^2, without CarParams
+YELLOW_RGB = (255, 190, 0)
+# Alerts the LEDs show in their own way: the steering limit in the steering indicator, the lane change chime not at all
+LED_OWN_ALERTS = ('steerSaturated', 'desireStarted')
 WARNING_ALERT_SOUNDS = {"warningSoft", "warningImmediateSystem", "warningImmediateUser", "prompt", "promptRepeat",
                         "promptDistracted", "preAlert"}
 
@@ -154,6 +164,8 @@ def engaged_warning(sm) -> LedState | None:
     return RED
   if selfdrive_state.alertType.startswith(('driverDistracted', 'driverUnresponsive', 'tooDistracted')):
     return RED if selfdrive_state.alertStatus == log.SelfdriveState.AlertStatus.critical else DM_WARNING
+  if selfdrive_state.alertType.startswith(LED_OWN_ALERTS):
+    return None
   return RED if str(selfdrive_state.alertSound) in WARNING_ALERT_SOUNDS else None
 
 
@@ -226,10 +238,59 @@ def led_state(sm, now: float, setup_complete: bool, offroad_asleep: bool) -> Led
   return GREEN if engaged else BLUE
 
 
-def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool) -> list[list[float]]:
+class SteerIndicator:
+  """Steering use from -1 (full right) to 1 (full left), estimated and filtered like the mici torque bar."""
+
+  def __init__(self, dt: float = 1. / RUNTIME_HZ) -> None:
+    from openpilot.common.filter_simple import FirstOrderFilter
+    self.filter = FirstOrderFilter(0., STEER_FILTER_TAU, dt)
+    self.max_lat_accel = DEFAULT_MAX_LAT_ACCEL
+
+  def update(self, sm) -> float:
+    use = 0.
+    if all(fresh(sm, s) for s in ('controlsState', 'carState', 'carControl')) and sm['carControl'].latActive:
+      controls_state, v_ego = sm['controlsState'], sm['carState'].vEgo
+      if controls_state.lateralControlState.which() in ('angleState', 'curvatureState'):
+        actual = controls_state.curvature * v_ego ** 2
+        desired = controls_state.desiredCurvature * v_ego ** 2
+        # Road roll is less accurate near standstill
+        roll = sm['vehicleParameters'].roll * 9.81 * interp(v_ego, 5., 15., 0., 1.) if fresh(sm, 'vehicleParameters') else 0.
+        use = (actual - roll + desired - actual) / max(self.max_lat_accel, 0.1)
+      elif fresh(sm, 'carOutput'):
+        use = sm['carOutput'].actuatorsOutput.torque
+    use = clamp(use, -1., 1.) if math.isfinite(use) else 0.
+    return self.filter.update(use)
+
+
+def steer_saturated(sm) -> bool:
+  return fresh(sm, 'selfdriveState') and sm['selfdriveState'].alertType.startswith('steerSaturated')
+
+
+def steer_channels(use: float, saturated: bool, brightness: int) -> list[list[float]]:
+  """LEDs 1-8 left to right. Positive use is a left turn: the lit LEDs shrink toward LED 1."""
+  amount = clamp(abs(use), 0., 1.)
+  width = interp(amount, STEER_FULL_WIDTH, 1., 8., STEER_MIN_WIDTH)
+  if saturated:
+    rgb = (RED.red, RED.green, RED.blue)
+  else:
+    mix = interp(amount, *STEER_YELLOW, 0., 1.)
+    rgb = tuple(g + (y - g) * mix for g, y in zip((GREEN.red, GREEN.green, GREEN.blue), YELLOW_RGB, strict=True))
+  peak = max(rgb)
+  scale = clamp(brightness, 0, MAX_AUTO_BRIGHTNESS) / peak if peak > 0 else 0.
+  levels = [clamp(width - i, 0., 1.) for i in range(8)]
+  if use < 0:
+    levels.reverse()
+  return [[channel * scale * level for channel in rgb] for level in levels]
+
+
+def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool,
+                           steer: SteerIndicator | None = None) -> list[list[float]]:
   state = led_state(sm, now, setup_complete, offroad_asleep)
   if state == CALIBRATING:
     return calibration_channels(sm['extrinsicsCalibration'].calPerc, brightness)
+  use = steer.update(sm) if steer is not None else 0.
+  if state == GREEN:
+    return steer_channels(use, steer_saturated(sm), brightness)
   return uniform_channels(state, brightness)
 
 
@@ -326,6 +387,24 @@ class AgentLeds:
     self.last, self.last_sent = colors, now
 
 
+_car_params: dict = {"raw": None, "value": DEFAULT_MAX_LAT_ACCEL}
+
+
+def car_max_lat_accel(params, current: float) -> float:
+  """maxLateralAccel of the current CarParams (card writes them at each start), parsed only when they change."""
+  raw = params.get("CarParams")
+  if raw and raw != _car_params["raw"]:
+    from openpilot.cereal import messaging
+    from opendbc.car.structs import car
+    try:
+      value = float(messaging.log_from_bytes(raw, car.CarParams).maxLateralAccel)
+      _car_params["value"] = value if math.isfinite(value) and value > 0 else DEFAULT_MAX_LAT_ACCEL
+    except Exception:
+      _car_params["value"] = DEFAULT_MAX_LAT_ACCEL
+    _car_params["raw"] = raw
+  return _car_params["value"] if raw else current
+
+
 def main() -> None:
   from openpilot.cereal import messaging
   from openpilot.common.params import Params
@@ -344,6 +423,11 @@ def main() -> None:
   params = Params()
   leds = AgentLeds()
   sm = messaging.SubMaster([
+    'carControl',
+    'carState',
+    'controlsState',
+    'vehicleParameters',
+    'carOutput',
     'deviceState',
     'extrinsicsCalibration',
     'managerState',
@@ -356,6 +440,7 @@ def main() -> None:
   # Settings change rarely; read them at 5 Hz.
   setup_complete = True
   next_state_read = 0.
+  steer = SteerIndicator()
   sleep = OffroadLedSleep()
   taken_over = False
 
@@ -365,6 +450,7 @@ def main() -> None:
     offroad_asleep = sleep.update(sm, now, leds.button_pressed(now))
     if now >= next_state_read:
       setup_complete = onboarding_status(params)["complete"]
+      steer.max_lat_accel = car_max_lat_accel(params, steer.max_lat_accel)
       next_state_read = time.monotonic() + .2
     if not taken_over:
       taken_over = take_over_leds(sm, now)
@@ -373,7 +459,7 @@ def main() -> None:
         rk.keep_time()
         continue
     brightness = min(led_brightness_limit(sm), camera_led_brightness(sm))
-    leds.set_colors(automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep))
+    leds.set_colors(automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, steer))
     rk.keep_time()
 
   leds.set_colors(None, force=True)
