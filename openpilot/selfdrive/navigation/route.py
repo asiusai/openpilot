@@ -33,11 +33,20 @@ def cumulative_distance(route: np.ndarray) -> np.ndarray:
 
 
 def along_path(path: np.ndarray, point) -> tuple[float, float]:
-  """(meters along a (longitude, latitude) path to a point, and the point's distance from the path):
-  the path up to the start of the nearest segment, then straight to the point."""
+  """(meters along a (longitude, latitude) path to a point, and the point's distance from the path).
+  The point is projected onto the nearest segment; past either end the distance continues along the end segment."""
   local, p = local_meters(path, path[0]), local_meters(point, path[0])
-  segment, _, lateral = nearest_segment(local[:-1], local[1:], p)
-  return float(cumulative_distance(path)[segment] + np.linalg.norm(local_meters(point, path[segment]))), lateral
+  cum = cumulative_distance(path)
+  segment, frac, lateral = nearest_segment(local[:-1], local[1:], p)
+  along = float(cum[segment] + frac * (cum[segment + 1] - cum[segment]))
+  for end, (a, b), sign in ((segment == len(path) - 2 and frac >= 1.0, (local[-2], local[-1]), 1.0),
+                            (segment == 0 and frac <= 0.0, (local[0], local[1]), -1.0)):
+    norm = float(np.hypot(*(b - a)))
+    if end and norm > 1e-6:
+      beyond = float(np.dot(p - (b if sign > 0 else a), b - a) / norm)
+      if beyond * sign > 0.0:
+        along += beyond
+  return along, lateral
 
 
 class RouteTracker:
