@@ -1,23 +1,39 @@
-"""The models on the Hexagon DSP, with the interfaces of the models of the stock modeld and dmonitoringmodeld."""
+"""The driving and driver monitoring models on the Hexagon DSP via pre-compiled tinygrad DSP .pkl artifacts."""
 import fcntl
 import os
 import struct
+import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
 import numpy as np
+import tinygrad
 
 from msgq.visionipc import VisionBuf
-from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
 from openpilot.common.swaglog import cloudlog
+from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
-from openpilot.selfdrive.npu.hexagond import BIG_DRIVING, DRIVING, MONITORING, HexagonClient
-from openpilot.selfdrive.npu.model_files import description, driving_descriptions
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
+
+_TINYGRAD_ROOT = str(Path(tinygrad.__file__).resolve().parents[1])
+if _TINYGRAD_ROOT not in sys.path:
+  sys.path.append(_TINYGRAD_ROOT)
+
+from extra.hexagon.export import load_dsp_model
 
 DMA_BUF_SYNC = 0x40086200
 SYNC_READ, SYNC_END = 1, 4
+MODELS = Path(__file__).resolve().parent / 'models'
+
+
+def _pkl_path(name: str) -> str:
+  file = MODELS / f'{name}_tinygrad.pkl'
+  if not file.is_file():
+    raise FileNotFoundError(f'{file} missing; run scons to compile NPU models')
+  return str(file)
 
 
 class ReadableFrame:
@@ -43,18 +59,13 @@ class CameraSampler:
     self.size = self.stride * (self.y_height + self.uv_height)
     self.transform: bytes | None = None
     w, h = MEDMODEL_INPUT_SIZE
-    # The model input has four luma planes, (y, x) offsets (0, 0), (1, 0), (0, 1), (1, 1), then U and V. Each plane has h/2 rows of w/2 pixels.
     self.columns, self.rows = np.arange(w // 2, dtype=np.float32), np.arange(h // 2, dtype=np.float32)
     self.addresses = np.empty((6, h // 2, w // 2), np.intp)
-    # The calibration changes while driving. New large arrays would cost page faults inside the model time.
-    # The addresses are integers below 2^24, so float32 holds them exactly. It is faster than 64-bit integers.
     assert self.size < 1 << 24
     self.work = [np.empty((h // 2, w // 2), np.float32) for _ in range(3)]
 
   def source(self, m, x, y, width, height):
-    """The nearest source pixel of each pixel of a plane. x: the grid column of each column, y: the grid row of each row."""
     scale, xs, ys = self.work
-    # The float32 operations of the whole grid in the same order. Each product is computed once per column or row.
     np.add.outer(np.multiply(y, m[2, 1]), np.multiply(x, m[2, 0]), out=scale)
     scale += m[2, 2]
     for row, size, out in ((m[0], width, xs), (m[1], height, ys)):
@@ -89,38 +100,67 @@ class CameraSampler:
 
 
 class HexagonModelState:
-  """The driving model that hexagond loaded: the small or the big one"""
+  """The big driving model on the Hexagon DSP via tinygrad."""
   chestnut = False
   vision_input_names = ('img', 'big_img')
 
   def __init__(self, cam_w: int, cam_h: int):
-    descriptions = driving_descriptions()
-    self.model = HexagonClient('driving', {sha: BIG_DRIVING if name == 'big' else DRIVING for sha, (name, _) in descriptions.items()})
-    name, info = descriptions[self.model.dsp_sha256]
-    self.big = name == 'big'
-    cloudlog.info('driving model on the NPU: %s', name)
-    self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}
+    self.model = load_dsp_model(_pkl_path('big'))
+    cloudlog.info('driving model on the NPU: big (tinygrad DSP)')
+    self.pixels = self.model.inputs['pixels']
+    self.controls = self.model.inputs['controls']
+    self.output_slices = self.model.output_slices
     self.samplers = [CameraSampler(cam_w, cam_h) for _ in self.vision_input_names]
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.parser = Parser()
-    self.views = self.model.views
+
+    self._prep_go = threading.Event()
+    self._prep_done = threading.Event()
+    self._prep_done.set()
+    self._prep_err: BaseException | None = None
+    self._prep_stop = False
+    self._prep_thread = threading.Thread(target=self._prep_loop, daemon=True)
+    self._prep_thread.start()
+
+  def _prep_loop(self) -> None:
+    while self._prep_go.wait():
+      self._prep_go.clear()
+      if self._prep_stop:
+        return
+      try:
+        self.model.prepare_next()
+      except BaseException as e:
+        self._prep_err = e
+      finally:
+        self._prep_done.set()
+
+  def close(self) -> None:
+    self._prep_done.wait()
+    self._prep_stop = True
+    self._prep_go.set()
+    self._prep_thread.join(timeout=2.0)
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
-    for sampler, name, pixels in zip(self.samplers, self.vision_input_names, self.views['pixels'], strict=True):
+    for sampler, name, pixels in zip(self.samplers, self.vision_input_names, self.pixels, strict=True):
       sampler.run(bufs[name], transforms[name], pixels)
 
-    # Model decides when action is completed, so desire input is just a pulse triggered on rising edge
     inputs['desire_pulse'][0] = 0
-    self.views['desire'][:] = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0)
+    desire = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0).astype(np.float32)
     self.prev_desire[:] = inputs['desire_pulse']
-    for name in ('traffic_convention', 'action_t'):
-      self.views[name][:] = inputs[name]
+    self.controls[:8] = desire
+    self.controls[8:10] = inputs['traffic_convention']
+    self.controls[10:12] = inputs['action_t']
 
-    self.model.run()
+    self._prep_done.wait()
+    if self._prep_err is not None:
+      raise self._prep_err
+    output = self.model.run().copy()
+    self._prep_done.clear()
+    self._prep_go.set()
+
     if after_enqueue is not None:
       after_enqueue()
-    output = self.views['out'].copy()
     if not np.all(np.isfinite(output)):
       raise RuntimeError('model output not finite')
     outputs = self.parser.parse_outputs({name: output[np.newaxis, limits] for name, limits in self.output_slices.items()})
@@ -134,44 +174,49 @@ class HexagonMonitoringState:
   numpy_inputs = {'calib': np.zeros(3, np.float32)}
 
   def __init__(self, cam_w: int, cam_h: int):
-    info = description('monitoring')
-    self.output_slices = {name: slice(*limits) for name, limits in info['output_slices'].items()}
+    self.model = load_dsp_model(_pkl_path('monitoring'))
+    self.output_slices = self.model.output_slices
+    self.pixels = self.model.inputs['pixels']
+    cam = self.model.inputs['cam']
+    self.columns = np.frombuffer(cam, np.uint8, 12 * 128, 0).reshape(12, 128)
+    self.base = np.frombuffer(cam, np.int32, 12, 1536)
+    self.rows = np.frombuffer(cam, np.int32, 960, 1584)
+    self.cam_stride = np.frombuffer(cam, np.int32, 1, 5428)
+    self.calib = np.frombuffer(cam, np.float32, 3, 5432)
+    self.cam_stride[0] = 1408
+
     self.width, self.height, self.stride = cam_w, cam_h, get_nv12_info(cam_w, cam_h)[0]
     self.transform: bytes | None = None
     self.lines = slice(0)
-    self.model = HexagonClient('monitoring', {info['dsp_sha256']: MONITORING})
-    self.views = self.model.views
 
   def calibrate(self, transform: np.ndarray) -> None:
-    # Nearest pixel, as in tinygrad's compile_warp.py
     m = transform.astype(np.float32)
     if m[0, 1] or m[1, 0] or m[2, 0] or m[2, 1]:
       raise ValueError('The driver camera transform has a rotation')
     columns, rows = (np.rint((m[i, i] * np.arange(size, dtype=np.float32) + m[i, 2]) / m[2, 2]).astype(np.int32) for i, size in enumerate(DM_INPUT_SIZE))
     inside = (rows >= 0) & (rows < self.height)
     self.lines = slice(rows[inside].min(), rows[inside].max() + 1)
-    v = self.views
-    if columns.min() < 0 or columns.max() >= self.width or self.width > v['pixels'].shape[1] or self.lines.stop - self.lines.start > len(v['pixels']):
+    if columns.min() < 0 or columns.max() >= self.width or self.width > self.pixels.shape[1] or self.lines.stop - self.lines.start > len(self.pixels):
       raise ValueError('The driver camera has an unsupported size')
-    v['rows'][:] = np.where(inside, rows - self.lines.start, -1)
-    columns = np.pad(columns, (0, v['columns'].size - columns.size), mode='edge').reshape(v['columns'].shape)
-    v['base'][:] = np.minimum(columns[:, 0], v['pixels'].shape[1] - 128)
-    offsets = columns - v['base'][:, None]
+    self.rows[:] = np.where(inside, rows - self.lines.start, -1)
+    columns = np.pad(columns, (0, self.columns.size - columns.size), mode='edge').reshape(self.columns.shape)
+    self.base[:] = np.minimum(columns[:, 0], self.pixels.shape[1] - 128)
+    offsets = columns - self.base[:, None]
     if offsets.max() > 127:
       raise ValueError('The driver camera image is too large for the model')
-    v['columns'][:], v['stride'][0] = offsets, v['pixels'].shape[1]
+    self.columns[:] = offsets
+    self.cam_stride[0] = self.pixels.shape[1]
 
   def run(self, buf: VisionBuf | np.ndarray, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
     start = time.perf_counter()
     if self.transform != (key := transform.tobytes()):
       self.calibrate(transform)
       self.transform = key
-    self.views['calib'][:] = calib
     with ReadableFrame(buf) as data:
       image = data[:self.height * self.stride].reshape(self.height, self.stride)[self.lines, :self.width]
-      np.copyto(self.views['pixels'][:len(image), :self.width], image)
-    self.model.run()
-    output = self.views['out'].copy()
+      np.copyto(self.pixels[:len(image), :self.width], image)
+    self.calib[:] = calib
+    output = self.model.run().copy()
     if not np.all(np.isfinite(output)):
       raise RuntimeError('model output not finite')
     return output, time.perf_counter() - start
