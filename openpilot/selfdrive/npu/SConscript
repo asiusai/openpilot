@@ -9,7 +9,7 @@ lenv = env.Clone()
 lenv.PrependENVPath('PYTHONPATH', Dir('#tinygrad_repo').abspath)
 
 root = env.Dir('#').abspath
-deps = ['#' + x for p in ('tinygrad_repo/tinygrad/**', 'tinygrad_repo/extra/hexagon/**')
+deps = ['#' + x for p in ('tinygrad_repo/tinygrad/**', 'tinygrad_repo/extra/hexagon/**', 'tinygrad_repo/examples/openpilot/*.py')
         for x in glob.glob(p, recursive=True, root_dir=root)
         if '__pycache__' not in x and os.path.isfile(os.path.join(root, x))]
 taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
@@ -17,6 +17,7 @@ taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
 for kind in ('monitoring', 'big'):
   src = File(f'models/{kind}.safetensors').abspath
   dst = File(f'models/{kind}_tinygrad.pkl').abspath
-  cmd = f'{taskset}"{sys.executable}" -m extra.hexagon.export {kind} "{src}" "{dst}"'
+  # compiles and captures the jits on the DSP, as modeld/SConscript does for the ONNX models on the GPU
+  cmd = f'{taskset}"{sys.executable}" -m examples.openpilot.compile_dsp {kind} "{src}" "{dst}"'
   target = lenv.Command(dst, deps + [src, Value(cmd)], Action(cmd, '  [DSP] $TARGET'))
   lenv.NoCache(target)
