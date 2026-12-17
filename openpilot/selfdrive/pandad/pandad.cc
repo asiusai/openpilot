@@ -300,9 +300,9 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, 
       if (cur_integ_lines <= CUTOFF_IL) {
         ir_pwr = 0;
       } else if (cur_integ_lines > SATURATE_IL) {
-        ir_pwr = 100;
+        ir_pwr = Hardware::get_ir_power(100);
       } else {
-        ir_pwr = 100 * (cur_integ_lines - CUTOFF_IL) / (SATURATE_IL - CUTOFF_IL);
+        ir_pwr = Hardware::get_ir_power(100 * (cur_integ_lines - CUTOFF_IL) / (SATURATE_IL - CUTOFF_IL));
       }
     }
 
@@ -394,6 +394,9 @@ void pandad_run(Panda *panda) {
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
 
+  #ifdef __ASIUS_HARDWARE__
+  Hardware::set_ir_power(0);
+  #endif
   send_thread.join();
 }
 

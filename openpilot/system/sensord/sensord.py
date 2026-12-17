@@ -7,6 +7,7 @@ import threading
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal.services import SERVICE_LIST
+from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.utils import sudo_write
 from openpilot.common.realtime import config_realtime_process, Ratekeeper
 from openpilot.common.swaglog import cloudlog
@@ -29,7 +30,7 @@ def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
   # Requesting both edges as the data ready pulse from the lsm6ds sensor is
   # very short (75us) and is mostly detected as falling edge instead of rising.
   # So if it is detected as rising the following falling edge is skipped.
-  fd = gpiochip_get_ro_value_fd("sensord", 0, 84)
+  fd = gpiochip_get_ro_value_fd("sensord", *((4, 0) if ASIUS_HARDWARE else (0, 84)))
 
   # Configure IRQ affinity
   for irq in get_irqs_for_action("sensord"):
@@ -57,7 +58,9 @@ def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], event) -> None:
       offset = cur_offset
       continue
 
-    ts = evd.timestamp - cur_offset
+    # Mainline GPIO event timestamps use CLOCK_MONOTONIC. The Qualcomm kernel
+    # uses CLOCK_REALTIME, which must be converted to the messaging clock.
+    ts = evd.timestamp if ASIUS_HARDWARE else evd.timestamp - cur_offset
     for sensor, service, interrupt in sensors:
       if interrupt:
         try:

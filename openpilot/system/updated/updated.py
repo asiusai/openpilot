@@ -19,6 +19,7 @@ from openpilot.common.markdown import parse_markdown
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
+from openpilot.system.updated.vamos_update import prepare_vamos_update, vamos_update_supported
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -36,6 +37,9 @@ ROUTES_NO_CONNECTIVITY_MAX = 84
 # send an offroad prompt after this many hours onroad and this many routes
 HOURS_NO_CONNECTIVITY_PROMPT = 23
 ROUTES_NO_CONNECTIVITY_PROMPT = 80
+
+# Asius: updates are manual (system/updated/manual.py)
+MANUAL_UPDATES = True
 
 
 class UserRequest:
@@ -117,10 +121,15 @@ def setup_git_options(cwd: str) -> None:
     run(["git", "config", option, value], cwd)
 
 
+# openpilot runs as the VamOS user stack. VamOS mounts and removes the staging overlay for it
+# (VamOS docs/runtime.md, "Stack helpers"). Every staging path belongs to the stack user.
+STACK_OVERLAY = ["sudo", "-n", "/usr/bin/vamos-stack-overlay"]
+
+
 def dismount_overlay() -> None:
   if os.path.ismount(OVERLAY_MERGED):
     cloudlog.info("unmounting existing overlay")
-    run(["sudo", "umount", "-l", OVERLAY_MERGED])
+    run([*STACK_OVERLAY, "unmount"])
 
 
 def init_overlay() -> None:
@@ -141,7 +150,8 @@ def init_overlay() -> None:
   params.put_bool("UpdateAvailable", False, block=True)
   set_consistent_flag(False)
   dismount_overlay()
-  run(["sudo", "rm", "-rf", STAGING_ROOT])
+  if os.path.isdir(OVERLAY_METADATA):
+    run([*STACK_OVERLAY, "clean"])
   if os.path.isdir(STAGING_ROOT):
     shutil.rmtree(STAGING_ROOT)
 
@@ -162,18 +172,16 @@ def init_overlay() -> None:
   OVERLAY_INIT.touch()
 
   os.sync()
-  overlay_opts = f"lowerdir={BASEDIR},upperdir={OVERLAY_UPPER},workdir={OVERLAY_METADATA}"
-
-  mount_cmd = ["mount", "-t", "overlay", "-o", overlay_opts, "none", OVERLAY_MERGED]
-  run(["sudo"] + mount_cmd)
-  run(["sudo", "chmod", "755", os.path.join(OVERLAY_METADATA, "work")])
+  if os.path.dirname(BASEDIR) != "/data" or STAGING_ROOT != "/data/safe_staging":
+    raise RuntimeError("VamOS stages updates only for /data/<program> in /data/safe_staging")
+  run([*STACK_OVERLAY, "mount", os.path.basename(BASEDIR)])
 
   git_diff = run(["git", "diff", "--submodule=diff"], OVERLAY_MERGED)
   params.put("GitDiff", git_diff, block=True)
   cloudlog.info(f"git diff output:\n{git_diff}")
 
 
-def finalize_update() -> None:
+def finalize_update(vamos_update_pending: bool = False) -> None:
   """Take the current OverlayFS merged view and finalize a copy outside of
   OverlayFS, ready to be swapped-in at BASEDIR. Copy using shutil.copytree"""
 
@@ -199,6 +207,11 @@ def finalize_update() -> None:
   except subprocess.CalledProcessError:
     cloudlog.exception(f"Failed git cleanup, took {time.monotonic() - t:.3f} s")
 
+  # Asius: a new download never carries an old install request
+  for marker in (".install_requested", ".vamos_update_pending"):
+    Path(FINALIZED, marker).unlink(missing_ok=True)
+  if vamos_update_pending:
+    Path(FINALIZED, ".vamos_update_pending").touch()
   set_consistent_flag(True)
   cloudlog.info("done finalizing overlay")
 
@@ -253,7 +266,7 @@ class Updater:
   def update_ready(self) -> bool:
     consistent_file = Path(os.path.join(FINALIZED, ".overlay_consistent"))
     if consistent_file.is_file():
-      hash_mismatch = self.get_commit_hash(BASEDIR) != self.branches[self.target_branch]
+      hash_mismatch = self.get_commit_hash(BASEDIR) != self.get_commit_hash(FINALIZED)
       branch_mismatch = self.get_branch(BASEDIR) != self.target_branch
       on_target_branch = self.get_branch(FINALIZED) == self.target_branch
       return ((hash_mismatch or branch_mismatch) and on_target_branch)
@@ -331,7 +344,7 @@ class Updater:
     dt_route_count = self.params.get("RouteCount", return_default=True) - last_route_count
     if failed_count > 15 and exception is not None and self.has_internet:
       set_offroad_alert("Offroad_UpdateFailed", True)
-    elif failed_count > 0:
+    elif failed_count > 0 and not MANUAL_UPDATES:
       if dt_uptime_onroad > HOURS_NO_CONNECTIVITY_MAX and dt_route_count > ROUTES_NO_CONNECTIVITY_MAX:
         set_offroad_alert("Offroad_ConnectivityNeeded", True)
       elif dt_uptime_onroad > HOURS_NO_CONNECTIVITY_PROMPT and dt_route_count > ROUTES_NO_CONNECTIVITY_PROMPT:
@@ -372,6 +385,7 @@ class Updater:
     cloudlog.info("attempting git fetch inside staging overlay")
 
     self.params.put("UpdaterState", "downloading...", block=True)
+    self.params.remove("UpdaterProgress")
 
     # TODO: cleanly interrupt this and invalidate old update
     set_consistent_flag(False)
@@ -382,7 +396,9 @@ class Updater:
     run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], OVERLAY_MERGED)
 
     branch = self.target_branch
-    git_fetch_output = run(["git", "fetch", "origin", branch], OVERLAY_MERGED)
+    # Historical commits can reference retired fork submodules. Fetch only the
+    # parent here; the selected checkout's exact submodules are updated below.
+    git_fetch_output = run(["git", "fetch", "--no-recurse-submodules", "origin", branch], OVERLAY_MERGED)
     cloudlog.info("git fetch success: %s", git_fetch_output)
 
     cloudlog.info("git reset in progress")
@@ -393,8 +409,8 @@ class Updater:
       ["git", "branch", "--set-upstream-to", f"origin/{branch}"],
       ["git", *nolfs, "reset", "--hard"],
       ["git", "clean", "-xdff"],
-      ["git", "submodule", "sync"],
-      ["git", "submodule", "update", "--init", "--recursive"],
+      ["git", "submodule", "sync", "--recursive"],
+      ["git", "submodule", "update", "--init", "--recursive", "--depth=1"],
       ["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"],
     ]
     r = [run(cmd, OVERLAY_MERGED) for cmd in cmds]
@@ -406,12 +422,19 @@ class Updater:
       run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], OVERLAY_MERGED)
 
     # TODO: show agnos download progress
+    vamos_update_pending = False
     if AGNOS:
       handle_agnos_update()
+    elif vamos_update_supported():
+      vamos_update_pending = prepare_vamos_update(OVERLAY_MERGED, HARDWARE.get_os_version(), set_consistent_flag)
 
     # Create the finalized, ready-to-swap update
     self.params.put("UpdaterState", "finalizing update...", block=True)
-    finalize_update()
+    if vamos_update_pending:
+      self.params.put("UpdaterProgress", 99, block=True)
+    finalize_update(vamos_update_pending)
+    if vamos_update_pending:
+      self.params.put("UpdaterProgress", 100, block=True)
     cloudlog.info("finalize success!")
 
 
@@ -437,6 +460,10 @@ def main() -> None:
     if not params.get("InstallDate"):
       t = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
       params.put("InstallDate", t, block=True)
+
+    if MANUAL_UPDATES:
+      from openpilot.system.updated.manual import manual_update_loop
+      return manual_update_loop(params)
 
     updater = Updater()
     update_failed_count = 0 # TODO: Load from param?

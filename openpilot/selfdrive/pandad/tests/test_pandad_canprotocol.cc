@@ -106,6 +106,12 @@ void test_can_protocol() {
 
       PandaTest chunked_receive_test(can_list_size, hw_type);
       chunked_receive_test.test_can_recv(0x40);
+
+      PandaTest short_chunk_receive_test(can_list_size, hw_type);
+      short_chunk_receive_test.test_can_recv(3);
+
+      PandaTest byte_chunk_receive_test(can_list_size, hw_type);
+      byte_chunk_receive_test.test_can_recv(1);
     }
   }
 }

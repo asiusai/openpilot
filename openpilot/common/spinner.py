@@ -1,10 +1,14 @@
 import os
 import subprocess
 from openpilot.common.basedir import BASEDIR
+from openpilot.common.hardware import ASIUS_HARDWARE
 
 
 class Spinner:
   def __init__(self):
+    self.spinner_proc = None
+    if ASIUS_HARDWARE:
+      return
     try:
       self.spinner_proc = subprocess.Popen(["./spinner.py"],
                                            stdin=subprocess.PIPE,

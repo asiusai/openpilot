@@ -59,7 +59,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"IsDriverViewEnabled", {CLEAR_ON_MANAGER_START, BOOL}},
     {"IsEngaged", {PERSISTENT, BOOL}},
     {"IsLdwEnabled", {PERSISTENT, BOOL}},
-    {"IsLiveStreaming", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
+    {"IsLiveStreaming", {CLEAR_ON_MANAGER_START, BOOL}},
     {"IsMetric", {PERSISTENT, BOOL}},
     {"IsOffroad", {CLEAR_ON_MANAGER_START, BOOL}},
     {"IsRhdDetected", {PERSISTENT, BOOL}},
@@ -143,4 +143,14 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ChestnutLoading", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION | CLEAR_ON_IGNITION_ON, BOOL}},
     {"ChestnutRetry", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
     {"Version", {PERSISTENT, STRING}},
+
+    // Asius
+    {"VoiceAlertsEnabled", {PERSISTENT, BOOL, "0"}},
+    {"StorageHost", {PERSISTENT, STRING, "https://storage.asius.ai"}},
+    {"StorageUploadEnabled", {PERSISTENT, BOOL, "1"}},
+    {"StorageEncryption", {PERSISTENT, BOOL, "1"}},
+    {"StorageUploadState", {PERSISTENT | DONT_LOG, JSON}},
+    {"NavRecentDestinations", {PERSISTENT, JSON}},
+    {"TeslaCoopSteering", {PERSISTENT, BOOL, "1"}},
+    {"UpdaterProgress", {CLEAR_ON_MANAGER_START, INT}},
 };
