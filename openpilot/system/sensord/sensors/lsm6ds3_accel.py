@@ -1,10 +1,12 @@
+import math
 import os
 import time
 
 from openpilot.cereal import log
 from openpilot.common.hardware import ASIUS_HARDWARE
-from openpilot.system.sensord.sensors.asius_imu import transform_asius_imu
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
+
+_COS_P, _SIN_P = math.cos(math.radians(117.0)), math.sin(math.radians(117.0))
 
 class LSM6DS3_Accel(Sensor):
   LSM6DS3_ACCEL_I2C_REG_DRDY_CFG  = 0x0B
@@ -81,8 +83,7 @@ class LSM6DS3_Accel(Sensor):
     event.timestamp = ts
     event.source = self.source
     a = event.init('acceleration')
-    xyz = [y, -x, z]
-    a.v = transform_asius_imu(xyz) if ASIUS_HARDWARE else xyz
+    a.v = [_COS_P * y + _SIN_P * z, -x, -_SIN_P * y + _COS_P * z] if ASIUS_HARDWARE else [y, -x, z]
     return event
 
   def shutdown(self) -> None:
