@@ -462,11 +462,12 @@ class LiveStateSampler:
             "navigation": navigation, "httpRequests": ProxyRequests(self.params).pending()}
 
 
-@dispatcher.add_method(storage=_string, terms=either(one_of(None), _string))
-def setStorageHost(storage: str, terms: str | None = None) -> dict:
-  """Sets the storage server host and optionally registers the device with Asius services."""
+@dispatcher.add_method(storage=_string, terms=either(one_of(None), _string), verification=either(one_of(None), _string))
+def setStorageHost(storage: str, terms: str | None = None, verification: str | None = None) -> dict:
+  """Sets the storage server host and optionally registers the device with Asius services.
+  verification: the Turnstile token that the app got for this device. A new registration needs it."""
   from openpilot.system.asius.service_registration import set_storage_host
-  return set_storage_host(storage, terms)
+  return set_storage_host(storage, terms, verification=verification)
 
 
 @dispatcher.add_method
