@@ -47,8 +47,14 @@ def method_names() -> list[str]:
   return sorted(names)
 
 
-def engaged(sm: messaging.SubMaster) -> bool:
-  return bool(sm.alive["selfdriveState"] and sm["selfdriveState"].enabled)
+def busy_reason(sm: messaging.SubMaster) -> str | None:
+  if sm.alive["selfdriveState"] and sm["selfdriveState"].enabled:
+    return "engaged"
+  if (sm.alive["deviceState"] and sm["deviceState"].started) or (
+    sm.alive["pandaStates"] and any(p.ignitionLine or p.ignitionCan for p in sm["pandaStates"])
+  ):
+    return "ignition"
+  return None
 
 
 class AgentConnection:
@@ -114,16 +120,18 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
   reader = threading.Thread(target=serve_calls, args=(connection, pool), daemon=True, name="appd-calls")
   reader.start()
   sampler = methods.LiveStateSampler(sm, params)
-  busy = None
+  busy: str | None = None
+  sent_busy = False
   while not connection.closed.is_set():
     started = time.monotonic()
     try:
       state = methods._json_safe(sampler.sample())
       connection.send({"type": "state", "state": state})
-      now_busy = engaged(sm)
-      if now_busy != busy:
+      now_busy = busy_reason(sm)
+      if not sent_busy or now_busy != busy:
         busy = now_busy
-        connection.send({"type": "busy", "busy": busy, "reason": "engaged"})
+        sent_busy = True
+        connection.send({"type": "busy", "busy": busy is not None, "reason": busy or "idle"})
     except OSError:
       break
     except Exception:
@@ -138,7 +146,7 @@ def main() -> None:
   params = Params()
   stop = threading.Event()
   threading.Thread(target=storage_home.run, args=(stop, params), daemon=True, name="storage_home").start()
-  sm = messaging.SubMaster(methods.LIVE_STATE_SERVICES)
+  sm = messaging.SubMaster([*methods.LIVE_STATE_SERVICES, "pandaStates"])
   pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="appd-rpc")
   while True:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
