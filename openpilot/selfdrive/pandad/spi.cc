@@ -14,6 +14,7 @@
 #include "common/timing.h"
 #include "common/swaglog.h"
 #include "panda/board/comms_definitions.h"
+#include "selfdrive/pandad/can_framing.h"
 #include "selfdrive/pandad/panda_comms.h"
 
 
@@ -243,7 +244,7 @@ int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint1
       id = random_id();
       nack_count += 1;
       if (nack_count > 3) {
-        usleep(std::clamp(std::min(nack_count, 200) * 10, 200, 2000));
+        usleep(spi_clamp_nack_sleep_us(nack_count));
       }
     } else if (ret == SpiError::SILENT) {
       // the panda went quiet. let go of the bus for a bit, someone else might need it
@@ -355,8 +356,9 @@ int PandaSpiHandle::spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data
         // a response that got cut off or corrupted isn't one, keep reading
         spi_resp_header resp;
         memcpy(&resp, rx_buf, sizeof(resp));
-        if ((resp.status == SPI_ACK || resp.status == SPI_NACK) && resp.len <= max_rx_len &&
-            sizeof(resp) + resp.len + SPI_CRC_SIZE <= SPI_BUF_SIZE && check_crc(rx_buf, sizeof(resp) + resp.len)) {
+        if ((resp.status == SPI_ACK || resp.status == SPI_NACK) &&
+            spi_resp_bounds_ok(resp.len, max_rx_len, sizeof(resp), SPI_CRC_SIZE, SPI_BUF_SIZE) &&
+            check_crc(rx_buf, sizeof(resp) + resp.len)) {
           // otherwise it's the response to an old request, and we send ours again
           if (resp.id == header.id) {
             if (resp.status == SPI_NACK) {
