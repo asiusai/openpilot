@@ -34,7 +34,8 @@ MAX_ROUTE_BYTES = 8 * 1024 * 1024
 LEASE_SECONDS = 25
 MAX_PENDING = 4
 # Asius navigation API (api/schema/api.ts): search, places, directions. The API maps the provider response.
-REQUEST_PATH = re.compile(r"/(?:search|places/[a-zA-Z0-9._%=-]{1,512}|directions)")
+# Mapbox address IDs are longer than 512 characters. navigation.py and the API allow 2048.
+REQUEST_PATH = re.compile(r"/(?:search|places/[a-zA-Z0-9._%=-]{1,2048}|directions)")
 HEX32 = re.compile(r"[a-f0-9]{32}", re.ASCII)
 HEX64 = re.compile(r"[a-f0-9]{64}", re.ASCII)
 ERRORS = {
