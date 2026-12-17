@@ -114,6 +114,7 @@ class SelfdriveD:
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
     self.events = Events()
+    self.prev_lane_change_state = LaneChangeState.off
 
     self.initialized = False
     self.enabled = False
@@ -334,6 +335,10 @@ class SelfdriveD:
     elif self.sm['modelV2'].meta.laneChangeState in (LaneChangeState.laneChangeStarting,
                                                     LaneChangeState.laneChangeFinishing):
       self.events.add(EventName.laneChange)
+    lane_change_state = self.sm['modelV2'].meta.laneChangeState
+    if lane_change_state == LaneChangeState.laneChangeStarting and self.prev_lane_change_state != LaneChangeState.laneChangeStarting:
+      self.events.add(EventName.desireStarted)
+    self.prev_lane_change_state = lane_change_state
 
     for i, pandaState in enumerate(self.sm['pandaStates']):
       # All pandas must match the list of safetyConfigs, and if outside this list, must be silent or noOutput

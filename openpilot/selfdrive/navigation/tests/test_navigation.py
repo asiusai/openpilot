@@ -372,6 +372,42 @@ class TestRouteEngine(unittest.TestCase):
       self.assertEqual(self.engine.last_position, (2, 2))
 
 
+  def test_geometry_distance_and_turn_transition(self):
+    # Step 0: 150 m north. Step 1: 100 m east (a 90 degree right turn). Mapbox step['distance'] is 40 m too long:
+    # the distance to the maneuver comes from the geometry, so it is zero at the corner.
+    m = METER
+    steps = [
+      {'geometry': {'coordinates': [[0, 0], [0, 100 * m], [0, 150 * m]]}, 'distance': 190.0, 'duration': 15.0,
+       'bannerInstructions': [{'distanceAlongGeometry': 150, 'primary': {'text': 'East St', 'type': 'turn', 'modifier': 'right'}}]},
+      {'geometry': {'coordinates': [[0, 150 * m], [100 * m, 150 * m]]}, 'distance': 100.0, 'duration': 10.0,
+       'maneuver': {'type': 'turn', 'modifier': 'right'}},  # no bannerInstructions: must not fail
+    ]
+    self.engine.last_position, self.engine.last_bearing = (0, 0), 0
+    with patch('requests.get', return_value=mapbox_response(steps)):
+      self.engine.calculate_route((100 * m, 150 * m))
+
+    # 3 m beside the road: the distance follows the road, not a straight line to the car
+    self.engine.last_position = (3 * m, 70 * m)
+    self.engine.send_instruction()
+    self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.maneuverDistance, 80.0, delta=0.5)
+
+    self.engine.last_position = (0, 150 * m)
+    self.engine.send_instruction()
+    self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.maneuverDistance, 0.0, delta=0.5)
+    self.assertEqual(self.engine.step_idx, 0)
+
+    # 15 m east after the turn: no reroute, and the next step starts at once (not 10 m past the corner)
+    self.engine.last_position = (15 * m, 150 * m)
+    self.assertFalse(self.engine.should_recompute())
+    self.engine.send_instruction()
+    self.assertEqual(self.engine.step_idx, 1)
+
+    # Straight on past the corner: the distance keeps falling below zero, so the step still changes
+    self.engine.step_idx = 0
+    self.engine.last_position = (0, 155 * m)
+    self.engine.send_instruction()
+    self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.maneuverDistance, -5.0, delta=0.5)
+
 class TestTiles(unittest.TestCase):
   def test_pmtiles_format(self):
     self.assertEqual([tile_id(1, x, y) for x, y in [(0, 0), (0, 1), (1, 1), (1, 0)]], [1, 2, 3, 4])
