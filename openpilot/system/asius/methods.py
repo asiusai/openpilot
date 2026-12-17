@@ -33,7 +33,6 @@ except OSError:
   _OS_VERSION = ""
 
 
-LIVE_STATE_INTERVAL_S = 0.2
 FORK = "openpilot"  # Stable software identity for app controls.
 SAVE_PARAMS_BLOCKED_KEYS = {
   "AccessToken",
@@ -41,6 +40,8 @@ SAVE_PARAMS_BLOCKED_KEYS = {
   "CompletedTrainingVersion",
   "AthenadUploadQueue",
   "DongleId",
+  "GithubSshKeys",
+  "GithubUsername",
   "StorageHost",
   "StorageUploadEnabled",
   "StorageUploadState",
@@ -48,6 +49,7 @@ SAVE_PARAMS_BLOCKED_KEYS = {
   "IsOffroad",
   "LastAthenaPingTime",
   "SecOCKey",
+  "SshEnabled",
   "AthenadPid",
 }
 LIVE_STATE_SERVICES = [
@@ -85,7 +87,6 @@ LIVE_STATE_PARAM_KEYS = [
 
 dispatcher = Dispatcher()
 _onboarding = Onboarding()
-NETWORK_ONLY_METHODS = {"startStream"}
 LIVE_STATE_FIELDS = {
   "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC", "gpuTempC", "memoryTempC",
                   "freeSpacePercent",
