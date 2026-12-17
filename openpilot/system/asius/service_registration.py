@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import requests
 
@@ -16,18 +17,29 @@ REGISTRATION_ERRORS = {
   "rate_limited": "Too many activation attempts. Please retry later.",
   "forbidden": "Service activation was refused. Try again.",
   "clock_skew": "The device clock is wrong. Connect the device to the internet and try again.",
+  "verification_required": "Complete the verification in the app, then try again.",
+  "verification_failed": "The verification failed or expired. Try again.",
+  "unavailable": "Asius services are unavailable. Please retry.",
 }
+# Turnstile tokens: printable ASCII. The API refuses longer tokens.
+VERIFICATION = re.compile(r"[\x21-\x7e]{1,2048}")
 
 
-def _register_service(origin: str, terms: str) -> None:
+def _register_service(origin: str, terms: str, verification: str | None = None) -> None:
   if terms != SERVICE_TERMS:
     raise ValueError("Service terms changed. Update the app and the device.")
+  if verification is not None and not VERIFICATION.fullmatch(verification):
+    raise ValueError("Invalid verification token")
   body = json.dumps({"terms": terms}, separators=(",", ":")).encode()
   keys = device_keys()
   url = f"{origin}/v1/devices/{keys.identity}/registration"
   authorization = keys.authorization("POST", url, body)
+  headers = {"authorization": authorization, "content-type": "application/json"}
+  # The device signs the body. The Turnstile token from the app goes in its own header (API README, "Registration").
+  if verification:
+    headers["asius-turnstile-token"] = verification
   try:
-    response = requests.post(url, data=body, headers={"authorization": authorization, "content-type": "application/json"}, timeout=20)
+    response = requests.post(url, data=body, headers=headers, timeout=20)
   except requests.RequestException as error:
     raise RuntimeError("Cannot reach Asius services. Connect the device to the internet and try again.") from error
   if response.ok:
@@ -42,12 +54,12 @@ def _register_service(origin: str, terms: str) -> None:
   raise RuntimeError(REGISTRATION_ERRORS.get(code or "", "Cannot enable services. Please retry."))
 
 
-def set_storage_host(storage: str, terms: str | None = None, params=None) -> dict:
+def set_storage_host(storage: str, terms: str | None = None, params=None, verification: str | None = None) -> dict:
   params = params if params is not None else Params()
   storage = service_host(storage, 'https')
   if terms is not None:
     reg_origin = HOSTED_API_ORIGIN if storage == HOSTED_STORAGE_ORIGIN else api_origin()
-    _register_service(reg_origin, terms)
+    _register_service(reg_origin, terms, verification)
   # An empty URL disables uploads. Disable them before the host changes.
   params.put_bool('StorageUploadEnabled', False, block=True)
   params.put('StorageHost', storage, block=True)
