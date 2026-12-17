@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from openpilot.system.asius.http_proxy import CHUNK_BYTES, MAX_ROUTE_BYTES, ProxyRequests
+from openpilot.system.asius.http_proxy import CHUNK_BYTES, MAX_ROUTE_BYTES, REQUEST_PATH, ProxyRequests
 from openpilot.system.athena.rpc import handle
 
 REQ_ID = "a" * 32
@@ -138,3 +138,10 @@ def test_claim_cancel_and_send_roundtrip(proxy):
   finally:
     thread.join(timeout=5)
   assert result["response"] == (200, b'{"ok":true}')
+
+
+def test_request_path_allows_long_place_ids():
+  # Mapbox address suggestion IDs are longer than 512 characters
+  assert REQUEST_PATH.fullmatch("/places/" + "dXJuOm1ieGFkcjo".ljust(2048, "A"))
+  assert REQUEST_PATH.fullmatch("/places/" + "A" * 2049) is None
+  assert REQUEST_PATH.fullmatch("/places/a/b") is None
