@@ -1,4 +1,4 @@
-from openpilot.system.asius.pqc import BASE58
+BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 IDENTITY_HASH_BYTES = 32
 DONGLE_ID_LEN = 44
