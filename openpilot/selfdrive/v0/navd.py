@@ -141,9 +141,7 @@ class AsiusRouteEngine(RouteEngine):
     assert self.last_position is not None
     origin = {'longitude': self.last_position[0], 'latitude': self.last_position[1]}
     if self.store.publish(request, route=route, origin=origin, last_known=self.last_known):
-      self.route = steps
-      self.route_geometry = geometry
-      self.step_idx = min(range(len(geometry)), key=lambda i: along_path(geometry[i], self.last_position)[1]) if resume else 0
+      self.set_route(steps, geometry, min(range(len(geometry)), key=lambda i: along_path(geometry[i], self.last_position)[1]) if resume else 0)
 
   def send_instruction(self):
     if not self.started or self.last_known:
@@ -161,6 +159,11 @@ class AsiusRouteEngine(RouteEngine):
       return False
 
     path = self.route_geometry[self.step_idx]
+    along, lateral = along_path(path, self.last_position)
+    if self.near_next_step(along):
+      self.reroute_counter = 0
+      return False
+
     wrong_way = False
     if self.last_bearing is not None and self.last_speed >= 3 and len(path) > 1:
       local = local_meters(path, self.last_position)
@@ -168,7 +171,7 @@ class AsiusRouteEngine(RouteEngine):
       direction = local[index + 1] - local[index]
       heading = np.degrees(np.arctan2(direction[0], direction[1]))
       wrong_way = abs((self.last_bearing - heading + 180) % 360 - 180) > 100
-    if wrong_way or along_path(path, self.last_position)[1] > REROUTE_DISTANCE:
+    if wrong_way or lateral > REROUTE_DISTANCE:
       self.reroute_counter += 1
     else:
       self.reroute_counter = 0

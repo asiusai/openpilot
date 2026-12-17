@@ -634,6 +634,15 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
   },
 
+  # Asius v0 has no screen: a chime tells the driver that the lane change started
+  EventName.desireStarted: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, .2),
+  },
+
   EventName.steerSaturated: {
     ET.WARNING: Alert(
       "Take Control",
