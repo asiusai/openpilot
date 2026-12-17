@@ -28,10 +28,11 @@ SYSTEM_FAULT_EVENTS = {
   'canError', 'canBusMissing', 'relayMalfunction',
 }
 # Steering indicator, like the mici torque bar: while engaged, the lit LEDs shrink toward the turn side as the
-# steering use grows, and the color moves from green to yellow. Red: the steering limit alert is shown.
+# steering use grows, and the color moves from green to yellow to red. The steering limit alert is always red.
 STEER_FILTER_TAU = 0.1        # s, same as the mici torque bar
 STEER_FULL_WIDTH = 0.15       # steering use below this keeps all eight LEDs lit
-STEER_YELLOW = (0.6, 0.9)     # steering use where green fades to yellow
+STEER_YELLOW = (0.5, 0.75)    # steering use where green fades to yellow ...
+STEER_RED = (0.75, 1.0)       # ... and yellow fades to red
 STEER_MIN_WIDTH = 1.          # one LED at the end at full steering use
 DEFAULT_MAX_LAT_ACCEL = 3.0   # m/s^2, without CarParams
 YELLOW_RGB = (255, 190, 0)
@@ -270,11 +271,15 @@ def steer_channels(use: float, saturated: bool, brightness: int) -> list[list[fl
   """LEDs 1-8 left to right. Positive use is a left turn: the lit LEDs shrink toward LED 1."""
   amount = clamp(abs(use), 0., 1.)
   width = interp(amount, STEER_FULL_WIDTH, 1., 8., STEER_MIN_WIDTH)
+  green, red = (GREEN.red, GREEN.green, GREEN.blue), (RED.red, RED.green, RED.blue)
   if saturated:
-    rgb = (RED.red, RED.green, RED.blue)
-  else:
+    rgb = red
+  elif amount < STEER_RED[0]:
     mix = interp(amount, *STEER_YELLOW, 0., 1.)
-    rgb = tuple(g + (y - g) * mix for g, y in zip((GREEN.red, GREEN.green, GREEN.blue), YELLOW_RGB, strict=True))
+    rgb = tuple(a + (b - a) * mix for a, b in zip(green, YELLOW_RGB, strict=True))
+  else:
+    mix = interp(amount, *STEER_RED, 0., 1.)
+    rgb = tuple(a + (b - a) * mix for a, b in zip(YELLOW_RGB, red, strict=True))
   peak = max(rgb)
   scale = clamp(brightness, 0, MAX_AUTO_BRIGHTNESS) / peak if peak > 0 else 0.
   levels = [clamp(width - i, 0., 1.) for i in range(8)]
