@@ -1,15 +1,17 @@
-"""The driving and driver monitoring models on the Hexagon DSP via pre-compiled tinygrad DSP .pkl artifacts."""
+"""The driving and driver monitoring models on the Hexagon DSP: tinygrad jits that the build compiles on the device (compile_dsp.py)."""
+import base64
 import fcntl
 import os
+import pickle
 import struct
-import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import numpy as np
-import tinygrad
+from tinygrad import Context, Device, Tensor
+from tinygrad.dtype import _to_np_dtype
 
 from msgq.visionipc import VisionBuf
 from openpilot.common.swaglog import cloudlog
@@ -18,22 +20,46 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
-_TINYGRAD_ROOT = str(Path(tinygrad.__file__).resolve().parents[1])
-if _TINYGRAD_ROOT not in sys.path:
-  sys.path.append(_TINYGRAD_ROOT)
-
-from extra.hexagon.export import load_dsp_model
-
 DMA_BUF_SYNC = 0x40086200
 SYNC_READ, SYNC_END = 1, 4
 MODELS = Path(__file__).resolve().parent / 'models'
 
 
-def _pkl_path(name: str) -> str:
-  file = MODELS / f'{name}_tinygrad.pkl'
-  if not file.is_file():
-    raise FileNotFoundError(f'{file} missing; run scons to compile NPU models')
-  return str(file)
+class DSPModel:
+  """The jits of a compiled model, its input and output buffers, and host views of them"""
+  def __init__(self, name: str):
+    file = MODELS / f'{name}_tinygrad.pkl'
+    if not file.is_file():
+      raise FileNotFoundError(f'{file} missing; run scons to compile NPU models')
+    with Context(DEV='DSP'):
+      from tinygrad_repo.examples.openpilot.helpers import load_pickle
+      self.jits = load_pickle(str(file), out_of_band=True)
+    self.output_slices = pickle.loads(base64.b64decode(self.jits['metadata']['metadata']['output_slices']))
+    self.buffers = {k: Tensor(np.zeros(shape, dtype), device=device).realize() for k, (shape, dtype, device) in self.jits['input_specs'].items()}
+    self.outputs = {k: Tensor(np.zeros(shape, dtype), device=device).realize() for k, (shape, dtype, device) in self.jits['output_specs'].items()}
+    self.device = Device[self.outputs['outputs'].device]
+    self.inputs = {k: self.host(t) for k, t in self.buffers.items()}
+    self.output = self.host(self.outputs['outputs'])
+    if 'reset' in self.jits:
+      self.reset()
+
+  @staticmethod
+  def host(t: Tensor) -> np.ndarray:
+    return np.frombuffer(t.uop.buffer.as_memoryview(allow_zero_copy=True), _to_np_dtype(t.dtype))
+
+  def _call(self, name: str, *args, **kwargs) -> None:
+    self.jits[name](*args, **kwargs)
+    self.device.synchronize()
+
+  def reset(self) -> None:
+    self._call('reset')
+
+  def prepare_next(self) -> None:
+    self._call('prepare_next')
+
+  def run(self) -> np.ndarray:
+    self._call('run', output_buffers=self.outputs, **self.buffers)
+    return self.output
 
 
 class ReadableFrame:
@@ -105,9 +131,10 @@ class HexagonModelState:
   vision_input_names = ('img', 'big_img')
 
   def __init__(self, cam_w: int, cam_h: int):
-    self.model = load_dsp_model(_pkl_path('big'))
+    self.model = DSPModel('big')
     cloudlog.info('driving model on the NPU: big (tinygrad DSP)')
-    self.pixels = self.model.inputs['pixels']
+    w, h = MEDMODEL_INPUT_SIZE
+    self.pixels = self.model.inputs['pixels'].reshape(len(self.vision_input_names), 6, h // 2, w // 2)
     self.controls = self.model.inputs['controls']
     self.output_slices = self.model.output_slices
     self.samplers = [CameraSampler(cam_w, cam_h) for _ in self.vision_input_names]
@@ -174,9 +201,9 @@ class HexagonMonitoringState:
   numpy_inputs = {'calib': np.zeros(3, np.float32)}
 
   def __init__(self, cam_w: int, cam_h: int):
-    self.model = load_dsp_model(_pkl_path('monitoring'))
+    self.model = DSPModel('monitoring')
     self.output_slices = self.model.output_slices
-    self.pixels = self.model.inputs['pixels']
+    self.pixels = self.model.inputs['pixels'].reshape(760, 1408)
     cam = self.model.inputs['cam']
     self.columns = np.frombuffer(cam, np.uint8, 12 * 128, 0).reshape(12, 128)
     self.base = np.frombuffer(cam, np.int32, 12, 1536)
