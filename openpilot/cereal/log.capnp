@@ -84,6 +84,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     preLaneChangeLeft @48;
     preLaneChangeRight @49;
     laneChange @50;
+    desireStarted @107;  # a lane change starts: one prompt chime
     lowMemory @51;
     stockAeb @52;
     stockLkas @98;
