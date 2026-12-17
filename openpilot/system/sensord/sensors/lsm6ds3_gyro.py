@@ -4,8 +4,9 @@ import time
 
 from openpilot.cereal import log
 from openpilot.common.hardware import ASIUS_HARDWARE
-from openpilot.system.sensord.sensors.asius_imu import transform_asius_imu
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
+
+_COS_P, _SIN_P = math.cos(math.radians(117.0)), math.sin(math.radians(117.0))
 
 class LSM6DS3_Gyro(Sensor):
   LSM6DS3_GYRO_I2C_REG_DRDY_CFG  = 0x0B
@@ -73,7 +74,7 @@ class LSM6DS3_Gyro(Sensor):
     scale = (8.75 / 1000.0) * (math.pi / 180.0)
     xyz = [y * scale, -x * scale, z * scale]
     if ASIUS_HARDWARE:
-      xyz = transform_asius_imu(xyz)
+      xyz = [_COS_P * xyz[0] + _SIN_P * xyz[2], xyz[1], -_SIN_P * xyz[0] + _COS_P * xyz[2]]
 
     event = log.SensorEventData.new_message()
     event.timestamp = ts
