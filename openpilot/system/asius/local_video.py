@@ -23,7 +23,7 @@ def wifi(owner: str, action: str, lease: str = '') -> dict:
   return result
 
 
-def methods(owner: str, role: str = "write") -> Dispatcher:
+def methods(owner: str) -> Dispatcher:
   """One app owns the hotspot. Its credentials and lease go only to that app, over its encrypted session."""
   local = Dispatcher()
 

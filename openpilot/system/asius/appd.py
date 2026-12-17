@@ -20,6 +20,7 @@ from openpilot.system.athena.rpc import handle
 
 STATE_INTERVAL_S = 0.2
 RECONNECT_S = 2.
+DEVICE_BUSY = -32001
 
 
 # Methods for apps with the read role (VamOS docs/vamosd.md, "Roles"): a car screen sees Live, recordings, and
@@ -30,14 +31,23 @@ READ_METHODS = frozenset({
   "getRouteUploadProgress", "requestRouteUpload",
   "getNavigationRoute", "getRecentNavigationDestinations", "searchNavigation",
   "retrieveNavigationLocation", "previewNavigation", "setNavigationDestination",
-  "claimHttpRequest", "sendHttpResponse",
+})
+
+# Methods refused while openpilot is actively controlling the vehicle (`busy_reason` is not None).
+# Covers parameter writes (including debug/maneuver modes and calibration reset), software updates, storage, and onboarding.
+BUSY_BLOCKED_METHODS = frozenset({
+  "setParams",
+  "setUpdateBranch",
+  "installSoftwareUpdate",
+  "setStorageHost",
+  "setOnboarding",
 })
 
 
 def peer_methods(sender: str, role: str = "write") -> dict:
   from openpilot.system.asius.local_video import methods as local_video_methods
   from openpilot.system.asius.http_proxy import ProxyRequests
-  return methods.dispatcher | local_video_methods(sender, role) | ProxyRequests().methods(sender) | {
+  return methods.dispatcher | local_video_methods(sender) | ProxyRequests().methods(sender) | {
     "startStream": methods.stream_method(sender, role),
   }
 
@@ -48,13 +58,28 @@ def method_names() -> list[str]:
 
 
 def busy_reason(sm: messaging.SubMaster) -> str | None:
-  if sm.alive["selfdriveState"] and sm["selfdriveState"].enabled:
-    return "engaged"
-  if (sm.alive["deviceState"] and sm["deviceState"].started) or (
-    sm.alive["pandaStates"] and any(p.ignitionLine or p.ignitionCan for p in sm["pandaStates"])
+  """Hold the busy lock only while openpilot or Panda controls are actively engaged (never on ignition alone)."""
+  if (sm.alive["selfdriveState"] and sm["selfdriveState"].enabled) or (
+    sm.alive["pandaStates"] and any(p.controlsAllowed for p in sm["pandaStates"])
   ):
-    return "ignition"
+    return "engaged"
   return None
+
+
+def dispatch_call(message: dict, busy: str | None = None) -> dict:
+  method = message.get("method")
+  if busy is not None and method in BUSY_BLOCKED_METHODS:
+    return {
+      "type": "result",
+      "id": message.get("id"),
+      "error": {"code": DEVICE_BUSY, "message": f"Device is busy: {busy}", "data": {"reason": busy}},
+    }
+  body = {"jsonrpc": "2.0", "id": message.get("id"), "method": method, "params": message.get("params") or {}}
+  role = "write" if message.get("role") == "write" else "read"
+  reply = json.loads(handle(body, peer_methods(str(message.get("sender", "")), role)))
+  result = {"type": "result", "id": message.get("id")}
+  result.update({"error": reply["error"]} if "error" in reply else {"result": reply.get("result")})
+  return result
 
 
 class AgentConnection:
@@ -76,13 +101,9 @@ class AgentConnection:
       pass
 
 
-def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor) -> None:
+def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor, get_busy=lambda: None) -> None:
   def run(message: dict) -> None:
-    body = {"jsonrpc": "2.0", "id": message.get("id"), "method": message.get("method"), "params": message.get("params") or {}}
-    role = "write" if message.get("role") == "write" else "read"
-    reply = json.loads(handle(body, peer_methods(str(message.get("sender", "")), role)))
-    result = {"type": "result", "id": message.get("id")}
-    result.update({"error": reply["error"]} if "error" in reply else {"result": reply.get("result")})
+    result = dispatch_call(message, get_busy())
     try:
       connection.send(result)
     except OSError:
@@ -117,10 +138,10 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
                    "readMethods": sorted(READ_METHODS)})
   # soundd owns the speaker while openpilot runs, so it speaks pairing itself.
   connection.send({"type": "subscribe", "events": ["pairing-speech"]})
-  reader = threading.Thread(target=serve_calls, args=(connection, pool), daemon=True, name="appd-calls")
+  busy_state: list[str | None] = [None]
+  reader = threading.Thread(target=serve_calls, args=(connection, pool, lambda: busy_state[0]), daemon=True, name="appd-calls")
   reader.start()
   sampler = methods.LiveStateSampler(sm, params)
-  busy: str | None = None
   sent_busy = False
   while not connection.closed.is_set():
     started = time.monotonic()
@@ -128,10 +149,10 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
       state = methods._json_safe(sampler.sample())
       connection.send({"type": "state", "state": state})
       now_busy = busy_reason(sm)
-      if not sent_busy or now_busy != busy:
-        busy = now_busy
+      if not sent_busy or now_busy != busy_state[0]:
+        busy_state[0] = now_busy
         sent_busy = True
-        connection.send({"type": "busy", "busy": busy is not None, "reason": busy or "idle"})
+        connection.send({"type": "busy", "busy": now_busy is not None, "reason": now_busy or "idle"})
     except OSError:
       break
     except Exception:

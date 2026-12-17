@@ -35,6 +35,8 @@ LEASE_SECONDS = 25
 MAX_PENDING = 4
 # Asius navigation API (api/schema/api.ts): search, places, directions. The API maps the provider response.
 REQUEST_PATH = re.compile(r"/(?:search|places/[a-zA-Z0-9._%=-]{1,512}|directions)")
+HEX32 = re.compile(r"[a-f0-9]{32}", re.ASCII)
+HEX64 = re.compile(r"[a-f0-9]{64}", re.ASCII)
 ERRORS = {
   'registration_required': 'Enable Asius services on the device to use navigation.',
   'rate_limited': 'Navigation is busy. Try again shortly.',
@@ -174,6 +176,10 @@ class ProxyRequests:
         db.execute("DELETE FROM requests WHERE id = ?", (request_id,))
 
   def claim(self, peer: str, requestId: str) -> dict[str, Any]:
+    if not isinstance(peer, str):
+      raise ValueError("Invalid proxy peer")
+    if not isinstance(requestId, str) or HEX32.fullmatch(requestId) is None:
+      raise ValueError("Invalid proxy request ID")
     with self.database() as db:
       row = db.execute("SELECT * FROM requests WHERE id = ?", (requestId,)).fetchone()
       if not self.current(row) or row["done"] or row["lease_until"] >= time.monotonic():
@@ -211,7 +217,17 @@ class ProxyRequests:
     chunk: str | None = None,
     cancel: bool = False,
   ) -> dict[str, Any]:
+    if not isinstance(peer, str):
+      raise ValueError("Invalid proxy peer")
+    if not isinstance(requestId, str) or HEX32.fullmatch(requestId) is None:
+      raise ValueError("Invalid proxy request ID")
+    if not isinstance(lease, str) or HEX32.fullmatch(lease) is None:
+      raise ValueError("Invalid proxy lease")
+    if type(cancel) is not bool:
+      raise ValueError("Invalid proxy cancel flag")
     if cancel:
+      if any(v is not None for v in (status, total, digest, offset, chunk)):
+        raise ValueError("Invalid proxy cancel request")
       with self.database() as db:
         db.execute(
           "UPDATE requests SET owner = NULL, lease = NULL, lease_until = 0 WHERE id = ? AND owner = ? AND lease = ? AND done = 0",
@@ -222,12 +238,15 @@ class ProxyRequests:
     if (
       type(status) is not int or status not in range(200, 600) or
       type(total) is not int or not 1 <= total <= MAX_ROUTE_BYTES or
-      type(offset) is not int or offset < 0 or offset % CHUNK_BYTES or
+      type(offset) is not int or not 0 <= offset < total or offset % CHUNK_BYTES or
       not isinstance(chunk, str) or len(chunk) > 4096 or
-      not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+      not isinstance(digest, str) or HEX64.fullmatch(digest) is None
     ):
       raise ValueError("Invalid proxy response chunk")
-    part = base64.b64decode(chunk, validate=True)
+    try:
+      part = base64.b64decode(chunk, validate=True)
+    except ValueError:
+      raise ValueError("Invalid proxy response chunk") from None
     if not 1 <= len(part) <= CHUNK_BYTES or offset + len(part) > total or (offset + len(part) < total and len(part) != CHUNK_BYTES):
       raise ValueError("Invalid proxy response size")
     with self.database() as db:
@@ -247,9 +266,24 @@ class ProxyRequests:
       return {"nextOffset": len(data), "done": done}
 
   def methods(self, peer: str) -> dict[str, Any]:
+    def claimHttpRequest(requestId: str) -> dict[str, Any]:
+      return self.claim(peer, requestId)
+
+    def sendHttpResponse(
+      requestId: str,
+      lease: str,
+      status: int | None = None,
+      total: int | None = None,
+      digest: str | None = None,
+      offset: int | None = None,
+      chunk: str | None = None,
+      cancel: bool = False,
+    ) -> dict[str, Any]:
+      return self.send(peer, requestId, lease, status=status, total=total, digest=digest, offset=offset, chunk=chunk, cancel=cancel)
+
     return {
-      "claimHttpRequest": lambda **kwargs: self.claim(peer, **kwargs),
-      "sendHttpResponse": lambda **kwargs: self.send(peer, **kwargs),
+      "claimHttpRequest": claimHttpRequest,
+      "sendHttpResponse": sendHttpResponse,
     }
 
 
