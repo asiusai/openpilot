@@ -109,8 +109,6 @@ procs = [
   PythonProcess("micd", "openpilot.system.micd", iscar),
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
 
-  # The manager restarts only native processes after a crash.
-  NativeProcess("hexagond", ".", ["python3", "-m", "openpilot.selfdrive.npu.hexagond"], always_run, enabled=ASIUS_HARDWARE, restart_delay=5.0),
   PythonProcess("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.v0.navd" if ASIUS_HARDWARE else "openpilot.selfdrive.navigation.navd", navd),
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),

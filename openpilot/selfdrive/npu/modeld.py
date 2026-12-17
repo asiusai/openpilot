@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""modeld on a Dragon: the stock loop of selfdrive/modeld, with the driving model that hexagond serves on the NPU."""
+"""modeld on a Dragon: the stock loop of selfdrive/modeld, with the driving model on the NPU via tinygrad DSP."""
 import argparse
 
 from openpilot.common.swaglog import cloudlog
