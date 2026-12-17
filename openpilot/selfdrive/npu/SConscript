@@ -1,7 +1,22 @@
-# A Dragon runs both models on its NPU and builds no tinygrad models. Its ONNX files are LFS pointers (tools/lfs.sh): they have the hashes.
-from openpilot.selfdrive.npu.model_files import SMALL_SOURCES, SOURCES, description, sha256
+import glob
+import os
+import sys
+from SCons.Script import Action, Value
 
-for name, onnx in SMALL_SOURCES.items():
-  if sha256(SOURCES / onnx) != description(name)['source_sha256']:
-    print(f'There is no NPU conversion for this {onnx}. Make one: see openpilot/selfdrive/npu/README.md')
-    Exit(1)
+Import('env', 'arch')
+
+lenv = env.Clone()
+lenv.PrependENVPath('PYTHONPATH', Dir('#tinygrad_repo').abspath)
+
+root = env.Dir('#').abspath
+deps = ['#' + x for p in ('tinygrad_repo/tinygrad/**', 'tinygrad_repo/extra/hexagon/**')
+        for x in glob.glob(p, recursive=True, root_dir=root)
+        if '__pycache__' not in x and os.path.isfile(os.path.join(root, x))]
+taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
+
+for kind in ('monitoring', 'big'):
+  src = File(f'models/{kind}.safetensors').abspath
+  dst = File(f'models/{kind}_tinygrad.pkl').abspath
+  cmd = f'{taskset}"{sys.executable}" -m extra.hexagon.export {kind} "{src}" "{dst}"'
+  target = lenv.Command(dst, deps + [src, Value(cmd)], Action(cmd, '  [DSP] $TARGET'))
+  lenv.NoCache(target)
