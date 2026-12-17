@@ -11,7 +11,6 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.tesla.values import TeslaFlags
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -47,7 +46,6 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
-    self.auto_blinkers = self.params.get_bool("AutoBlinkers")
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -110,16 +108,8 @@ class Controls:
     actuators = CC.actuators
     actuators.longControlState = self.LoC.long_control_state
 
-    # Enable blinkers
-    if self.sm.frame % 100 == 0:
-      self.auto_blinkers = self.params.get_bool("AutoBlinkers")
-
-    if self.CP.brand == "tesla":
-      if self.auto_blinkers and CC.latActive and (self.CP.flags & TeslaFlags.AUTO_BLINKERS):
-        auto_blinker = model_v2.meta.autoBlinkerDirection
-        CC.leftBlinker = auto_blinker == LaneChangeDirection.left
-        CC.rightBlinker = auto_blinker == LaneChangeDirection.right
-    elif model_v2.meta.laneChangeState != LaneChangeState.off:
+    # Enable blinkers while lane changing
+    if model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
       CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
 

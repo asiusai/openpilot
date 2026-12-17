@@ -497,7 +497,6 @@ def main(demo=False):
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       modelv2_send.modelV2.meta.turnDirection = DH.turn_direction
       modelv2_send.modelV2.meta.navDesire = DH.nav_desire
-      modelv2_send.modelV2.meta.autoBlinkerDirection = DH.auto_blinker_direction
       if DH.desire in (log.Desire.turnLeft, log.Desire.turnRight, log.Desire.keepLeft, log.Desire.keepRight):
         modelv2_send.modelV2.meta.desirePulse = DH.desire
 

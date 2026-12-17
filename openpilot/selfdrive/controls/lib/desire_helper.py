@@ -65,13 +65,6 @@ ROAD_EDGE_INNER_PROB_MIN = 0.20
 ROAD_EDGE_OUTER_PROB_CLEAR = 0.35
 ROAD_EDGE_MIN_GAP_M = 1.8
 
-# Auto-blinker lead distances / TTC (gated by AutoBlinkers param on supported cars)
-NAV_AUTO_BLINKER_TTC = 5.5
-NAV_AUTO_BLINKER_TURN_DIST = 65.0
-NAV_AUTO_BLINKER_TURN_CLOSE_DIST = 30.0
-NAV_AUTO_BLINKER_KEEP_DIST = 90.0
-NAV_AUTO_BLINKER_KEEP_CLOSE_DIST = 45.0
-
 
 def road_edge_clearance(model_v2) -> tuple[bool, bool]:
   """Return (left_clear, right_clear): False only when a confident road edge hugs our lane with no adjacent lane."""
@@ -214,8 +207,6 @@ class DesireHelper:
     self.nav_canceled = False
     self.nav_moved_since_pulse = False
     self.nav_since_pulse = 0.0
-    self.nav_turn_active = False
-    self.auto_blinker_direction = LaneChangeDirection.none
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -382,11 +373,9 @@ class DesireHelper:
       self.turn_timer += DT_MDL
       if not lateral_active or self.turn_timer > LANE_CHANGE_TIME_MAX or (turn_prob < 0.02 and self.turn_timer >= LANE_CHANGE_START_TIME):
         self.turn_direction = LaneChangeDirection.none
-        self.nav_turn_active = False
 
     self.desire = log.Desire.none
     self.nav_desire = log.Desire.none
-    self.auto_blinker_direction = LaneChangeDirection.none
 
     # 1. Blinker-triggered turns (highest priority over navigation)
     at_stop = v_ego < TURN_ROLLING_SPEED
@@ -397,7 +386,6 @@ class DesireHelper:
     if self.turn_armed != LaneChangeDirection.none and self.turn_engage_timer > TURN_ENGAGE_WAIT and (pull_away or rolling or likely):
       self.desire = log.Desire.turnLeft if self.turn_armed == LaneChangeDirection.left else log.Desire.turnRight
       self.turn_direction = self.turn_armed
-      self.nav_turn_active = False
       self.turn_timer = 0.0
       self.turn_armed = LaneChangeDirection.none
       self.turn_fired = True
@@ -425,22 +413,8 @@ class DesireHelper:
       return
 
     # 4. Navigation-driven turns and keeps (when no blinker or lane change is active)
-    if not (nav_desires_enabled and cruise_enabled and lateral_active and not blinker_on and not one_blinker and not hazards and not lane_changing):
-      self.nav_turn_active = False
-      return
-
-    # Keep auto-blinker active through an in-progress nav turn even if navd already stepped past the intersection
-    if self.nav_turn_active and self.turn_direction != LaneChangeDirection.none:
-      opposing_turn_steer = self.steering_pressed and (
-        (self.turn_direction == LaneChangeDirection.right and carstate.steeringTorque > 0) or
-        (self.turn_direction == LaneChangeDirection.left and carstate.steeringTorque < 0))
-      if opposing_turn_steer:
-        self.nav_canceled = True
-        self.nav_turn_active = False
-        return
-      self.auto_blinker_direction = self.turn_direction
-
-    if nav_instruction is None or self.nav_canceled:
+    if not (nav_desires_enabled and nav_instruction is not None and cruise_enabled and lateral_active and
+            not blinker_on and not one_blinker and not hazards and not lane_changing and not self.nav_canceled):
       return
 
     nav_kind, nav_dir = classify_nav_maneuver(nav_instruction)
@@ -453,8 +427,6 @@ class DesireHelper:
       (nav_dir == LaneChangeDirection.left and carstate.steeringTorque < 0))
     if opposing_steer:
       self.nav_canceled = True
-      self.nav_turn_active = False
-      self.auto_blinker_direction = LaneChangeDirection.none
       return
 
     d = float(nav_instruction.maneuverDistance)
@@ -477,9 +449,6 @@ class DesireHelper:
       # Show nav turn armed status when approaching
       if -5.0 <= d <= NAV_TURN_ARM_DIST and ttc <= NAV_TURN_ARM_TTC:
         self.nav_desire = log.Desire.turnLeft if nav_dir == LaneChangeDirection.left else log.Desire.turnRight
-      if -4.0 <= d <= NAV_AUTO_BLINKER_TURN_DIST and ttc <= NAV_AUTO_BLINKER_TTC and \
-         (clear_to_maneuver or d <= NAV_AUTO_BLINKER_TURN_CLOSE_DIST):
-        self.auto_blinker_direction = nav_dir
 
       # Optional early keep pulse into an opening turn-only lane indicated by Mapbox lanes (guarded by road edge + BSM)
       if not self.nav_keep_fired and self.nav_turn_pulses == 0 and self.turn_direction == LaneChangeDirection.none and \
@@ -507,8 +476,6 @@ class DesireHelper:
         if clear_ok and (moving_trigger or stop_trigger):
           self.desire = log.Desire.turnLeft if nav_dir == LaneChangeDirection.left else log.Desire.turnRight
           self.turn_direction = nav_dir
-          self.nav_turn_active = True
-          self.auto_blinker_direction = nav_dir
           self.turn_timer = 0.0
           self.nav_turn_pulses += 1
           self.nav_moved_since_pulse = False
@@ -518,9 +485,6 @@ class DesireHelper:
     elif nav_kind == 'keep':
       if -5.0 <= d <= NAV_KEEP_ARM_DIST and ttc <= NAV_TURN_ARM_TTC:
         self.nav_desire = log.Desire.keepLeft if nav_dir == LaneChangeDirection.left else log.Desire.keepRight
-      if -4.0 <= d <= NAV_AUTO_BLINKER_KEEP_DIST and ttc <= NAV_AUTO_BLINKER_TTC and \
-         (clear_to_maneuver or d <= NAV_AUTO_BLINKER_KEEP_CLOSE_DIST):
-        self.auto_blinker_direction = nav_dir
 
       if not self.nav_keep_fired and self.turn_direction == LaneChangeDirection.none and \
          self.turn_engage_timer > TURN_ENGAGE_WAIT and NAV_KEEP_FIRE_DIST_MIN <= d <= NAV_KEEP_FIRE_DIST_MAX and \
