@@ -52,10 +52,13 @@ class TestSteerIndicator(unittest.TestCase):
     self.assertEqual(levels[0], 100.0)
     self.assertEqual(levels[-1], 0.0)
     self.assertGreater(sum(1 for level in levels if level > 0), 3)
-    # Full steering use: only LED 1, yellow
+    # Green, then yellow at 75 %, then red at full use on LED 1 only
+    self.assertEqual(steer_channels(0.4, False, 100)[0], [0.0, 100.0, 0.0])
+    yellow = steer_channels(0.75, False, 100)[0]
+    self.assertGreater(yellow[0], 0.0)
+    self.assertGreater(yellow[1], 0.0)
     full = steer_channels(1.0, False, 100)
-    self.assertGreater(full[0][0], 0.0)
-    self.assertGreater(full[0][1], 0.0)
+    self.assertEqual(full[0], [100.0, 0.0, 0.0])
     self.assertTrue(all(max(rgb) == 0.0 for rgb in full[1:]))
 
   def test_right_turn_uses_the_right_end(self):
