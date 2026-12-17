@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 
 from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.desire_helper import classify_nav_maneuver
 from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL as AGENT_PROTOCOL
 
 STARTUP_GRACE = 30.
@@ -27,6 +28,14 @@ SYSTEM_FAULT_EVENTS = {
   'paramsdTemporaryError', 'fanMalfunction', 'overheat', 'lowMemory', 'outOfSpace',
   'canError', 'canBusMissing', 'relayMalfunction',
 }
+# Navigation turn indicator: while engaged, the green narrows toward the side of an upcoming nav turn or keep.
+NAV_LED_FULL_DIST = 150.  # m: start to narrow within this distance ...
+NAV_LED_FULL_TTC = 10.    # s: ... and within this time to the maneuver
+NAV_LED_MIN_TTC = 1.5     # s: narrowest from here to the end of the maneuver
+NAV_LED_TURN_WIDTH = 2.   # LEDs lit at a turn
+NAV_LED_KEEP_WIDTH = 4.   # LEDs lit at a keep (fork, ramp, turn lane)
+NAV_LED_NARROW_RATE = 6.  # LEDs per second
+NAV_LED_WIDEN_RATE = 2.   # LEDs per second: back to all eight about 3 s after a turn
 WARNING_ALERT_SOUNDS = {"warningSoft", "warningImmediateSystem", "warningImmediateUser", "prompt", "promptRepeat",
                         "promptDistracted", "preAlert"}
 
@@ -226,10 +235,66 @@ def led_state(sm, now: float, setup_complete: bool, offroad_asleep: bool) -> Led
   return GREEN if engaged else BLUE
 
 
-def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool) -> list[list[float]]:
+class NavLedFocus:
+  """Number of lit LEDs (float, 0-8) and the side they keep, for the upcoming nav maneuver."""
+
+  def __init__(self) -> None:
+    self.side = log.LaneChangeDirection.none
+    self.width = 8.
+    self.last = None
+
+  @staticmethod
+  def target(sm) -> tuple[int, float]:
+    if sm.seen['modelV2'] and sm.alive['modelV2'] and sm['modelV2'].meta.turnDirection != log.LaneChangeDirection.none:
+      return sm['modelV2'].meta.turnDirection, NAV_LED_TURN_WIDTH
+    if not (sm.seen['navInstruction'] and sm.alive['navInstruction'] and sm.valid['navInstruction']):
+      return log.LaneChangeDirection.none, 8.
+    kind, side = classify_nav_maneuver(sm['navInstruction'])
+    distance = float(sm['navInstruction'].maneuverDistance)
+    if side == log.LaneChangeDirection.none or not math.isfinite(distance) or distance > NAV_LED_FULL_DIST:
+      return log.LaneChangeDirection.none, 8.
+    speed = sm['carState'].vEgo if fresh(sm, 'carState') else 0.
+    ttc = max(distance, 0.) / max(speed, 1.)
+    narrowest = NAV_LED_TURN_WIDTH if kind == 'turn' else NAV_LED_KEEP_WIDTH
+    return side, interp(ttc, NAV_LED_MIN_TTC, NAV_LED_FULL_TTC, narrowest, 8.)
+
+  def update(self, sm, now: float) -> tuple[int, float]:
+    dt = 0. if self.last is None else clamp(now - self.last, 0., 1.)
+    self.last = now
+    side, target = self.target(sm)
+    if side != self.side and self.side != log.LaneChangeDirection.none and self.width < 8.:
+      side, target = self.side, 8.  # widen fully before the other side narrows
+    if side != log.LaneChangeDirection.none:
+      self.side = side
+    if target < self.width:
+      self.width = max(target, self.width - NAV_LED_NARROW_RATE * dt)
+    else:
+      self.width = min(target, self.width + NAV_LED_WIDEN_RATE * dt)
+    if self.width >= 8.:
+      self.side = log.LaneChangeDirection.none
+    return self.side, self.width
+
+
+def nav_focus_channels(state: LedState, brightness: int, side: int, width: float) -> list[list[float]]:
+  """LEDs 1-8 left to right: keep `width` LEDs lit on `side`, the edge LED partly lit."""
+  channels = uniform_channels(state, brightness)
+  if side == log.LaneChangeDirection.none:
+    return channels
+  levels = [clamp(width - i, 0., 1.) for i in range(8)]
+  if side == log.LaneChangeDirection.right:
+    levels.reverse()
+  return [[channel * level for channel in rgb] for rgb, level in zip(channels, levels, strict=True)]
+
+
+def automatic_led_channels(sm, brightness: int, now: float, setup_complete: bool, offroad_asleep: bool,
+                           nav_focus: NavLedFocus | None = None) -> list[list[float]]:
   state = led_state(sm, now, setup_complete, offroad_asleep)
   if state == CALIBRATING:
     return calibration_channels(sm['extrinsicsCalibration'].calPerc, brightness)
+  if nav_focus is not None:
+    side, width = nav_focus.update(sm, now)
+    if state == GREEN:
+      return nav_focus_channels(state, brightness, side, width)
   return uniform_channels(state, brightness)
 
 
@@ -344,19 +409,23 @@ def main() -> None:
   params = Params()
   leds = AgentLeds()
   sm = messaging.SubMaster([
+    'carState',
     'deviceState',
     'extrinsicsCalibration',
     'managerState',
+    'modelV2',
+    'navInstruction',
     'onroadEvents',
     'pandaStates',
     'selfdriveState',
     'wideRoadCameraState',
-  ], ignore_avg_freq=['managerState'])
+  ], ignore_avg_freq=['managerState', 'navInstruction'], ignore_alive=['navInstruction'], ignore_valid=['navInstruction'])
   rk = Ratekeeper(RUNTIME_HZ)
   # Settings change rarely; read them at 5 Hz.
   setup_complete = True
   next_state_read = 0.
   sleep = OffroadLedSleep()
+  nav_focus = NavLedFocus()
   taken_over = False
 
   while not done:
@@ -373,7 +442,7 @@ def main() -> None:
         rk.keep_time()
         continue
     brightness = min(led_brightness_limit(sm), camera_led_brightness(sm))
-    leds.set_colors(automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep))
+    leds.set_colors(automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, nav_focus))
     rk.keep_time()
 
   leds.set_colors(None, force=True)

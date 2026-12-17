@@ -39,7 +39,8 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, road_edge_clearance
-from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, get_accel_from_plan_horizon, should_stop, smooth_value, get_curvature_from_plan
+from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, get_accel_from_plan_horizon, get_lane_center_curvature, \
+                                                     should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
@@ -49,27 +50,41 @@ SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
 LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
+PLAN_OFFSET_SECONDS = 3.0  # the plan accel follows the action's level over this time
+LANE_CENTER_SECONDS = 0.5  # the lane-center nudge fades in and out over this time
+LANE_CENTER_HOLD_FRAMES = int(6.0 * ModelConstants.MODEL_RUN_FREQ)  # no nudge for 6 s after a turn, keep or lane change
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                          lat_action_t: float, long_action_t: float, v_ego: float) -> log.ModelDataV2.Action:
+                          lat_action_t: float, long_action_t: float, v_ego: float,
+                          plan_offset: FirstOrderFilter, lane_offset: FirstOrderFilter, lane_center_active: bool) -> log.ModelDataV2.Action:
   plan, plan_stds = model_output['plan'][0], model_output['plan_stds'][0]
   action_accel = float(model_output['action'][0,1]) if 'action' in model_output else float('nan')
+  base_accel = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
+                                   plan[:,Plan.ACCELERATION][:,0],
+                                   ModelConstants.T_IDXS,
+                                   action_t=long_action_t)
   if 'action' not in model_output:
-    base_accel = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
-                                     plan[:,Plan.ACCELERATION][:,0],
-                                     ModelConstants.T_IDXS,
-                                     action_t=long_action_t)
     desired_curvature = get_curvature_from_plan(plan[:,Plan.T_FROM_CURRENT_EULER][:,2],
                                                 plan[:,Plan.ORIENTATION_RATE][:,2],
                                                 ModelConstants.T_IDXS,
                                                 v_ego,
                                                 lat_action_t)
   else:
-    base_accel = action_accel
+    # From commaai/openpilot plan-long: the plan is off-policy and drifts above the speed the road needs.
+    # Keep the plan's accel changes, but the action's level.
+    base_accel -= plan_offset.update(base_accel - action_accel)
     desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
+  # Lane-center nudge in curves, off during and shortly after turns, keeps and lane changes
+  lane_center = 0.0
+  if lane_center_active:
+    lane_lines, lane_probs = model_output['lane_lines'][0,:,:,0], model_output['lane_lines_prob'][0,1::2]
+    lane_center = get_lane_center_curvature(v_ego, plan[:,Plan.POSITION][:,0], plan[:,Plan.POSITION][:,1],
+                                            np.array(ModelConstants.X_IDXS), lane_lines[1], lane_lines[2],
+                                            lane_probs[1], lane_probs[2])
+  desired_curvature += lane_offset.update(lane_center)
   # Use the full plan horizon to slow down early when the model predicts braking (e.g. approaching turns/stops)
   desired_accel = get_accel_from_plan_horizon(base_accel,
                                               plan[:,Plan.VELOCITY][:,0],
@@ -361,6 +376,9 @@ def main(demo=False):
   # TODO Move smooth seconds to action function
   long_delay = CP.longitudinalActuatorDelay + LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
+  plan_offset = FirstOrderFilter(0.0, PLAN_OFFSET_SECONDS, 1. / ModelConstants.MODEL_RUN_FREQ)
+  lane_offset = FirstOrderFilter(0.0, LANE_CENTER_SECONDS, 1. / ModelConstants.MODEL_RUN_FREQ)
+  lane_center_hold = 0
 
   DH = DesireHelper()
 
@@ -469,7 +487,11 @@ def main(demo=False):
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
-      action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego)
+      maneuvering = (DH.desire != log.Desire.none or DH.turn_direction != log.LaneChangeDirection.none or
+                     DH.lane_change_state in (log.LaneChangeState.laneChangeStarting, log.LaneChangeState.laneChangeFinishing))
+      lane_center_hold = LANE_CENTER_HOLD_FRAMES if maneuvering else max(lane_center_hold - 1, 0)
+      action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
+                                     plan_offset, lane_offset, lane_center_hold == 0)
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,

@@ -7,7 +7,6 @@ from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.nav_turn_speed import NavTurnSpeedController
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
@@ -38,7 +37,6 @@ class LongitudinalPlanner:
     self.mpc = LongitudinalMpc(dt=dt)
     self.fcw = False
     self.dt = dt
-    self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
     self.nav_turn_speed = NavTurnSpeedController(dt)
     self._nav_desires_override = nav_desires_enabled
@@ -77,7 +75,6 @@ class LongitudinalPlanner:
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
-      self.accel_boost.reset()
       self.curve_speed.reset()
       self.nav_turn_speed.reset(self.output_a_target)
 
@@ -134,8 +131,7 @@ class LongitudinalPlanner:
       second_distance=nav_dist2, second_speed=nav_speed2,
       steering_angle_deg=steer_deg, measured_lat_accel=measured_lat_accel)
 
-    slowing_offset = -max(self.curve_speed.correction, 1.0 if self.nav_slowing else 0.0)
-    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, slowing_offset)
+    # No accel boost: the accel from the plan is not timid like the action (commaai/openpilot plan-long)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),

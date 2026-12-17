@@ -11,7 +11,7 @@ from openpilot.selfdrive.controls.lib.desire_helper import (
   classify_nav_maneuver,
   nav_lane_keep_side,
 )
-from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan_horizon
+from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan_horizon, get_lane_center_curvature
 from openpilot.selfdrive.controls.lib.nav_turn_speed import NavTurnSpeedController
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
@@ -330,6 +330,24 @@ class TestNavDesires(unittest.TestCase):
       a_rel, _, _ = ctrl.update(6.0, 1.0, True, 200.0, 0.0, steering_angle_deg=5.0, measured_lat_accel=0.2)
     self.assertIsNone(a_rel)
 
+
+  def test_lane_center_curvature(self):
+    x = np.array(ModelConstants.X_IDXS)
+    v = 15.0
+    curve = 0.01  # 1/m, a left curve: 2.25 m/s^2 at 15 m/s
+    center = curve * x ** 2 / 2
+    left, right = center + 1.8, center - 1.8
+    # Plan cuts 0.3 m to the inside (left) of the left curve: nudge right, toward the center
+    k = get_lane_center_curvature(v, x, center + 0.3, x, left, right, 0.9, 0.9)
+    self.assertLess(k, 0.0)
+    self.assertLessEqual(abs(k), 0.5 / v ** 2 + 1e-9)
+    # Plan to the outside of the curve: the model moves over on purpose, no nudge
+    self.assertEqual(get_lane_center_curvature(v, x, center - 0.3, x, left, right, 0.9, 0.9), 0.0)
+    # Straight road: no nudge even when the plan is off center
+    straight = np.zeros_like(x)
+    self.assertEqual(get_lane_center_curvature(v, x, straight + 0.3, x, straight + 1.8, straight - 1.8, 0.9, 0.9), 0.0)
+    # Low lane line confidence: no nudge
+    self.assertEqual(get_lane_center_curvature(v, x, center + 0.3, x, left, right, 0.0, 0.9), 0.0)
 
 if __name__ == '__main__':
   unittest.main()
