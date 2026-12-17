@@ -100,9 +100,9 @@ class ProxyRequests:
     try:
       db.execute(
         "CREATE TABLE IF NOT EXISTS requests ("
-        "id TEXT PRIMARY KEY, method TEXT, url TEXT, headers TEXT, body TEXT, sign_api INTEGER, "
-        "destination TEXT, expires REAL, owner TEXT, lease TEXT, lease_until REAL, "
-        "status INTEGER, total INTEGER, digest TEXT, data BLOB, done INTEGER)"
+        + "id TEXT PRIMARY KEY, method TEXT, url TEXT, headers TEXT, body TEXT, sign_api INTEGER, "
+        + "destination TEXT, expires REAL, owner TEXT, lease TEXT, lease_until REAL, "
+        + "status INTEGER, total INTEGER, digest TEXT, data BLOB, done INTEGER)"
       )
       db.execute("BEGIN IMMEDIATE")
       db.execute("DELETE FROM requests WHERE expires <= ?", (time.monotonic(),))
@@ -280,12 +280,12 @@ def request_json(path, query, *, params=None, destination=None, max_bytes=MAX_RO
     # An HTTP error proves the server is reachable. Do not retry provider errors through every app.
     status, raw = ProxyRequests(params).request(url, destination=destination, timeout=90 if path == '/directions' else 30, sign_api=True)
     if status != 200:
-      raise NavigationError('rate_limited' if status == 429 else 'registration_required' if status == 403 else 'internal')
+      raise NavigationError('rate_limited' if status == 429 else 'registration_required' if status == 403 else 'internal') from None
     if len(raw) > max_bytes:
       raise ValueError("Navigation response is too large") from None
     result = json.loads(raw)
     if not isinstance(result, dict):
-      raise ValueError("Invalid navigation response")
+      raise ValueError("Invalid navigation response") from None
     return result
   except requests.RequestException:
     raise ValueError("Navigation service unavailable. Try again shortly.") from None

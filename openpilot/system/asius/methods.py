@@ -17,7 +17,7 @@ from openpilot.cereal import log, opendbc_import_path
 from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
-from openpilot.common.version import get_build_metadata, terms_version, training_version
+from openpilot.common.version import get_build_metadata
 from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, integer, list_of, number, one_of, regex, struct
 from openpilot.system.webrtc.in_car import offroad_alerts
 from openpilot.system.asius.onboarding import Onboarding, onboarding_content, onboarding_status

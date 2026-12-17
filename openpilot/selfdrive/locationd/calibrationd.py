@@ -43,7 +43,7 @@ if HARDWARE.get_device_type() in ('mici', 'v0'):
   PITCH_LIMITS = np.array([-0.143101, 0.22235988])
 else:
   PITCH_LIMITS = np.array([-0.09074112085129739, 0.17])
-YAW_LIMITS = np.radians([-8.0, 8.0]) if HARDWARE.get_device_type() == 'v0' else np.array([-0.06912048084718224, 0.06912048084718235])
+YAW_LIMITS = np.array([-0.06912048084718224, 0.06912048084718235])
 DEBUG = os.getenv("DEBUG") is not None
 
 
