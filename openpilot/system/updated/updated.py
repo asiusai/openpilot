@@ -420,6 +420,8 @@ class Updater:
     if run(["git", "ls-files", ":(attr:filter=lfs)"], OVERLAY_MERGED):
       lfs = os.path.join(OVERLAY_MERGED, "tools/lfs.sh")
       run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], OVERLAY_MERGED)
+    # Record the fetched HEAD so /data/launch.sh does not rewrite .git/ on the next boot before swap.
+    Path(OVERLAY_MERGED, ".git/vamos-lfs-head").write_text(f"{self.get_commit_hash(OVERLAY_MERGED)}\n")
 
     # TODO: show agnos download progress
     vamos_update_pending = False

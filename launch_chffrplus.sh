@@ -52,6 +52,7 @@ function launch {
           mv "${STAGING_ROOT}/finalized" "$DIR"
           cd "$DIR"
           rm -f .install_requested .vamos_update_pending
+          [ -f "$DIR/launch.sh" ] && [ -w /data/launch.sh ] && cp "$DIR/launch.sh" /data/launch.sh && chmod 0755 /data/launch.sh
           # releases before the openpilot/ move can't swap AGNOS on newer AGNOS, use ours
           [ ! -L system/hardware/tici/agnos.json ] && /data/safe_staging/old_openpilot/openpilot/common/hardware/comma/agnos.py --verify system/hardware/tici/agnos.json && sudo reboot
 
