@@ -34,6 +34,8 @@ def main(demo=False):
   try:
     modeld.main(demo)
   finally:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     for state in states:
       with contextlib.suppress(Exception):
         state.close()
