@@ -276,12 +276,12 @@ class NavLedFocus:
 
 
 def nav_focus_channels(state: LedState, brightness: int, side: int, width: float) -> list[list[float]]:
-  """LEDs 1-8 left to right: keep `width` LEDs lit on `side`, the edge LED partly lit."""
+  """Keep `width` LEDs lit on `side`, the edge LED partly lit. From the driver's seat, LED 8 is on the left."""
   channels = uniform_channels(state, brightness)
   if side == log.LaneChangeDirection.none:
     return channels
   levels = [clamp(width - i, 0., 1.) for i in range(8)]
-  if side == log.LaneChangeDirection.right:
+  if side == log.LaneChangeDirection.left:
     levels.reverse()
   return [[channel * level for channel in rgb] for rgb, level in zip(channels, levels, strict=True)]
 

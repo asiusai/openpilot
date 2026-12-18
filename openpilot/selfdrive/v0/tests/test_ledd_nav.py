@@ -62,10 +62,11 @@ class TestNavLedFocus(unittest.TestCase):
     self.assertGreater(width, 2.0)
 
   def test_channels(self):
+    # From the driver's seat, LED 8 is on the left
     left = nav_focus_channels(GREEN, 100, LEFT, 2.5)
-    self.assertEqual([round(rgb[1]) for rgb in left], [100, 100, 50, 0, 0, 0, 0, 0])
+    self.assertEqual([round(rgb[1]) for rgb in left], [0, 0, 0, 0, 0, 50, 100, 100])
     right = nav_focus_channels(GREEN, 100, RIGHT, 2.0)
-    self.assertEqual([round(rgb[1]) for rgb in right], [0, 0, 0, 0, 0, 0, 100, 100])
+    self.assertEqual([round(rgb[1]) for rgb in right], [100, 100, 0, 0, 0, 0, 0, 0])
     self.assertEqual(nav_focus_channels(GREEN, 100, NONE, 2.0), [[0, 100, 0]] * 8)
 
 
