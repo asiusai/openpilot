@@ -26,6 +26,8 @@ def main():
   try:
     dmonitoringmodeld.main()
   finally:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     _finalize_devices()
 
 
