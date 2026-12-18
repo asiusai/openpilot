@@ -33,7 +33,7 @@ STEER_FILTER_TAU = 0.1        # s, same as the mici torque bar
 STEER_FULL_WIDTH = 0.15       # steering use below this keeps all eight LEDs lit
 STEER_YELLOW = (0.5, 0.75)    # steering use where green fades to yellow ...
 STEER_RED = (0.75, 1.0)       # ... and yellow fades to red
-STEER_MIN_WIDTH = 1.          # one LED at the end at full steering use
+STEER_MIN_WIDTH = 2.          # two LEDs at the end at full steering use
 DEFAULT_MAX_LAT_ACCEL = 3.0   # m/s^2, without CarParams
 YELLOW_RGB = (255, 190, 0)
 # Alerts the LEDs show in their own way: the steering limit in the steering indicator, the lane change chime not at all
@@ -80,6 +80,7 @@ def led_brightness_limit(sm) -> int:
 
 
 # LEDs 1-8 run left to right facing the light windows, opposite to the board/package numbering.
+# From the driver's seat, LED 1 is on the right and LED 8 on the left.
 def uniform_channels(state: LedState, brightness: int) -> list[list[float]]:
   # All LEDs in one color, the brightest channel at brightness (at most MAX_AUTO_BRIGHTNESS).
   peak = max(state.red, state.green, state.blue)
@@ -268,7 +269,7 @@ def steer_saturated(sm) -> bool:
 
 
 def steer_channels(use: float, saturated: bool, brightness: int) -> list[list[float]]:
-  """LEDs 1-8 left to right. Positive use is a left turn: the lit LEDs shrink toward LED 1."""
+  """Positive use is a left turn: the lit LEDs shrink toward LED 8, the driver's left."""
   amount = clamp(abs(use), 0., 1.)
   width = interp(amount, STEER_FULL_WIDTH, 1., 8., STEER_MIN_WIDTH)
   green, red = (GREEN.red, GREEN.green, GREEN.blue), (RED.red, RED.green, RED.blue)
@@ -283,7 +284,7 @@ def steer_channels(use: float, saturated: bool, brightness: int) -> list[list[fl
   peak = max(rgb)
   scale = clamp(brightness, 0, MAX_AUTO_BRIGHTNESS) / peak if peak > 0 else 0.
   levels = [clamp(width - i, 0., 1.) for i in range(8)]
-  if use < 0:
+  if use > 0:
     levels.reverse()
   return [[channel * scale * level for channel in rgb] for level in levels]
 
