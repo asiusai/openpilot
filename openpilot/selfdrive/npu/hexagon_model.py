@@ -162,7 +162,7 @@ class HexagonModelState:
         self._prep_done.set()
 
   def close(self) -> None:
-    self._prep_done.wait()
+    self._prep_done.wait(timeout=2.0)
     self._prep_stop = True
     self._prep_go.set()
     self._prep_thread.join(timeout=2.0)
