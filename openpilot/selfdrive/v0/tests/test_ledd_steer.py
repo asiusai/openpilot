@@ -45,32 +45,31 @@ class TestSteerIndicator(unittest.TestCase):
     self.assertEqual(steer_channels(use, False, 100), [[0.0, 100.0, 0.0]] * 8)
 
   def test_left_turn_shrinks_left_and_turns_yellow(self):
-    # 1.5 m/s^2 of 3.0: half the steering use, toward LED 1
+    # 1.5 m/s^2 of 3.0: half the steering use, toward LED 8 (the driver's left)
     use = self.settle(FakeSm(curvature=1.5 / 15.0 ** 2))
     self.assertAlmostEqual(use, 0.5, places=2)
     levels = [max(rgb) for rgb in steer_channels(use, False, 100)]
-    self.assertEqual(levels[0], 100.0)
-    self.assertEqual(levels[-1], 0.0)
+    self.assertEqual(levels[7], 100.0)
+    self.assertEqual(levels[0], 0.0)
     self.assertGreater(sum(1 for level in levels if level > 0), 3)
-    # Green, then yellow at 75 %, then red at full use on LED 1 only
-    self.assertEqual(steer_channels(0.4, False, 100)[0], [0.0, 100.0, 0.0])
-    yellow = steer_channels(0.75, False, 100)[0]
+    # Green, then yellow at 75 %, then red at full use on LEDs 7-8 only
+    self.assertEqual(steer_channels(0.4, False, 100)[7], [0.0, 100.0, 0.0])
+    yellow = steer_channels(0.75, False, 100)[7]
     self.assertGreater(yellow[0], 0.0)
     self.assertGreater(yellow[1], 0.0)
     full = steer_channels(1.0, False, 100)
-    self.assertEqual(full[0], [100.0, 0.0, 0.0])
-    self.assertTrue(all(max(rgb) == 0.0 for rgb in full[1:]))
+    self.assertEqual(full[6:], [[100.0, 0.0, 0.0]] * 2)
+    self.assertTrue(all(max(rgb) == 0.0 for rgb in full[:6]))
 
   def test_right_turn_uses_the_right_end(self):
     use = self.settle(FakeSm(curvature=-3.0 / 15.0 ** 2))
     channels = steer_channels(use, False, 100)
-    self.assertGreater(max(channels[7]), 0.0)
-    self.assertEqual(max(channels[0]), 0.0)
+    self.assertEqual([round(max(rgb), 2) for rgb in channels], [100.0, 100.0] + [0.0] * 6)
 
   def test_saturated_is_red_on_the_turn_side(self):
-    channels = steer_channels(1.0, True, 100)
-    self.assertEqual(channels[0], [100.0, 0.0, 0.0])
-    self.assertEqual(max(channels[1]), 0.0)
+    channels = steer_channels(-1.0, True, 100)
+    self.assertEqual(channels[:2], [[100.0, 0.0, 0.0]] * 2)
+    self.assertEqual(max(channels[2]), 0.0)
     self.assertEqual((RED.green, RED.blue), (0, 0))
 
   def test_not_steering_is_zero(self):
