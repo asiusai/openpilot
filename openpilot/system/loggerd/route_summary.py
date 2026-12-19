@@ -247,7 +247,7 @@ def recording_summary(route, parts, status, timed):
     'timeEstimated': timed.get('timeEstimated', True),
     'endTime': round(start + duration * 1000) if start is not None and duration is not None else None,
     'durationSeconds': duration,
-    'sizeBytes': sum(file['size'] for file in files),
+    'sizeBytes': sum(int(file['size']) for file in files),
     'files': files,
     'bounds': {'west': min(longitudes), 'south': min(latitudes), 'east': max(longitudes), 'north': max(latitudes)} if coords else None,
     'data': data,

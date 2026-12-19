@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from typing import Any, cast
 import numpy as np
 from tinygrad import Context, Device, Tensor
 from tinygrad.dtype import _to_np_dtype
@@ -37,7 +38,9 @@ class DSPModel:
     self.output_slices = pickle.loads(base64.b64decode(self.jits['metadata']['metadata']['output_slices']))
     self.buffers = {k: Tensor(np.zeros(shape, dtype), device=device).realize() for k, (shape, dtype, device) in self.jits['input_specs'].items()}
     self.outputs = {k: Tensor(np.zeros(shape, dtype), device=device).realize() for k, (shape, dtype, device) in self.jits['output_specs'].items()}
-    self.device = Device[self.outputs['outputs'].device]
+    dev = self.outputs['outputs'].device
+    assert isinstance(dev, str)
+    self.device = Device[dev]
     self.inputs = {k: self.host(t) for k, t in self.buffers.items()}
     self.output = self.host(self.outputs['outputs'])
     if 'reset' in self.jits:
@@ -45,7 +48,8 @@ class DSPModel:
 
   @staticmethod
   def host(t: Tensor) -> np.ndarray:
-    return np.frombuffer(t.uop.buffer.as_memoryview(allow_zero_copy=True), _to_np_dtype(t.dtype))
+    buf = cast(Any, t.uop.buffer)
+    return np.frombuffer(buf.as_memoryview(allow_zero_copy=True), _to_np_dtype(t.dtype))
 
   def _call(self, name: str, *args, **kwargs) -> None:
     self.jits[name](*args, **kwargs)

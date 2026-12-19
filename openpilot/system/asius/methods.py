@@ -263,7 +263,9 @@ def stream_method(owner: str, role: str):
   from openpilot.system.asius import local_video
   local = Dispatcher()
 
-  @local.add_method(**STREAM_VALIDATORS, lease=either(one_of(None), local_video.LEASE))
+  @local.add_method(sdp=STREAM_VALIDATORS["sdp"], cameras=STREAM_VALIDATORS["cameras"],
+                    bridgeServicesOut=STREAM_VALIDATORS["bridgeServicesOut"], enabled=STREAM_VALIDATORS["enabled"],
+                    inCar=STREAM_VALIDATORS["inCar"], lease=either(one_of(None), local_video.LEASE))
   def startStream(sdp: str, cameras: list[str], bridgeServicesOut: list[str], enabled: bool = True,
                   inCar: bool = False, lease: str | None = None) -> dict:
     local_address = None
@@ -493,4 +495,5 @@ def setOnboarding(onboarding: dict | None = None) -> dict:
     if "recordFront" not in onboarding or not isinstance(onboarding["recordFront"], bool):
       raise ValueError("recordFront is required with trainingVersion")
     status = _onboarding.complete(training, onboarding["recordFront"])
+  assert status is not None
   return status
