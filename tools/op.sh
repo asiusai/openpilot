@@ -119,10 +119,15 @@ function op_check_git() {
 
   echo "Checking for LFS files..."
   local model="$OPENPILOT_ROOT/openpilot/selfdrive/modeld/models/dmonitoring_model.onnx"
+  local lfs_cmd="./lfs.py pull"
+  if [[ -f /ASIUS ]]; then
+    model="$OPENPILOT_ROOT/openpilot/selfdrive/npu/models/monitoring.safetensors"
+    lfs_cmd="./tools/lfs.sh pull"
+  fi
   if [[ -s "$model" && -r "$model" ]] && ! grep -aq '^version https://git-lfs.github.com/spec/v1$' "$model"; then
     echo -e " ↳ [${GREEN}✔${NC}] LFS files found."
   else
-    echo -e " ↳ [${RED}✗${NC}] LFS files not found! Run './lfs.py pull'"
+    echo -e " ↳ [${RED}✗${NC}] LFS files not found! Run '$lfs_cmd'"
     return 1
   fi
 
@@ -148,9 +153,17 @@ function op_check_os() {
   fi
 }
 
+function op_venv_dir() {
+  if [[ -f "$OPENPILOT_ROOT/.venv/bin/activate" ]]; then
+    echo "$OPENPILOT_ROOT/.venv"
+  elif [[ -f "/usr/local/venv/bin/activate" ]]; then
+    echo "/usr/local/venv"
+  fi
+}
+
 function op_check_venv() {
   echo "Checking for venv..."
-  if [[ -f "$OPENPILOT_ROOT/.venv/bin/activate" ]]; then
+  if [[ -n "$(op_venv_dir)" ]]; then
     echo -e " ↳ [${GREEN}✔${NC}] venv detected."
   else
     echo -e " ↳ [${RED}✗${NC}] Can't activate venv in '$OPENPILOT_ROOT'. Assuming global env!"
@@ -238,21 +251,31 @@ function op_auth() {
 }
 
 function op_activate_venv() {
+  local venv_dir
+  venv_dir="$(op_venv_dir)"
   # bash 3.2 can't handle this without the 'set +e'
   set +e
-  source "$OPENPILOT_ROOT/.venv/bin/activate" &> /dev/null || true
+  if [[ -n "$venv_dir" ]]; then
+    source "$venv_dir/bin/activate" &> /dev/null || true
+  fi
   set -e
 
+  if [[ -f /ASIUS ]]; then
+    export PYTHONPATH="$OPENPILOT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+  fi
+
   # persist venv on PATH across GitHub Actions steps
-  if [ -n "$GITHUB_PATH" ]; then
-    echo "$OPENPILOT_ROOT/.venv/bin" >> "$GITHUB_PATH"
+  if [ -n "$GITHUB_PATH" ] && [ -n "$venv_dir" ]; then
+    echo "$venv_dir/bin" >> "$GITHUB_PATH"
   fi
 }
 
 function op_venv() {
   op_before_cmd
 
-  if [[ ! -f "$OPENPILOT_ROOT/.venv/bin/activate" ]]; then
+  local venv_dir
+  venv_dir="$(op_venv_dir)"
+  if [[ -z "$venv_dir" ]]; then
     echo -e "No venv found in '$OPENPILOT_ROOT'"
     return 1
   fi
@@ -260,10 +283,10 @@ function op_venv() {
   case $SHELL_NAME in
     "zsh")
       ZSHRC_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'tmp_zsh')
-      echo "source \"$RC_FILE\"; source \"$OPENPILOT_ROOT/.venv/bin/activate\"" >> "$ZSHRC_DIR/.zshrc"
+      echo "source \"$RC_FILE\"; source \"$venv_dir/bin/activate\"" >> "$ZSHRC_DIR/.zshrc"
       ZDOTDIR=$ZSHRC_DIR zsh ;;
     *)
-      bash --rcfile <(echo "source \"$RC_FILE\"; source \"$OPENPILOT_ROOT/.venv/bin/activate\"") ;;
+      bash --rcfile <(echo "source \"$RC_FILE\"; source \"$venv_dir/bin/activate\"") ;;
   esac
 }
 
@@ -428,6 +451,8 @@ function op_start() {
     op_before_cmd
     op_check_agnos_update
     op_run_command sudo systemctl restart comma "$@"
+  elif [[ -f "/ASIUS" ]]; then
+    op_run_command sudo sv restart stack
   fi
 }
 
@@ -435,7 +460,13 @@ function op_stop() {
   if [[ -f "/AGNOS" ]]; then
     op_before_cmd
     op_run_command sudo systemctl stop comma "$@"
+  elif [[ -f "/ASIUS" ]]; then
+    op_run_command sudo sv stop stack
   fi
+}
+
+function op_restart() {
+  op_start "$@"
 }
 
 function op_default() {
@@ -500,11 +531,14 @@ function op_default() {
 
 function _op() {
   # parse Options
-  case $1 in
-    -d | --dir )       shift 1; OPENPILOT_ROOT="$1"; shift 1 ;;
-    --dry )            shift 1; DRY="1" ;;
-    -n | --no-verify ) shift 1; NO_VERIFY="1" ;;
-  esac
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -d | --dir )       shift 1; OPENPILOT_ROOT="$1"; shift 1 ;;
+      --dry )            shift 1; DRY="1" ;;
+      -n | --no-verify ) shift 1; NO_VERIFY="1" ;;
+      * )                break ;;
+    esac
+  done
 
   # parse Commands
   case $1 in
