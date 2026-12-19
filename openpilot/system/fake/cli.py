@@ -252,9 +252,12 @@ def cmd_engage(args: argparse.Namespace) -> int:
   if not (st["panda"]["ignition_line"] or st["panda"]["ignition_can"]) and not args.force:
     update_state({"panda": {"ignition_line": True}})
   now = time.monotonic()
+  car_patch: dict[str, Any] = {"gear": "drive"}
+  if st["car"]["speed_kph"] == 0.0:
+    car_patch["speed_kph"] = 60.0
   patch: dict[str, Any] = {
     "panda": {"controls_allowed": True},
-    "car": {"gear": "drive"},
+    "car": car_patch,
     "selfdrive": {
       "enabled": True,
       "active": True,
@@ -265,8 +268,6 @@ def cmd_engage(args: argparse.Namespace) -> int:
       "sound_until": now + 0.6,
     },
   }
-  if st["car"]["speed_kph"] == 0.0:
-    patch["car"]["speed_kph"] = 60.0
   update_state(patch)
   print("engaged openpilot (controlsAllowed=True)")
   return 0
@@ -293,10 +294,10 @@ def cmd_disengage(_args: argparse.Namespace) -> int:
 def cmd_speed(args: argparse.Namespace) -> int:
   st = load_state()
   kph = max(0.0, float(args.kph))
-  patch: dict[str, Any] = {"car": {"speed_kph": kph}}
+  car_patch: dict[str, Any] = {"speed_kph": kph}
   if kph > 0 and st["car"]["gear"] == "park":
-    patch["car"]["gear"] = "drive"
-  update_state(patch)
+    car_patch["gear"] = "drive"
+  update_state({"car": car_patch})
   print(f"speed -> {kph:.1f} kph")
   return 0
 
