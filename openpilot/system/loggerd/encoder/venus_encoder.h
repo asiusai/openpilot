@@ -18,10 +18,8 @@ public:
   int encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) override;
   void encoder_open() override;
   void encoder_close() override;
-  // Bitrate and keyframes are fixed at startup: runtime changes can crash Dragon's Venus firmware.
-  // WebRTC uses the periodic IDR frames.
-  void set_bitrate(int) override {}
-  void request_keyframe() override {}
+  void set_bitrate(int bitrate) override;
+  void request_keyframe() override;
 
 private:
   struct CaptureBuffer {
@@ -44,6 +42,8 @@ private:
   int segment_num = -1;
   int counter = 0;
   bool hevc = false;
+  bool constant_bitrate = false;
+  int current_bitrate = -1;
   unsigned int input_size = 0;
   unsigned int input_stride = 0;
   unsigned int input_uv_offset = 0;
