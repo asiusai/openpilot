@@ -37,6 +37,8 @@ READ_METHODS = frozenset({
 # Covers parameter writes (including debug/maneuver modes and calibration reset), software updates, storage, and onboarding.
 BUSY_BLOCKED_METHODS = frozenset({
   "setParams",
+  "checkSoftwareUpdate",
+  "downloadSoftwareUpdate",
   "setUpdateBranch",
   "installSoftwareUpdate",
   "setStorageHost",
