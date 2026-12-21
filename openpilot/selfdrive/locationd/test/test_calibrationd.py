@@ -7,7 +7,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import Calibrator, INPUTS_NEEDED, INPUTS_WANTED, BLOCK_SIZE, MIN_SPEED_FILTER, \
-                                                         MAX_YAW_RATE_FILTER, SMOOTH_CYCLES, HEIGHT_INIT, MAX_ALLOWED_PITCH_SPREAD, MAX_ALLOWED_YAW_SPREAD
+                                                         MAX_YAW_RATE_FILTER, SMOOTH_CYCLES, HEIGHT_INIT, MAX_ALLOWED_PITCH_SPREAD, \
+                                                         MAX_ALLOWED_YAW_SPREAD, get_calibration_limits
 
 
 def process_messages(c, cam_odo_calib, cycles,
@@ -111,3 +112,17 @@ class TestCalibrationd(OpenpilotTestCase):
     assert c.valid_blocks == 0
     assert c.cal_status == log.ExtrinsicsCalibration.Status.recalibrating
     np.testing.assert_allclose(c.rpy, [0.0, 0.0, MAX_ALLOWED_YAW_SPREAD*1.1], atol=1e-2)
+
+
+  def test_device_limits(self):
+    v0_pitch, v0_yaw = get_calibration_limits('v0')
+    np.testing.assert_allclose(v0_pitch, np.radians([-10.0, 15.0]))
+    np.testing.assert_allclose(v0_yaw, np.radians([-12.0, 12.0]))
+
+    mici_pitch, mici_yaw = get_calibration_limits('mici')
+    np.testing.assert_allclose(mici_pitch, [-0.143101, 0.22235988])
+    np.testing.assert_allclose(mici_yaw, [-0.06912048084718224, 0.06912048084718235])
+
+    tizi_pitch, tizi_yaw = get_calibration_limits('tizi')
+    np.testing.assert_allclose(tizi_pitch, [-0.09074112085129739, 0.17])
+    np.testing.assert_allclose(tizi_yaw, [-0.06912048084718224, 0.06912048084718235])
