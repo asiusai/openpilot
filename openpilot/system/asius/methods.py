@@ -220,7 +220,7 @@ def _software_update_state(params: Params) -> dict[str, Any]:
 def _signal_updated(signal_name: str) -> None:
   result = subprocess.run(["pkill", f"-{signal_name}", "-f", "openpilot.system.updated.updated"], check=False)
   if result.returncode != 0:
-    raise RuntimeError("Updater is unavailable. Retry when openpilot is offroad.")
+    raise RuntimeError("Updater is not running yet. Wait a moment and try again.")
 
 
 @dispatcher.add_method
@@ -270,8 +270,10 @@ def stream_method(owner: str, role: str):
                   inCar: bool = False, lease: str | None = None) -> dict:
     local_address = None
     if lease is not None:
-      if len(cameras) != 1 or bridgeServicesOut or not inCar:
-        raise ValueError("Local stream requires one camera, no bridge services, and inCar=true")
+      valid_video = len(cameras) == 1 and not bridgeServicesOut and inCar
+      valid_can = not cameras and not inCar and bool(bridgeServicesOut) and set(bridgeServicesOut) <= {"can", "carParams"}
+      if not (valid_video or valid_can):
+        raise ValueError("Local stream requires one in-car camera or live CAN only")
       local_address = local_video.wifi(owner, 'check', lease)['address']
     return start_stream(sdp, cameras, bridgeServicesOut, enabled, inCar, local_address=local_address, role=role)
 

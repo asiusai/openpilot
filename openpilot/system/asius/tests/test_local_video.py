@@ -38,10 +38,22 @@ class TestLocalVideo(unittest.TestCase):
       assert body.local_address == '192.168.43.1' and body.cameras == ['road'] and body.in_car
       assert body.bridge_services_in == [] and body.bridge_services_out == []
 
+  def test_local_can_stream_checks_the_lease_and_answers_on_the_hotspot(self):
+    wifi, post, p1, p2, p3 = self._stream_mocks()
+    with p1, p2, p3:
+      can_offer = {'sdp': 'v=0\r\n', 'cameras': [], 'bridgeServicesOut': ['can', 'carParams']}
+      assert call('startStream', owner='app', lease=LEASE, **can_offer)['result']['type'] == 'answer'
+      wifi.assert_called_once_with('app', 'check', LEASE)
+      body = post.call_args.args[0]
+      assert body.local_address == '192.168.43.1' and body.cameras == [] and not body.in_car
+      assert body.bridge_services_in == [] and body.bridge_services_out == ['can', 'carParams']
+
   def test_invalid_requests_never_start_a_stream(self):
     for params in (
       dict(OFFER, lease='short'),
       dict(OFFER, lease=LEASE, cameras=['unknown']),
+      dict(OFFER, lease=LEASE, bridgeServicesOut=['can']),
+      {'sdp': 'v=0\r\n', 'cameras': [], 'bridgeServicesOut': ['deviceState'], 'lease': LEASE},
       dict(OFFER, lease=LEASE, privateLive='h264'),  # the replaced private Live protocol is gone
     ):
       with self.subTest(params=params):

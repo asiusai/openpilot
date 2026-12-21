@@ -141,7 +141,7 @@ procs = [
   PythonProcess("fake_car", "openpilot.system.fake.fake_car", or_(only_onroad, driverview), enabled=FAKE),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
-  PythonProcess("updated", "openpilot.system.updated.updated", only_offroad, enabled=not PC),
+  PythonProcess("updated", "openpilot.system.updated.updated", always_run, enabled=not PC),
   PythonProcess("uploader", "openpilot.system.loggerd.uploader", always_run, enabled=False),
   PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run),
   PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload),
