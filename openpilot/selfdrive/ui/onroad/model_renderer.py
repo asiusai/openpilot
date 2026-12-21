@@ -3,6 +3,7 @@ import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass, field
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
+from openpilot.selfdrive.modeld.parallax.plan_view import PlanView
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
@@ -10,6 +11,10 @@ from openpilot.system.ui.widgets import Widget
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
 MAX_DRAW_DISTANCE = 100.0
+PARALLAX_PATH_POINTS = 33  # the Parallax plan is drawn with as many points as Big's path
+
+DISTANCE_VIEW_TIME = 6.0  # s, the distance plan is drawn as far as the car gets in this time
+DISTANCE_VIEW_MIN = 20.0  # m, and at least this far, also when stopped
 
 STOCK_PATH_GRADIENT = Gradient(
   start=(0.0, 1.0),
@@ -17,6 +22,23 @@ STOCK_PATH_GRADIENT = Gradient(
   colors=[rl.Color(13, 248, 122, 102), rl.Color(114, 255, 92, 89), rl.Color(114, 255, 92, 0)],
   stops=[0.0, 0.5, 1.0],
 )
+
+
+def monotone_cubic(t: np.ndarray, values: np.ndarray, t_new: np.ndarray) -> np.ndarray:
+  """Fritsch-Carlson monotone cubic through (t, values) at t_new. It does not overshoot between the points."""
+  h = np.diff(t)
+  secant = np.diff(values) / h
+  slopes = np.empty_like(values)
+  slopes[0], slopes[-1] = secant[0], secant[-1]
+  # inside: a weighted harmonic mean of the two secants, zero where they change sign
+  w1, w2 = 2 * h[1:] + h[:-1], h[1:] + 2 * h[:-1]
+  same_sign = secant[:-1] * secant[1:] > 0
+  with np.errstate(divide='ignore', invalid='ignore'):
+    slopes[1:-1] = np.where(same_sign, (w1 + w2) / (w1 / secant[:-1] + w2 / secant[1:]), 0.)
+  i = np.clip(np.searchsorted(t, t_new, side='right') - 1, 0, len(h) - 1)
+  s = (t_new - t[i]) / h[i]
+  return ((2 * s**3 - 3 * s**2 + 1) * values[i] + (s**3 - 2 * s**2 + s) * h[i] * slopes[i] +
+          (-2 * s**3 + 3 * s**2) * values[i + 1] + (s**3 - s**2) * h[i] * slopes[i + 1])
 
 
 @dataclass
@@ -48,6 +70,8 @@ class ModelRenderer(Widget):
     self._lane_lines = [ModelPoints() for _ in range(4)]
     self._road_edges = [ModelPoints() for _ in range(2)]
     self._acceleration_x = np.empty((0,), dtype=np.float32)
+    self._lane_draw_distance = 0.
+    self._plan_view = PlanView.TIME
 
     # Transform matrix (3x3 for car space to screen space)
     self._car_space_transform = np.zeros((3, 3), dtype=np.float32)
@@ -123,7 +147,85 @@ class ModelRenderer(Widget):
 
     self._lane_line_probs = np.array(model.laneLineProbs, dtype=np.float32)
     self._road_edge_stds = np.array(model.roadEdgeStds, dtype=np.float32)
+    if ui_state.parallax_scene:
+      self._use_parallax_scene(model.parallaxScene)
     self._acceleration_x = np.array(model.acceleration.x, dtype=np.float32)
+    self._lane_draw_distance = float(model.position.x[-1]) if len(model.position.x) else 0.
+    # the settings can change the view while driving
+    self._plan_view = ui_state.parallax_plan_view
+    self._use_parallax_plan(model.parallaxPlan)
+
+  def _use_parallax_scene(self, scene):
+    """Draw the Parallax head's lane lines and road edges instead of the driving model's when modeld sends them. The heights
+    stay the driving model's (the head has no z): each point takes the z of the driving model's line at that distance."""
+    x = np.array(scene.x, dtype=np.float32)
+    n = len(x)
+    lanes, lane_std = np.array(scene.laneLinesY, dtype=np.float32), np.array(scene.laneLineStds, dtype=np.float32)
+    edges, edge_std = np.array(scene.roadEdgesY, dtype=np.float32), np.array(scene.roadEdgeStds, dtype=np.float32)
+    probs = np.array(scene.laneLineProbs, dtype=np.float32)
+    if n < 2 or lanes.size != 4 * n or edges.size != 2 * n or probs.size != 4 or lane_std.size != 4 * n or edge_std.size != 2 * n:
+      return
+    if not np.isfinite(np.r_[x, lanes, edges, probs, edge_std]).all() or not (np.diff(x) > 0).all():
+      return
+
+    def points(line, y):
+      ref = line.raw_points
+      z = np.interp(x, ref[:, 0], ref[:, 2]) if ref.ndim == 2 and len(ref) else np.zeros(n, np.float32)
+      return np.column_stack((x, y, z)).astype(np.float32)
+
+    for i, y in enumerate(lanes.reshape(4, n)):
+      self._lane_lines[i].raw_points = points(self._lane_lines[i], y)
+    for i, y in enumerate(edges.reshape(2, n)):
+      self._road_edges[i].raw_points = points(self._road_edges[i], y)
+    self._lane_line_probs = probs
+    # one std per edge, as the driving model's roadEdgeStds: the nearest point's
+    self._road_edge_stds = edge_std.reshape(2, n)[:, 0]
+
+  def _use_parallax_plan(self, plan):
+    """Draw the Parallax head's own plan instead of Big's path when modeld sends one. Only the drawing changes."""
+    if len(plan.x) == 0 or not (len(plan.t) == len(plan.x) == len(plan.y) == len(plan.accel)) or self._path.raw_points.shape[0] == 0:
+      return
+    t = np.r_[0., plan.t]
+    x = np.maximum.accumulate(np.r_[0., plan.x])
+    y = np.r_[0., plan.y]
+    accel = np.r_[plan.accel[0], plan.accel]
+    if not np.isfinite(np.r_[t, x, y, accel]).all() or not (np.diff(t) > 0).all():
+      return
+    # the metre path when it is chosen and the model has one, else the whole time plan
+    if self._plan_view == PlanView.DISTANCE and self._use_distance_plan(plan, t, accel):
+      return
+    # a smooth curve through the plan's points instead of straight segments, denser near the car like Big's
+    t_draw = t[-1] * np.linspace(0., 1., PARALLAX_PATH_POINTS) ** 2
+    x_draw = np.maximum.accumulate(monotone_cubic(t, x, t_draw))
+    y_draw = monotone_cubic(t, y, t_draw)
+    self._set_parallax_path(x_draw, y_draw, np.interp(t_draw, t, accel))
+
+  def _use_distance_plan(self, plan, t, accel) -> bool:
+    """Draw the distance plan: points along the path by distance, so it also shows where the model wants to go when stopped."""
+    n = len(plan.distance)
+    if n == 0 or not (len(plan.distanceX) == len(plan.distanceY) == len(plan.distanceTime) == n):
+      return False
+    s = np.r_[0., plan.distance]
+    x = np.maximum.accumulate(np.r_[0., plan.distanceX])
+    y = np.r_[0., plan.distanceY]
+    time_to = np.maximum.accumulate(np.r_[0., plan.distanceTime])
+    if not np.isfinite(np.r_[s, x, y, time_to]).all() or not (np.diff(s) > 0).all():
+      return False
+    # as far as the car gets in DISTANCE_VIEW_TIME, at least DISTANCE_VIEW_MIN and at most MAX_DRAW_DISTANCE
+    reach = float(np.interp(DISTANCE_VIEW_TIME, time_to, s)) if time_to[-1] > DISTANCE_VIEW_TIME else s[-1]
+    s_end = min(max(reach, DISTANCE_VIEW_MIN), MAX_DRAW_DISTANCE, s[-1])
+    s_draw = s_end * np.linspace(0., 1., PARALLAX_PATH_POINTS) ** 2
+    x_draw = np.maximum.accumulate(monotone_cubic(s, x, s_draw))
+    y_draw = monotone_cubic(s, y, s_draw)
+    # the color shows the time plan's acceleration at the time the car gets to each point
+    self._set_parallax_path(x_draw, y_draw, np.interp(np.interp(s_draw, s, time_to), t, accel))
+    return True
+
+  def _set_parallax_path(self, x_draw, y_draw, accel_draw):
+    # the head has no height, use Big's road height at the same distance
+    z_draw = np.interp(x_draw, self._path.raw_points[:, 0], self._path.raw_points[:, 2])
+    self._path.raw_points = np.column_stack((x_draw, y_draw, z_draw)).astype(np.float32)
+    self._acceleration_x = accel_draw.astype(np.float32)
 
   def _update_leads(self, radar_state, path_x_array):
     """Update positions of lead vehicles"""
@@ -143,7 +245,8 @@ class ModelRenderer(Widget):
 
   def _update_model(self, lead, path_x_array):
     """Update model visualization data based on model message"""
-    max_distance = np.clip(path_x_array[-1], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)
+    # lane lines keep Big's path length when the path drawn is the Parallax plan
+    max_distance = np.clip(max(path_x_array[-1], self._lane_draw_distance), MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)
     max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
 
     # Update lane lines using raw points

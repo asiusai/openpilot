@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 """modeld on a Dragon: the stock loop of selfdrive/modeld, with the driving model on the NPU via tinygrad DSP."""
+import os
+# Keep OpenBLAS single-threaded so Parallax CPU work overlapped with the Hexagon DSP does not contend across cores.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+
 import argparse
 import contextlib
 import signal

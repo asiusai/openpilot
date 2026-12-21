@@ -14,6 +14,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
+from openpilot.selfdrive.ui.voice import VoicePlayer
 from openpilot.selfdrive.ui.voice_alerts import VoiceAlerts
 from openpilot.selfdrive.ui.pairing_speech import PairingSpeech
 
@@ -80,7 +81,9 @@ def check_selfdrive_timeout_alert(sm):
 class Soundd:
   def __init__(self):
     self.load_sounds()
-    self.voice = VoiceAlerts(Params())
+    self.params = Params()
+    self.voice_alerts = VoiceAlerts(self.params)
+    self.voice = VoicePlayer()
     self.pairing_speech = PairingSpeech()
     self.voice_critical = False
 
@@ -137,9 +140,14 @@ class Soundd:
           self.pending_stop = False
           break
 
+    else:
+      voice_data = self.voice.get_frames(frames)
+      if voice_data is not None:
+        return voice_data * MAX_VOLUME
+
     critical = self.voice_critical or self.current_alert in critical_max_sounds
     voice_volume = self.current_volume
-    mixed = self.voice.mix(ret * self.current_volume, voice_volume, critical)
+    mixed = self.voice_alerts.mix(ret * self.current_volume, voice_volume, critical)
     return self.pairing_speech.mix(mixed, voice_volume, critical)
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
@@ -212,16 +220,21 @@ class Soundd:
         if sm.updated['soundPressure']:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
         if ((sm.updated['soundPressure'] or HARDWARE.get_device_type() == 'v0') and
-            self.current_alert == AudibleAlert.none and not self.voice.playing and not self.pairing_speech.playing):
+            self.current_alert == AudibleAlert.none and not self.voice_alerts.playing and not self.pairing_speech.playing and not self.voice.active):
           self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
         self.get_audible_alert(sm)
+        try:
+          self.voice.step(self.params, time.monotonic(), self.current_alert != AudibleAlert.none)
+        except Exception:
+          cloudlog.exception("soundd voice step failed")
+          self.voice.stop("error")
         now = time.monotonic()
         onroad = not sm.seen['deviceState'] or sm['deviceState'].started
         state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] and now - sm.recv_time['selfdriveState'] < 1. else None
         self.voice_critical = (self.current_alert in critical_max_sounds or
                                (onroad and state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.critical))
-        self.voice.update(state, onroad, self.voice_critical, now)
+        self.voice_alerts.update(state, onroad, self.voice_critical, now)
         self.pairing_speech.update(onroad, self.voice_critical, now)
 
         if self.current_alert in critical_max_sounds:

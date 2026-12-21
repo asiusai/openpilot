@@ -1,0 +1,16 @@
+{
+  "name": "V4.3.0-alpha",
+  "id": "29c3b0385e6e",
+  "date": "2026-12-20",
+  "summary": "ALPHA, not validated: multi-hypothesis plans; morning set, one fold held out.",
+  "sections": [
+    {
+      "title": "watch for",
+      "items": [
+        "Plan switching between options",
+        "Highway lane wander",
+        "Still does not stop for walkers"
+      ]
+    }
+  ]
+}

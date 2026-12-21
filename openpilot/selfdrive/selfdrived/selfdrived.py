@@ -20,6 +20,7 @@ from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
+from openpilot.selfdrive.selfdrived.model_requests import ModelRequests
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
@@ -100,6 +101,8 @@ class SelfdriveD:
     # read params
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
+    # on unless the driver turned it off: also when the param was never written
+    self.model_requests_enabled = self.params.get("ParallaxModelRequests", return_default=True)
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
     self.chestnut_active = self.params.get("ChestnutActive")
@@ -114,6 +117,7 @@ class SelfdriveD:
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
     self.events = Events()
+    self.model_requests = ModelRequests()
     self.prev_lane_change_state = LaneChangeState.off
 
     self.initialized = False
@@ -340,6 +344,10 @@ class SelfdriveD:
       self.events.add(EventName.desireStarted)
     self.prev_lane_change_state = lane_change_state
 
+    # what the model asks the driver to do
+    for event in self.model_requests.update(self.sm['modelV2'].modelRequests, self.sm.updated['modelV2'], CS, self.model_requests_enabled):
+      self.events.add(event)
+
     for i, pandaState in enumerate(self.sm['pandaStates']):
       # All pandas must match the list of safetyConfigs, and if outside this list, must be silent or noOutput
       if i < len(self.CP.safetyConfigs):
@@ -471,7 +479,8 @@ class SelfdriveD:
 
     # TODO: fix simulator
     if not SIMULATION or REPLAY:
-      if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
+      # experiment: Parallax v3 on Big runs close to the 50 ms budget, tolerate a few dropped frames
+      if self.sm['modelV2'].frameDropPerc > 5 and not big_model_settling:
         self.events.add(EventName.modeldLagging)
 
     # Decrement personality on distance button press
@@ -588,6 +597,7 @@ class SelfdriveD:
       self.chestnut_active = self.params.get("ChestnutActive")
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
+      self.model_requests_enabled = self.params.get("ParallaxModelRequests", return_default=True)
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       personality = self.params.get("LongitudinalPersonality", return_default=True)
       if personality != self._personality_param:

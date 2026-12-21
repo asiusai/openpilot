@@ -132,6 +132,9 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     excessiveActuation @96;
     bigModelLoading @100;
     bigModelFailed @102;
+    modelRequestLeftBlinker @108;
+    modelRequestRightBlinker @109;
+    modelRequestReverse @110;
 
     lowBatteryDEPRECATED @40;
     soundsUnavailableDEPRECATED @47;
@@ -1089,6 +1092,64 @@ struct ModelDataV2 {
   # e2e lateral planner
   action @26: Action;
 
+  # Parallax head's own plan of the driver's path, for the UI only: nothing in controls or the planner reads it
+  parallaxPlan @28 :ParallaxPlan;
+
+  struct ParallaxPlan {
+    # seconds from the frame, then x forward (m), y right (m), speed (m/s), accel (m/s^2), heading right (deg)
+    t @0 :List(Float32);
+    x @1 :List(Float32);
+    y @2 :List(Float32);
+    speed @3 :List(Float32);
+    accel @4 :List(Float32);
+    heading @5 :List(Float32);
+    # the same path by distance along it: distance (m), then x forward (m), y right (m), heading right (deg) and the
+    # time to get there (s), from the same point as the time plan
+    distance @6 :List(Float32);
+    distanceX @7 :List(Float32);
+    distanceY @8 :List(Float32);
+    distanceHeading @9 :List(Float32);
+    distanceTime @10 :List(Float32);
+  }
+
+  # what the model asks the driver to do, selfdrived shows them as alerts (selfdrive/selfdrived/model_requests.py)
+  modelRequests @29 :ModelRequests;
+
+  struct ModelRequests {
+    t @0 :List(Float32);  # horizons, seconds from the frame
+    # probability that the driver has it on at each horizon in t
+    leftBlinkerProbs @1 :List(Float32);
+    rightBlinkerProbs @2 :List(Float32);
+    reverseProbs @3 :List(Float32);
+  }
+
+  # name of the Parallax head modeld runs (heads NAME, e.g. "V4.0"), empty with the stock model
+  parallaxHead @30 :Text;
+
+  # the Parallax head's lane lines, road edges and leads (trained on the driving model's), for the UI only: no other process reads them
+  parallaxScene @31 :ParallaxScene;
+
+  struct ParallaxScene {
+    x @0 :List(Float32);  # metres ahead of each point
+    # 4 lines (far left, left, right, far right) x len(x) points, flattened by line: y right (m) and its std
+    laneLinesY @1 :List(Float32);
+    laneLineStds @2 :List(Float32);
+    laneLineProbs @3 :List(Float32);
+    # 2 road edges (left, right) x len(x) points, flattened by edge
+    roadEdgesY @4 :List(Float32);
+    roadEdgeStds @5 :List(Float32);
+    leads @6 :List(Lead);
+
+    struct Lead {
+      prob @0 :Float32;
+      t @1 :List(Float32);  # seconds from the frame
+      x @2 :List(Float32);  # m ahead
+      y @3 :List(Float32);  # m, right positive
+      v @4 :List(Float32);  # m/s
+      a @5 :List(Float32);  # m/s^2
+    }
+  }
+
   lateralPlannerSolutionDEPRECATED @25: Deprecated.LateralPlannerSolution;
   leadsDEPRECATED @11 :List(LeadDataV2DEPRECATED);
 
@@ -1168,6 +1229,9 @@ struct ModelDataV2 {
     desiredCurvature @0 :Float32;
     desiredAcceleration @1 :Float32;
     shouldStop @2 :Bool;
+    actionAcceleration @3 :Float32;  # the model's action accel, not smoothed, before using the plan
+    headCurvature @4 :Float32;  # the Parallax head's own curvature, before the lane centering assist
+    laneAssistOn @5 :Bool;  # the lane centering assist switch (param ParallaxLaneAssist) for this frame
   }
 
   deprecated :group {

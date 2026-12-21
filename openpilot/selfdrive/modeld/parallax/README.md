@@ -1,0 +1,175 @@
+# Parallax Personal v3.10.4
+
+## Changes in v3.10.4
+
+- Side view: the head reads two 80x80 strips of the wide camera, 28 to 58 deg left and right, at its 8 history slots (now,
+  0.5, 1, 1.5, 3 s, 15, 40, 80 m back). modeld cuts the strips from the wide camera buffer and encodes them while the GPU runs
+  Big (6.4 ms p99 on one core of a comma four, measured on the rack: cut 2.1 ms, encode 4.4 ms); the head reads 50 extra cells
+  per slot (+0.4 ms). The cut maps the camera's limited-range luma to full range, as the training video decode does. Without
+  the wide camera the slots read the tokens of black strips; a frame whose encode was skipped takes the tokens of the newest
+  frame up to 0.2 s older.
+- Personal v3.10.4: the v3.10.3 recipe (all of the driver's rows, microphone input) trained together with the side view.
+
+## Changes in v3.10.3
+
+- Personal v3.10.3: microphone input. The head hears the last 1.6 s of `rawAudioData` as 16 steps of 100 ms (64 log-mel bands, mean and max) and reads them like its memory slots. Steps that overlap one of openpilot's own sounds are masked; no audio gives exactly the head without it. V4 reads audio when its weights carry audio weights.
+
+## Changes in v3.10.2
+
+- Personal v3.10.2: trained on all of the driver's rows (the rows held out for validation are now in the weights).
+
+## Changes in v3.10.1
+- Personal v3.10.1: trained with one more daylight drive.
+
+## Changes in v3.10
+
+- Training inputs match the car: the fleet rows use the driving model's plan of the current frame, and the fleet and personal rows use motion tokens and history slots made by the car's own runtime code.
+- Recovery training: the rows after the driver's takeovers are made by the car's own runtime code (motion tokens, history slots by the car's slot rule), with the label-leak fix.
+- Rows 7 to 15 s before an engagement are masked in training.
+- Runtime slot rule: history slots step back 4 frames at a time from the source frame and a frame may serve several slots; the summary memory stores frames with frame id % 4 == 2.
+- Lane changes start from 3.0 m/s (6.7 mph), the lowest speed of the lane changes in the training labels.
+
+This build uses a twice-as-wide head trained on the 20-hour fleet set (68 drivers, 142,802 kept rows, driven outputs weighted 4x), then fine-tuned for 950 steps on the personal rows at learning rate 3e-4, seed 43. Training targets the steering request implied by the measured wheel angle 250 ms later. A third output learns the curvature of that same wheel target. Below 3 m/s the car steers from this curvature output, above 5 m/s from yaw rate divided by speed, and it blends linearly between the two. The driving model receives lane-change requests from the stock helper. The fit also sees the raw blinker history and the traffic side (`driverMonitoringState.isRHD`, 0 for left-hand drive). Motion inputs use robust scaling. The normalization and occupancy moments are fit on the kept fleet rows, the Stage 3 projection on the fleet training rows. The standalone replay CLI writes diagnostic forecasts.
+
+## Active modeld test
+
+Run the focused regression in an openpilot development checkout with its normal submodules and native libraries built.
+
+```sh
+python -m pytest -q openpilot/selfdrive/modeld/parallax/tests/test_modeld.py
+```
+
+The fast test uses generated Big output rows. It exercises the actual modeld parser, message builders and action selection and checks that both controls replace the fallback only after warm-up. It requires no recorded route, network model file, physical camera or vehicle.
+
+With Chestnut, modeld drives with Parallax Personal v3.10.4 by default. It loads `models/big_driving_parallax_tinygrad.pkl` (set `PARALLAX_V3_MODEL` to use another path) in place of the stock Big graph. The compiled graph must match SHA-256 `878e30aee913f0a35290feb86d0073cb3fd31aee6df7f92b7d68837baeec82cb`, checkpoint, schema and output dimensions. An ONNX file cannot be substituted for the compiled graph. Keep the stock Big and warp artifacts available. Missing or incompatible artifacts load the stock Big model and the old action path. A valid matched camera pair, calibrated pose and measured vehicle inputs are required. Missing or discontinuous inputs cause a fresh warm-up, and the old action is used until it ends.
+
+## V4 head (switch, off by default)
+
+The V4 head does not read Big's plan or lane lines. It reads Big's vision, the history slots, its own motion and the lamps
+(heads/v4.py, context/v4.py). Turn it on with `echo -n 1 > /data/params/d/ParallaxV4` and restart openpilot; `echo -n 0` turns it
+off. modeld reads the param once at start. If the param cannot be read or V4 does not load, modeld uses the current head. A new
+weights file of the same kind (heads/parallax_v4.npz with its SHA-256 in heads/parallax_v4.json) replaces the current one without code
+changes. The V4.1.0 weights were trained on the car's own inputs (slot timing), on the driver's normal manual
+driving and on all of his takeovers whose V4 inputs match the car's (the recovery stage). At a stop the curvature output is trained
+to his wheel's curvature 250 ms later. V4 also reads the side view: the same wide camera strips and tokens as v3.10.4 at its 8
+history slots, as extra look cells. A slot frame without tokens has its side cells masked, so without the wide camera V4 runs
+without side cells. V4 also hears the microphone the same way as v3.10.4. V4.0.5 added a memory of the recent past: the
+vision grids of the 16 frames 0.4 ... 6.4 s back, read with the current grid; the car keeps exactly the frames and the PCA table that
+training used (both come from the weights). It also reads the blinker history: left / right at the recent and far history times and
+distances, and the time and distance since each lamp was last on, from the car's own blinker. The memory and the curvature output are
+trained from the fleet stage up. The V4 plan for the UI is a 6 s time plan.
+
+V4.1.0 reads no car-motion input: its motion tokens (speed, speed change, heading change, now and 0.5 / 1 / 1.5 s back) are set to
+their training mean on the car exactly as in training (ctx.motion_mask in the weights), and the head learns the car's motion from the
+camera as an extra output. It also reads the blind-spot lights with the same history as the blinker. Known cost against V4.0.7 on
+held-out drives: accel error about 0.25 vs 0.14 m/s², more go than the driver at stop lines (+0.30 m/s² on average), and a later
+turn-in (+136 vs +115 ms); launch timing is earlier (+101 vs +385 ms).
+
+V4.1.1 is V4.1.0's recipe trained on more of his takeovers: those of the newer drives (63 to 6c), cases whose car inputs were
+rebuilt, and each takeover moment once. Its inputs, outputs and settings are the same as V4.1.0's.
+
+V4.1.2 trains on the same recipe with more of his takeovers, more of them with the car's inputs, each takeover
+moment in one fold, the side strips of the takeover rows at the camera's full brightness range as the car reads them, and the blinker
+held on where his early cancel would show the car a blinker it does not have.
+
+V4.2.0 trains the side view in the fleet stage too, adds his takeovers of the drives of 2026-12-20 (69 to 72), and adds a content
+read of the image cells (read_* weights): four saliency heads score every early and side cell from the cell itself and read them at
+a low temperature, and a per-channel max takes the strongest cell of the newest two slots (forward, left strip, right strip). The
+result is added to the root before the first decode. Its other inputs, outputs and settings are V4.1.2's.
+
+V4.2.1 is V4.2.0's recipe trained again with the takeovers of the drives of the evening of 2026-12-20 (74 to 79), with gradient
+clipping in both stages (5 times the median gradient norm of the last 200 steps).
+
+V4.2.2 keeps V4.2.1's base stage and trains its personal stage again with the takeovers of the drives up to 7c of
+2026-12-20, the long highway drive 7a among them.
+
+## Quick start
+
+Use the openpilot Python environment from the repository root. The NumPy policy and its tests need no camera files. The CLI additionally imports ONNX Runtime. Reference checks used NumPy 2.4.3, ONNX 1.20.1 and ONNX Runtime 1.27.0.
+
+```sh
+python -m unittest openpilot.selfdrive.modeld.parallax.tests.test_head openpilot.selfdrive.modeld.parallax.tests.test_runner
+python -m openpilot.tools.replay.parallax_replay --help
+```
+
+This smoke check generates 36 synthetic inputs in a new directory. It exercises decoding, feature history, both heads and the local results file. Its values have no driving interpretation.
+
+```sh
+mkdir parallax-smoke
+python - <<'PY'
+from pathlib import Path
+import numpy as np
+from openpilot.selfdrive.modeld.parallax.vision.taps import WIDTH
+
+folder = Path('parallax-smoke')
+frame = np.arange(36, dtype=np.int64)
+with (folder/'state.npz').open('xb') as stream:
+  np.savez(stream, frame_id=frame, timestamp_ns=frame*50_000_000, speed=np.full(36, 8.5),
+           curvature=np.zeros(36), left=frame > 27, right=np.zeros(36, bool))
+with (folder/'rows.npy').open('xb') as stream:
+  np.save(stream, np.zeros((36, WIDTH), np.float32))
+PY
+python -m openpilot.tools.replay.parallax_replay parallax-smoke/state.npz parallax-smoke/results.npz --rows parallax-smoke/rows.npy
+```
+
+Expect six ready forecasts. Use the `ready` mask when reading results. The first 30 consecutive motion samples after reset have no prediction. These rows use NaN for numeric requests and −1 for the source frame. The simulator supplies 100 ordinary warm-up exposures, so it has predictions before takeover. An optional contiguous, earlier `prefix` advances only visual and historical context.
+
+## Packed camera replay
+
+Obtain the original Big ONNX export for checkpoint
+`f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/96459b27-133d-440c-9c50-3eb0f95bcb58/32768`.
+The original source SHA-256 must be
+`566a4f637f27abb7aed1a952f30f713ff272d2662d2ace89dd924a7fe0e8a905`.
+This base graph is external. The standard small driving model and compiled Big binaries lack the required internal tensors. The exporter checks the pinned Big checkpoint, graph checksum, and packaged projection, then adds read-only taps without changing recurrent outputs.
+
+```sh
+python -m openpilot.selfdrive.modeld.parallax.vision.export big_driving_supercombo.onnx parallax.onnx
+python -m openpilot.tools.replay.parallax_replay state.npz results.npz --images packed.npy --graph parallax.onnx --inputs inputs.npz
+```
+
+The reference export has SHA-256 `76605ef686346799471022ad69fb1cb5774ab46a82c5c3559cf09c362c6015be`.
+Use a new filename for each export and results file. Keep one continuous stream per invocation. Supply NumPy numeric arrays without object data.
+
+| File | Fields |
+| --- | --- |
+| state.npz | Equal-length vectors `frame_id`, `timestamp_ns`, `speed` in m/s, `curvature` in 1/m positive right, `left` and `right` current blinker switches. Optional Boolean `prefix`. |
+| packed.npy | N × 2 × 6 × 128 × 256 uint8, one model-ready narrow and wide YUV pair per tick, in that order. |
+| inputs.npz | `pulse` N × 8, `action` N × 2, `traffic` N × 2. Omit this file if the fields are in state.npz. |
+| rows.npy | Alternative input of N × 22,040 float32 values, one unparsed, augmented Big row per tick. |
+
+Blinker switches feed causal signal history. Big receives the actual one-frame rising-edge desire pulse from the caller, or eight zeros. A held switch does not imply a pulse. Use the observed action times and traffic convention. The reference replay used lateral and longitudinal action times [0.37651372, 0.525] s and traffic [1, 0].
+
+## Stream contract
+
+- Instantiate `CameraRunner` from `pipeline` with a `vision.replay.Replay` instance for packed images. Call `reset()` at boundaries. Duplicate, decreasing or malformed samples clear both states and raise an error. A positive frame gap or an interval outside 35–65 ms clears both before that frame. For precomputed rows, the producer must reset the recurrent network at those same boundaries.
+- `ParallaxRunner.step_output` takes frame ID, timestamp, measured speed and curvature, the two current lamp states and the augmented row. Its plan and lane metadata are current. Visual features and the transformer summary are delayed by three exposures, nominally 150 ms. The packaged weights are Personal v3.10.4, seed 43, without averaging.
+- The six outputs are mean acceleration and yaw rate in degrees/s over 0.5 s, curvature as 2 x degrees/m, then rightward displacement, speed change and heading change in degrees over 2 s. The acceleration request is the acceleration output clipped to −3.5 through +2 m/s². The longitudinal planner applies the curve-speed limiter once, the same as for the stock model. The curvature request is yaw rate in radians/s divided by speed with a 1 m/s floor above 5 m/s, the curvature output below 3 m/s (also at a standstill), and a linear blend of the two between. The stop bit comes from the existing `should_stop` helper, separate from any vehicle brake latch.
+- The head also predicts the driver's own path: x, y, speed, acceleration and heading at 0.25, 0.5, 1, 1.5, 2, 3, 4 and 6 s (`Forecast.plan`). A branch on the head's last latent predicts it. It was trained on the detached latent, so the six outputs above are the same as without it. modeld publishes it moved to Big's plan point as `modelV2.parallaxPlan`. Only the onroad UI reads that field. The UI draws it instead of Big's path and draws Big's path when the field is empty or invalid.
+- `Forecast.as_action()` returns a field mapping for an offline action builder. No automatic fallback or activation is installed. The caller owns the camera transforms, timestamps, raw signal observations and desire edge generation. Application startup, hardware compilation, compute scheduling, actuator delays and deployment safety are outside this replay. Row timings exclude Big inference. Packed timings include CPU inference and exclude image preparation.
+
+## Scope of the hardware measurement
+
+A separate isolated comma four benchmark used AGNOS 20.6. This branch targets AGNOS 20.8. It ran a compiled Big graph, a 1344 × 760 identity warp of synthetic NV12 fixtures, transfers, decoding, context, three heads and the curve limiter. The CLI above instead uses prepacked inputs and ONNX Runtime for its image mode.
+
+The compiled benchmark took 10.648 s to load and 1,237.318 ms on the first call. All 259 subsequent calls were under 50 ms. Across 160 frames after 100 warm-up ticks, median latency was 42.191 ms, p95 was 44.515 ms, p99 was 44.736 ms and the maximum was 44.825 ms. These figures exclude real camera acquisition, upstream signal processing, messaging and controls. They do not establish sustained live performance or compatibility with the target OS. No live driving service ran as part of the benchmark.
+
+## In-memory camera and controller checks
+
+The fast tests include generated model outputs and an A/B comparison of captured controller messages. They exercise the longitudinal planner, controls and the Model Y controller. The transport captures serialization in process. No interface to a physical car is opened.
+
+```sh
+python -m pytest -q openpilot/selfdrive/modeld/parallax/tests
+```
+
+For the optional camera test, use the augmented ONNX export described above and a CPU warp generated locally by the matching tinygrad checkout. Only use a trusted locally built warp file, since its format is a Python pickle. Set the environment in the shell used for this test.
+
+```sh
+export DEV=CPU:LLVM
+export PYTHONPATH="$PWD:$PWD/tinygrad_repo:$PWD/opendbc_repo:$PWD/msgq_repo"
+python tinygrad_repo/examples/openpilot/compile_warp.py --frame 1344,760,1408,768,384,1622016 --warp-to 512x256 --layout yuv420 --frames 2 --output cpu-warp.pkl --benchmark-runs 1 --retargetable
+python -m openpilot.selfdrive.modeld.parallax.tests.camera_replay parallax.onnx cpu-warp.pkl
+```
+
+The camera test generates 40 pairs of moving patterns by default. For an external test sequence, append `--images packed.npy --inputs inputs.npz`. Supply at least 40 pairs and include `speed`, `curvature`, `left`, `right`, `pulse`, `action` and `traffic` in the NPZ. This smoke check assumes a continuous 20 Hz sequence. The fixture embeds the packed pairs in full-size NV12 buffers, runs the identity warp and compares every recovered byte. The host adapter reuses ModelState input packing, recurrent queues, the production output parser and the action selection function. It substitutes CPU ONNX Runtime for the compiled AMD inference. This excludes physical camera acquisition and online calibration.
+
+The last ten frames must select V3. Any fallback after the first 30 fails the test. Expect 100 steering and 50 longitudinal messages captured in memory. The default generated pattern tests the connection between components. Evaluating driving behavior requires separate scenarios.

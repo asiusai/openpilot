@@ -54,6 +54,33 @@ def get_accel_from_plan(speeds, accels, t_idxs, action_t=DT_MDL):
     a_target = 0.0
   return a_target
 
+def get_accel_from_plan_horizon(a_now, speeds, accels, x, y, x_stds, t_idxs, action_t):
+  # distance along the path, x alone is short in curves
+  dist = x[0] + np.concatenate(([0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))))
+  ahead = t_idxs >= 2.0
+  t = t_idxs[ahead]
+  # where we get to if the current accel holds until the new one acts after action_t
+  x_hold = speeds[0] * t + accels[0] * action_t * (t - action_t / 2)
+  # slow down early enough to not pass where the plan expects to be, with its uncertainty as slack
+  a_slow = min(np.min(2 * (dist[ahead] + 1.5 * x_stds[ahead] - x_hold) / (t - action_t) ** 2), 0.0)
+  # stop accelerating first if the plan slows down later
+  return max(a_now, 0.0) * np.interp(-a_slow, [0.0, 0.3], [1.0, 0.0]) + min(a_now, a_slow)
+
+def get_lane_center_curvature(v_ego, plan_x, plan_y, lane_x, left_y, right_y, left_prob, right_prob):
+  # the model sits ~0.3 m to the inside of curves. steer the planned path 2 s ahead halfway to the lane center
+  dist = max(2.0 * v_ego, 10.0)
+  center = (np.interp(dist, lane_x, left_y) + np.interp(dist, lane_x, right_y)) / 2
+  error = center - np.interp(dist, plan_x, plan_y)
+  # only fix the cut to the inside of curves. on straights or to the outside the model moves over on purpose,
+  # e.g. around parked cars. the curve comes from the lane lines, so a swerve in the plan does not look like a curve
+  road_curvature = 2 * center / dist ** 2
+  curve = np.interp(abs(road_curvature) * v_ego ** 2, [0.5, 1.0], [0.0, 1.0])
+  inside = float(np.sign(error) == -np.sign(road_curvature))
+  error = np.clip(error, -0.5, 0.5)
+  weight = min(left_prob, right_prob) * np.interp(v_ego, [4.0, 8.0], [0.0, 1.0]) * curve * inside
+  max_curvature = 0.5 / max(v_ego, 1.0) ** 2  # at most 0.5 m/s^2 of lat accel
+  return float(np.clip(0.5 * weight * 2 * error / dist ** 2, -max_curvature, max_curvature))
+
 def curv_from_psis(psi_target, psi_rate, vego, action_t):
   vego = np.clip(vego, MIN_SPEED, np.inf)
   curv_from_psi = psi_target / (vego * action_t)

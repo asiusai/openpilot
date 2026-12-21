@@ -1,6 +1,8 @@
-"""The driving and driver monitoring models on the Hexagon DSP: tinygrad jits that the build compiles on the device (compile_dsp.py)."""
+"""The driving and driver monitoring models on the Hexagon DSP: tinygrad jits that the build compiles on the device."""
 import base64
+import concurrent.futures
 import fcntl
+import hashlib
 import os
 import pickle
 import struct
@@ -8,8 +10,8 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-
 from typing import Any, cast
+
 import numpy as np
 from tinygrad import Context, Device, Tensor
 from tinygrad.dtype import _to_np_dtype
@@ -18,12 +20,15 @@ from msgq.visionipc import VisionBuf
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.modeld.parallax.vision.taps import CHECKPOINT, WIDTH
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 DMA_BUF_SYNC = 0x40086200
 SYNC_READ, SYNC_END = 1, 4
 MODELS = Path(__file__).resolve().parent / 'models'
+PARALLAX_TAPS_PATH = MODELS / 'parallax_taps.npz'
+PARALLAX_TAPS_SHA256 = '8a5253b85dd378b8ab3e0f0aeb27a9002b8428b3f61f14b7935dccfea926fe37'
 
 
 class DSPModel:
@@ -42,7 +47,8 @@ class DSPModel:
     assert isinstance(dev, str)
     self.device = Device[dev]
     self.inputs = {k: self.host(t) for k, t in self.buffers.items()}
-    self.output = self.host(self.outputs['outputs'])
+    self.output_views = {k: self.host(t) for k, t in self.outputs.items()}
+    self.output = self.output_views['outputs']
     if 'reset' in self.jits:
       self.reset()
 
@@ -129,8 +135,45 @@ class CameraSampler:
       np.take(data[:self.size], self.addresses, out=out, mode='clip')
 
 
+def _load_parallax_taps() -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+  if not PARALLAX_TAPS_PATH.is_file():
+    return None
+  with PARALLAX_TAPS_PATH.open('rb') as f:
+    if hashlib.file_digest(f, 'sha256').hexdigest() != PARALLAX_TAPS_SHA256:
+      raise ValueError('Parallax NPU taps failed SHA-256 verification')
+  with np.load(PARALLAX_TAPS_PATH, allow_pickle=False) as z:
+    return (np.ascontiguousarray(z['W_eff'], dtype=np.float32),
+            np.ascontiguousarray(z['b_eff'], dtype=np.float32),
+            np.ascontiguousarray(z['feature_step'], dtype=np.float32))
+
+
+def unpack_early_int16(early_raw: np.ndarray) -> np.ndarray:
+  """HMX tile layout (4 site tiles, 32 chan tiles, 16 site pairs, 32 chans, 2 parity) -> (128, 1024) int16."""
+  return early_raw.reshape(4, 32, 16, 32, 2).transpose(0, 2, 4, 1, 3).reshape(128, 1024)
+
+
+def unpack_visual_int16(visual_raw: np.ndarray) -> np.ndarray:
+  """HMX tile layout (16 chan tiles, 16 site pairs, 32 chans, 2 parity) -> (32, 512) int16."""
+  return visual_raw.reshape(16, 16, 32, 2).transpose(1, 3, 0, 2).reshape(32, 512)
+
+
+def build_parallax_row(outputs: np.ndarray, early_raw: np.ndarray, visual_raw: np.ndarray, off_summary: np.ndarray,
+                       w_eff: np.ndarray, b_eff: np.ndarray, feature_step: np.ndarray,
+                       out_row: np.ndarray | None = None) -> np.ndarray:
+  """Assemble the 22,040-float Parallax row from DSP outputs."""
+  row = np.zeros(WIDTH, dtype=np.float32) if out_row is None else out_row
+  row[:2066] = outputs
+  vis = unpack_visual_int16(visual_raw).astype(np.float32) * feature_step
+  row[2066:18450] = vis.ravel()
+  early = (unpack_early_int16(early_raw).astype(np.float32) @ w_eff + b_eff).astype(np.float16).astype(np.float32)
+  row[18456:21528] = early.ravel()
+  row[21528:22040] = off_summary
+  return row
+
+
 class HexagonModelState:
-  """The big driving model on the Hexagon DSP via tinygrad."""
+  """The big driving model (Springbock + Parallax taps) on the Hexagon DSP via tinygrad."""
+  big = True
   chestnut = False
   vision_input_names = ('img', 'big_img')
 
@@ -145,6 +188,24 @@ class HexagonModelState:
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.parser = Parser()
 
+    self.parallax_runner = None
+    self.parallax_row: np.ndarray | None = None
+    self.checkpoint = ''
+    self._taps: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    self._row_buf = np.zeros(WIDTH, dtype=np.float32)
+    if {'early_raw', 'visual_raw', 'off_summary'} <= set(self.model.output_views):
+      try:
+        self._taps = _load_parallax_taps()
+        if self._taps is not None:
+          from openpilot.selfdrive.modeld.modeld import make_parallax_runner
+          self.parallax_runner = make_parallax_runner()
+          self.checkpoint = CHECKPOINT
+      except Exception:
+        cloudlog.exception('Parallax unavailable on Hexagon DSP, using stock Big outputs')
+        self._taps = None
+        self.parallax_runner = None
+
+    self._bg_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     self._prep_go = threading.Event()
     self._prep_done = threading.Event()
     self._prep_done.set()
@@ -152,6 +213,11 @@ class HexagonModelState:
     self._prep_stop = False
     self._prep_thread = threading.Thread(target=self._prep_loop, daemon=True)
     self._prep_thread.start()
+
+  def reset_parallax(self) -> None:
+    self.parallax_row = None
+    if self.parallax_runner is not None:
+      self.parallax_runner.reset()
 
   def _prep_loop(self) -> None:
     while self._prep_go.wait():
@@ -170,6 +236,7 @@ class HexagonModelState:
     self._prep_stop = True
     self._prep_go.set()
     self._prep_thread.join(timeout=2.0)
+    self._bg_executor.shutdown(wait=True)
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
@@ -186,14 +253,33 @@ class HexagonModelState:
     self._prep_done.wait()
     if self._prep_err is not None:
       raise self._prep_err
-    output = self.model.run().copy()
+
+    # Overlap CPU after_enqueue (wide side strips, audio log-mel, V4 early forecast) with the ~30 ms Hexagon DSP run.
+    # Join before build_parallax_row so only one thread enters BLAS at a time.
+    bg_future = self._bg_executor.submit(after_enqueue) if after_enqueue is not None else None
+    try:
+      output = self.model.run().copy()
+      if self._taps is not None:
+        early_raw = self.model.output_views['early_raw'].copy()
+        visual_raw = self.model.output_views['visual_raw'].copy()
+        off_summary = self.model.output_views['off_summary'].copy()
+    finally:
+      if bg_future is not None:
+        bg_future.result()
+
     self._prep_done.clear()
     self._prep_go.set()
 
-    if after_enqueue is not None:
-      after_enqueue()
     if not np.all(np.isfinite(output)):
       raise RuntimeError('model output not finite')
+
+    if self._taps is not None and self.parallax_runner is not None:
+      w_eff, b_eff, feature_step = self._taps
+      self.parallax_row = build_parallax_row(output, early_raw, visual_raw, off_summary,
+                                             w_eff, b_eff, feature_step, self._row_buf)
+    else:
+      self.parallax_row = None
+
     outputs = self.parser.parse_outputs({name: output[np.newaxis, limits] for name, limits in self.output_slices.items()})
     if os.getenv('SEND_RAW_PRED'):
       outputs['raw_pred'] = output
