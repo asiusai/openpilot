@@ -1,4 +1,5 @@
 """Byte ranges of the hosted PMTiles basemap, cached on disk."""
+import os
 import re
 import time
 from pathlib import Path
@@ -6,13 +7,17 @@ from pathlib import Path
 import requests
 
 from openpilot.common.api import Api
-from openpilot.common.hardware import PC
+from openpilot.common.hardware import ASIUS_HARDWARE, PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.selfdrive.navigation.pmtiles import HEADER_LENGTH
 
 CACHE_LIMIT = 64 * 1024 * 1024
 MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
+PROTOMAPS_BUILDS_URL = 'https://build-metadata.protomaps.dev/builds.json'
+PROTOMAPS_BASE_URL = 'https://build.protomaps.com/'
+PROTOMAPS_FALLBACK_URL = 'https://build.protomaps.com/20261221.pmtiles'
+PROTOMAPS_TTL_S = 86400
 
 
 class RemoteTiles:
@@ -20,7 +25,7 @@ class RemoteTiles:
     self.cache = Path(Paths.comma_home() if PC else '/data') / 'navigation' / 'tiles'
     self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     self.session = requests.Session()
-    self.api = Api(Params().get('DongleId'))
+    self.api = None if (ASIUS_HARDWARE or os.getenv('MAPSD_PMTILES_URL')) else Api(Params().get('DongleId'))
     self.url = ''
     self.expires = 0
     self.etag = None
@@ -37,13 +42,29 @@ class RemoteTiles:
       self.close()
       raise
 
+  def _resolve_url(self) -> tuple[str, float]:
+    direct = os.getenv('MAPSD_PMTILES_URL')
+    if direct:
+      return direct, time.time() + PROTOMAPS_TTL_S  # noqa: TID251
+    if ASIUS_HARDWARE:
+      try:
+        r = self.session.get(PROTOMAPS_BUILDS_URL, timeout=10)
+        r.raise_for_status()
+        builds = r.json()
+        key = builds[-1]['key']
+        return f'{PROTOMAPS_BASE_URL}{key}', time.time() + PROTOMAPS_TTL_S  # noqa: TID251
+      except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+        return PROTOMAPS_FALLBACK_URL, time.time() + PROTOMAPS_TTL_S  # noqa: TID251
+    assert self.api is not None
+    response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
+    response.raise_for_status()
+    metadata = response.json()
+    return metadata['url'], metadata['expires']
+
   def _fetch(self, offset: int, length: int) -> bytes:
     try:
       if time.time() >= self.expires - 60:  # noqa: TID251 - SAS expiry is a Unix timestamp
-        response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
-        response.raise_for_status()
-        metadata = response.json()
-        self.url, self.expires = metadata['url'], metadata['expires']
+        self.url, self.expires = self._resolve_url()
       headers = {'Range': f'bytes={offset}-{offset + length - 1}', 'Accept-Encoding': 'identity'}
       if self.etag is not None:
         headers['If-Match'] = self.etag

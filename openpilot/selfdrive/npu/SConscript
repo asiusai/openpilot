@@ -14,7 +14,7 @@ deps = ['#' + x for p in ('tinygrad_repo/tinygrad/**', 'tinygrad_repo/extra/hexa
         if '__pycache__' not in x and os.path.isfile(os.path.join(root, x))]
 taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
 
-for kind in ('monitoring', 'big'):
+for kind in ('monitoring', 'kmodel'):
   src = File(f'models/{kind}.safetensors').abspath
   dst = File(f'models/{kind}_tinygrad.pkl').abspath
   # compiles and captures the jits on the DSP, as modeld/SConscript does for the ONNX models on the GPU

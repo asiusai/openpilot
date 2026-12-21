@@ -130,28 +130,36 @@ class CameraSampler:
 
 
 class HexagonModelState:
-  """The big driving model on the Hexagon DSP via tinygrad."""
+  """The k-model driving model on the Hexagon DSP via tinygrad."""
   chestnut = False
   vision_input_names = ('img', 'big_img')
 
   def __init__(self, cam_w: int, cam_h: int):
-    self.model = DSPModel('big')
-    cloudlog.info('driving model on the NPU: big (tinygrad DSP)')
+    self.model = DSPModel('kmodel')
+    cloudlog.info('driving model on the NPU: kmodel (tinygrad DSP)')
     w, h = MEDMODEL_INPUT_SIZE
     self.pixels = self.model.inputs['pixels'].reshape(len(self.vision_input_names), 6, h // 2, w // 2)
     self.controls = self.model.inputs['controls']
     self.output_slices = self.model.output_slices
+    self.input_shapes = {name: (shape, np.dtype(dtype)) for name, (shape, dtype, _) in self.model.jits['input_specs'].items()}
+    self.model_metadata = dict(self.model.jits['metadata']['metadata'])
+    self.has_map = 'nav_map' in self.model.inputs
+    self.has_navigation = 'navigation' in self.model.inputs
+    self.nav_distance_mode = str(self.model_metadata.get('nav_distance_mode', 'linear'))
+    self.nav_include_destination = str(self.model_metadata.get('nav_include_destination', '0')) == '1'
     self.samplers = [CameraSampler(cam_w, cam_h) for _ in self.vision_input_names]
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.parser = Parser()
 
+    self._has_prep = 'prepare_next' in self.model.jits
     self._prep_go = threading.Event()
     self._prep_done = threading.Event()
     self._prep_done.set()
     self._prep_err: BaseException | None = None
     self._prep_stop = False
-    self._prep_thread = threading.Thread(target=self._prep_loop, daemon=True)
-    self._prep_thread.start()
+    self._prep_thread = threading.Thread(target=self._prep_loop, daemon=True) if self._has_prep else None
+    if self._prep_thread is not None:
+      self._prep_thread.start()
 
   def _prep_loop(self) -> None:
     while self._prep_go.wait():
@@ -166,6 +174,8 @@ class HexagonModelState:
         self._prep_done.set()
 
   def close(self) -> None:
+    if self._prep_thread is None:
+      return
     self._prep_done.wait(timeout=2.0)
     self._prep_stop = True
     self._prep_go.set()
@@ -182,13 +192,27 @@ class HexagonModelState:
     self.controls[:8] = desire
     self.controls[8:10] = inputs['traffic_convention']
     self.controls[10:12] = inputs['action_t']
+    if self.has_map:
+      nav_map = inputs.get('nav_map')
+      if nav_map is not None:
+        self.model.inputs['nav_map'][:] = nav_map.reshape(-1)
+      else:
+        self.model.inputs['nav_map'].fill(0.0)
+    if self.has_navigation:
+      navigation = inputs.get('navigation')
+      if navigation is not None:
+        self.model.inputs['navigation'][:] = navigation.reshape(-1)
+      else:
+        self.model.inputs['navigation'].fill(0.0)
 
-    self._prep_done.wait()
-    if self._prep_err is not None:
-      raise self._prep_err
+    if self._has_prep:
+      self._prep_done.wait()
+      if self._prep_err is not None:
+        raise self._prep_err
     output = self.model.run().copy()
-    self._prep_done.clear()
-    self._prep_go.set()
+    if self._has_prep:
+      self._prep_done.clear()
+      self._prep_go.set()
 
     if after_enqueue is not None:
       after_enqueue()
