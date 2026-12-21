@@ -161,6 +161,8 @@ bool VenusEncoder::initialize() {
   const EncoderSettings settings = encoder_info.get_settings(in_width);
   hevc =
       settings.encode_type == cereal::EncodeIndex::Type::FULL_H_E_V_C;
+  constant_bitrate = settings.constant_bitrate;
+  current_bitrate = settings.bitrate;
 
   struct v4l2_format input_format = {};
   input_format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -233,6 +235,8 @@ bool VenusEncoder::initialize() {
                 V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE, false);
     set_control(V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_3_2,
                 false);
+    set_control(V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE,
+                V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED, false);
     if (!set_control(V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, 1))
       return false;
   }
@@ -346,6 +350,49 @@ void VenusEncoder::encoder_open() {
   ++segment_num;
   dequeue_thread = std::thread(&VenusEncoder::dequeue_handler, this);
   is_open = true;
+}
+
+void VenusEncoder::set_bitrate(int bitrate) {
+  if (!valid || !is_open || fd < 0)
+    return;
+  // Runtime bitrate updates in Venus VBR mode can trigger firmware Err_Fatal
+  // because the driver never updates HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE.
+  if (!constant_bitrate)
+    return;
+  if (bitrate <= 0) {
+    LOGE("invalid Venus encoder bitrate %d", bitrate);
+    return;
+  }
+  // Venus driver accepts [32000, 160000000] in steps of 100 bps.
+  bitrate = std::clamp(bitrate, 32'000, 160'000'000);
+  bitrate -= bitrate % 100;
+  if (bitrate == current_bitrate)
+    return;
+
+  struct v4l2_control control = {
+      .id = V4L2_CID_MPEG_VIDEO_BITRATE,
+      .value = bitrate,
+  };
+  if (HANDLE_EINTR(ioctl(fd, VIDIOC_S_CTRL, &control)) < 0) {
+    LOGE("Venus encoder %s set_bitrate(%d) failed: %d (%s)",
+         encoder_info.publish_name, bitrate, errno, strerror(errno));
+    return;
+  }
+  current_bitrate = bitrate;
+}
+
+void VenusEncoder::request_keyframe() {
+  if (!valid || !is_open || fd < 0)
+    return;
+
+  struct v4l2_control control = {
+      .id = V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
+      .value = 0,
+  };
+  if (HANDLE_EINTR(ioctl(fd, VIDIOC_S_CTRL, &control)) < 0) {
+    LOGE("Venus encoder %s request_keyframe failed: %d (%s)",
+         encoder_info.publish_name, errno, strerror(errno));
+  }
 }
 
 bool VenusEncoder::copy_input(VisionBuf *source, VisionBuf &destination) const {

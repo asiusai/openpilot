@@ -70,8 +70,17 @@ struct EncoderSettings {
   }
 
   static EncoderSettings StreamEncoderSettings() {
-    int _stream_bitrate = getenv("STREAM_BITRATE") ? atoi(getenv("STREAM_BITRATE")) : 5'000'000;
-    return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = _stream_bitrate , .gop_size = 5};
+    const bool v0 = Hardware::get_device_type() == cereal::InitData::DeviceType::V0;
+    const int default_bitrate = v0 ? 1'500'000 : 5'000'000;
+    const char *env = getenv("STREAM_BITRATE");
+    int parsed = env ? atoi(env) : 0;
+    int _stream_bitrate = parsed > 0 ? parsed : default_bitrate;
+    return EncoderSettings{
+      .encode_type = cereal::EncodeIndex::Type::QCAMERA_H264,
+      .bitrate = _stream_bitrate,
+      .gop_size = v0 ? 20 : 5,
+      .constant_bitrate = v0,
+    };
   }
 };
 

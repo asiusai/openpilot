@@ -46,6 +46,7 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
     self.timing_sei_enabled = False
     self.params = Params()
     self._seen_keyframe = False
+    self._last_keyframe_request = 0.0
     self.video_enabled = video_enabled
 
   def stop(self) -> None:
@@ -64,7 +65,11 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
     if not enabled:
       self._seen_keyframe = False
 
-  def request_keyframe(self) -> None:
+  def request_keyframe(self, force: bool = False) -> None:
+    now = time.monotonic()
+    if not force and now - self._last_keyframe_request < 0.25:
+      return
+    self._last_keyframe_request = now
     self.params.put("LivestreamRequestKeyframe", True, block=False)
 
   def _build_frame_data(self, msg) -> bytes:
@@ -93,10 +98,10 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
       if msg is not None:
         if not self._seen_keyframe:
           if not (getattr(msg, msg.which()).idx.flags & V4L2_BUF_FLAG_KEYFRAME):
+            self.request_keyframe()
             await asyncio.sleep(0.005)
             continue
           self._seen_keyframe = True
-          self.params.put("LivestreamRequestKeyframe", False, block=False)
         break
       await asyncio.sleep(0.005)
 

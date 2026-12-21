@@ -19,7 +19,6 @@ from openpilot.system.webrtc.device.messaging import CerealIncomingMessageProxy,
 from openpilot.system.webrtc.helpers import StreamRequestBody
 from openpilot.system.webrtc.schema import generate_field
 from openpilot.common.params import Params
-from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.cereal import messaging, log
 
@@ -73,9 +72,7 @@ class StreamSession:
       builder.add_video_stream(camera, track)
     self.stream = builder.stream()
     self.bitrate_controller = None
-    # Dragon's Venus firmware can abort when the bitrate changes during encoding.
-    # Keep the bitrate set at encoder startup. Other devices retain adaptation.
-    if body.cameras and not ASIUS_HARDWARE:
+    if body.cameras:
       self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
 
     # start proxies
@@ -147,7 +144,7 @@ class StreamSession:
               camera = payload["data"]["camera"]
               if camera in self.video_tracks[0].camera_to_sock_mapping:
                 self.video_tracks[0].switch_camera(camera)
-                self.video_tracks[0].request_keyframe()
+                self.video_tracks[0].request_keyframe(force=True)
           case "livestreamSettings":
             if self.bitrate_controller is not None:
               self.bitrate_controller.set_quality(payload["data"]["quality"])
@@ -160,8 +157,8 @@ class StreamSession:
               self.outgoing_bridge.enable(video_enabled)
             if self.bitrate_controller is not None:
               self.bitrate_controller.enable(video_enabled)
-            if not video_enabled and self.video_tracks:
-              self.params.put("LivestreamRequestKeyframe", True)
+            if video_enabled and self.video_tracks:
+              self.video_tracks[0].request_keyframe(force=True)
           case "clockSync":
             pong = json.dumps({"type": "clockSync", "data": {
               "action": "pong", "browserSendTime": payload["data"]["browserSendTime"], "deviceTime": time.time() * 1000, # noqa: TID251
@@ -193,13 +190,12 @@ class StreamSession:
 
   async def run(self):
     try:
-      if self.video_enabled and self.video_tracks:
-        self.params.put("LivestreamRequestKeyframe", True)
-
       # avoid datachannel race by adding messange_handler immediately
       self.stream.set_message_handler(self.message_handler)
 
       await asyncio.wait_for(self.stream.wait_for_connection(), timeout=15)
+      if self.video_enabled and self.video_tracks:
+        self.video_tracks[0].request_keyframe(force=True)
       if self.stream.has_messaging_channel():
         if self.incoming_bridge is not None:
           await self.shared_pub_master.add_services_if_needed(self.incoming_bridge_services)
