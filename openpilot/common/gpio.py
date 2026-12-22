@@ -5,7 +5,7 @@ import ctypes
 from functools import cache
 
 # the SoC's GPIO controller. its chip number and sysfs base depend on the kernel
-TLMM = "/sys/bus/platform/devices/3400000.pinctrl"
+TLMM = "/sys/bus/platform/devices/f100000.pinctrl" if os.path.exists("/ASIUS") else "/sys/bus/platform/devices/3400000.pinctrl"
 
 @cache
 def tlmm_base() -> int:
