@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import secrets
 import time
 from contextlib import contextmanager
@@ -311,3 +312,34 @@ def previewNavigation(latitude, longitude, name, address):
     "from": f'{origin[0]:.6f},{origin[1]:.6f}', "to": f'{place["longitude"]:.6f},{place["latitude"]:.6f}', "alternatives": "true", "language": language,
   })
   return store.save(place, origin, result.get("routes", []))
+
+
+PROTOMAPS_BUILDS_URL = "https://build-metadata.protomaps.dev/builds.json"
+PROTOMAPS_BASE_URL = "https://build.protomaps.com/"
+PROTOMAPS_TTL_S = 86400
+
+
+def resolve_pmtiles_url(session, cache_dir: Path) -> tuple[str, float]:
+  """Resolve the public Protomaps PMTiles archive URL for mapsd on Asius hardware."""
+  direct = os.getenv("MAPSD_PMTILES_URL")
+  if direct:
+    return direct, time.time() + PROTOMAPS_TTL_S  # noqa: TID251
+  saved = cache_dir.parent / "pmtiles-url"
+  try:
+    response = session.get(PROTOMAPS_BUILDS_URL, timeout=10)
+    response.raise_for_status()
+    builds = response.json()
+    key = builds[-1]["key"] if isinstance(builds, list) and builds else None
+    if not isinstance(key, str) or not key.endswith(".pmtiles") or "/" in key:
+      raise ValueError("Invalid Protomaps build key")
+    url = f"{PROTOMAPS_BASE_URL}{key}"
+    write_bytes(saved, url.encode())
+    return url, time.time() + PROTOMAPS_TTL_S  # noqa: TID251
+  except Exception:
+    try:
+      url = saved.read_text().strip()
+      if url.startswith(PROTOMAPS_BASE_URL):
+        return url, time.time() + PROTOMAPS_TTL_S  # noqa: TID251
+    except OSError:
+      pass
+    raise ValueError("Unable to resolve Protomaps archive") from None

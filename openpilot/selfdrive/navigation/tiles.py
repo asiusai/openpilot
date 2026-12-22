@@ -1,4 +1,5 @@
 """Byte ranges of the hosted PMTiles basemap, cached on disk."""
+import os
 import re
 import time
 from pathlib import Path
@@ -6,10 +7,11 @@ from pathlib import Path
 import requests
 
 from openpilot.common.api import Api
-from openpilot.common.hardware import PC
+from openpilot.common.hardware import ASIUS_HARDWARE, PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.selfdrive.navigation.pmtiles import HEADER_LENGTH
+from openpilot.system.asius.navigation import resolve_pmtiles_url
 
 CACHE_LIMIT = 64 * 1024 * 1024
 MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
@@ -20,7 +22,8 @@ class RemoteTiles:
     self.cache = Path(Paths.comma_home() if PC else '/data') / 'navigation' / 'tiles'
     self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     self.session = requests.Session()
-    self.api = Api(Params().get('DongleId'))
+    self._use_protomaps = (ASIUS_HARDWARE and not PC) or bool(os.getenv('MAPSD_PMTILES_URL'))
+    self.api = None if self._use_protomaps else Api(Params().get('DongleId'))
     self.url = ''
     self.expires = 0
     self.etag = None
@@ -40,10 +43,14 @@ class RemoteTiles:
   def _fetch(self, offset: int, length: int) -> bytes:
     try:
       if time.time() >= self.expires - 60:  # noqa: TID251 - SAS expiry is a Unix timestamp
-        response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
-        response.raise_for_status()
-        metadata = response.json()
-        self.url, self.expires = metadata['url'], metadata['expires']
+        if self._use_protomaps:
+          self.url, self.expires = resolve_pmtiles_url(self.session, self.cache)
+        else:
+          assert self.api is not None
+          response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
+          response.raise_for_status()
+          metadata = response.json()
+          self.url, self.expires = metadata['url'], metadata['expires']
       headers = {'Range': f'bytes={offset}-{offset + length - 1}', 'Accept-Encoding': 'identity'}
       if self.etag is not None:
         headers['If-Match'] = self.etag
