@@ -121,8 +121,8 @@ def setup_git_options(cwd: str) -> None:
     run(["git", "config", option, value], cwd)
 
 
-# openpilot runs as the VamOS user stack. VamOS mounts and removes the staging overlay for it
-# (VamOS docs/runtime.md, "Stack helpers"). Every staging path belongs to the stack user.
+# VamOS mounts and removes the staging overlay via vamos-stack-overlay (VamOS docs/runtime.md).
+# Every staging path belongs to vamos.
 STACK_OVERLAY = ["sudo", "-n", "/usr/bin/vamos-stack-overlay"]
 
 
