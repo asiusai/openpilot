@@ -281,7 +281,7 @@ bool VenusEncoder::initialize() {
   input_buffers.resize(input_request.count);
   for (unsigned int i = 0; i < input_buffers.size(); ++i) {
     input_buffers[i].allocate(input_size);
-    if (input_buffers[i].handle != -1) {
+    if (input_buffers[i].fd < 0) {
       LOGE("failed to allocate Venus DMA input buffer %u", i);
       return false;
     }
