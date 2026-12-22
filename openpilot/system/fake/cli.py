@@ -61,7 +61,7 @@ def _pairing_active() -> bool | None:
 
 
 def _openpilot_user() -> str:
-  return "stack"
+  return "vamos"
 
 
 def _run_button(action: str) -> int:
