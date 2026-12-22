@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # VamOS starts this file as /data/launch.sh (service stack) after it installs this repository to /data/openpilot.
-# It runs as the VamOS user stack: no general sudo (VamOS docs/runtime.md).
+# It runs as the VamOS owner user (vamos) inside service stack (VamOS docs/runtime.md).
 set -e
 cd /data/openpilot
 
