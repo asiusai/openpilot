@@ -1,4 +1,4 @@
-"""The driving and driver monitoring models on the Hexagon DSP: tinygrad jits that the build compiles on the device (compile_dsp.py)."""
+"""The driving and driver monitoring models on the Hexagon DSP: pre-compiled big model in LFS, monitoring compiled at build time (compile_dsp.py)."""
 import base64
 import fcntl
 import os
@@ -32,11 +32,17 @@ def model_path(name: str) -> Path:
 
 def load_model(name: str) -> dict[str, Any]:
   file = model_path(name)
-  if not file.is_file():
-    raise FileNotFoundError(f'{file} missing; run scons to compile NPU models')
+  if not file.is_file() or file.stat().st_size <= 1024:
+    hint = 'run ./tools/lfs.sh pull' if name == 'big' else 'run scons to compile NPU models'
+    raise FileNotFoundError(f'{file} missing or LFS pointer; {hint}')
   with Context(DEV='DSP'):
-    from tinygrad_repo.examples.openpilot.helpers import load_artifact
-    return load_artifact(str(file))
+    from tinygrad_repo.examples.openpilot.helpers import load_artifact, retarget
+    artifact = load_artifact(str(file))
+    if name == 'big':
+      for key in ('run', 'reset', 'prepare_next'):
+        if key in artifact:
+          retarget(artifact[key])
+    return artifact
 
 
 class DSPModel:
