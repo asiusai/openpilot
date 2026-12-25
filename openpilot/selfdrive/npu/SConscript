@@ -16,8 +16,8 @@ taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
 
 for kind in ('monitoring', 'big'):
   src = File(f'models/{kind}.safetensors').abspath
-  dst = File(f'models/{kind}_tinygrad.pkl').abspath
+  dst = File(f'models/{kind}_tinygrad.safetensors').abspath
   # compiles and captures the jits on the DSP, as modeld/SConscript does for the ONNX models on the GPU
-  cmd = f'{taskset}"{sys.executable}" -m examples.openpilot.compile_dsp {kind} "{src}" "{dst}"'
+  cmd = f'{taskset}"{sys.executable}" -m examples.openpilot.compile_dsp {kind} "{src}" "{dst}" --benchmark-runs 1'
   target = lenv.Command(dst, deps + [src, Value(cmd)], Action(cmd, '  [DSP] $TARGET'))
   lenv.NoCache(target)

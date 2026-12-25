@@ -12,7 +12,6 @@ from openpilot.cereal.messaging import PubMaster, SubMaster
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from openpilot.common.swaglog import cloudlog
-from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.transformations.model import dmonitoringmodel_intrinsics
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
@@ -65,13 +64,6 @@ class ModelState:
 
     t2 = time.perf_counter()
     return output, t2 - t1
-
-def load_model(cam_w: int, cam_h: int):
-  if ASIUS_HARDWARE:
-    from openpilot.selfdrive.modeld.hexagon_model import HexagonMonitoringState
-    return HexagonMonitoringState(cam_w, cam_h)
-  return ModelState(cam_w, cam_h)
-
 
 def slice_outputs(model_outputs, output_slices):
   return  {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
@@ -126,13 +118,13 @@ def main():
   assert cam_w is not None and cam_h is not None
   cloudlog.warning(f"connected with buffer size: {vipc_client.buffer_len}")
 
-  model = load_model(cam_w, cam_h)
+  model = ModelState(cam_w, cam_h)
   cloudlog.warning("models loaded, dmonitoringmodeld starting")
 
   sm = SubMaster(["extrinsicsCalibration"])
   pm = PubMaster(["driverStateV2"])
 
-  calib = np.zeros(3, dtype=np.float32)
+  calib = np.zeros(model.numpy_inputs['calib'].size, dtype=np.float32)
   model_transform = None
 
   while True:

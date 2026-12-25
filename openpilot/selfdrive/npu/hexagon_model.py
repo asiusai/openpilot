@@ -23,18 +23,26 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 DMA_BUF_SYNC = 0x40086200
 SYNC_READ, SYNC_END = 1, 4
-MODELS = Path(__file__).resolve().parent / 'models'
+MODELS_DIR = Path(__file__).resolve().parent / 'models'
+
+
+def model_path(name: str) -> Path:
+  return MODELS_DIR / f'{name}_tinygrad.safetensors'
+
+
+def load_model(name: str) -> dict[str, Any]:
+  file = model_path(name)
+  if not file.is_file():
+    raise FileNotFoundError(f'{file} missing; run scons to compile NPU models')
+  with Context(DEV='DSP'):
+    from tinygrad_repo.examples.openpilot.helpers import load_artifact
+    return load_artifact(str(file))
 
 
 class DSPModel:
   """The jits of a compiled model, its input and output buffers, and host views of them"""
   def __init__(self, name: str):
-    file = MODELS / f'{name}_tinygrad.pkl'
-    if not file.is_file():
-      raise FileNotFoundError(f'{file} missing; run scons to compile NPU models')
-    with Context(DEV='DSP'):
-      from tinygrad_repo.examples.openpilot.helpers import load_pickle
-      self.jits = load_pickle(str(file), out_of_band=True)
+    self.jits = load_model(name)
     self.output_slices = pickle.loads(base64.b64decode(self.jits['metadata']['metadata']['output_slices']))
     self.buffers = {k: Tensor(np.zeros(shape, dtype), device=device).realize() for k, (shape, dtype, device) in self.jits['input_specs'].items()}
     self.outputs = {k: Tensor(np.zeros(shape, dtype), device=device).realize() for k, (shape, dtype, device) in self.jits['output_specs'].items()}
