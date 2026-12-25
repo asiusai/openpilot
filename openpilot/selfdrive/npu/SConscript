@@ -14,10 +14,10 @@ deps = ['#' + x for p in ('tinygrad_repo/tinygrad/**', 'tinygrad_repo/extra/hexa
         if '__pycache__' not in x and os.path.isfile(os.path.join(root, x))]
 taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
 
-for kind in ('monitoring', 'big'):
-  src = File(f'models/{kind}.safetensors').abspath
-  dst = File(f'models/{kind}_tinygrad.safetensors').abspath
-  # compiles and captures the jits on the DSP, as modeld/SConscript does for the ONNX models on the GPU
-  cmd = f'{taskset}"{sys.executable}" -m examples.openpilot.compile_dsp {kind} "{src}" "{dst}" --benchmark-runs 1'
-  target = lenv.Command(dst, deps + [src, Value(cmd)], Action(cmd, '  [DSP] $TARGET'))
-  lenv.NoCache(target)
+# big_tinygrad.safetensors is pre-compiled in LFS (like upstream's big_driving_tinygrad.safetensors).
+# monitoring is compiled on the device at build time, which also warms dsp_runtime.so in the tinygrad cache.
+src = File('models/monitoring.safetensors').abspath
+dst = File('models/monitoring_tinygrad.safetensors').abspath
+cmd = f'{taskset}"{sys.executable}" -m examples.openpilot.compile_dsp monitoring "{src}" "{dst}" --benchmark-runs 1'
+target = lenv.Command(dst, deps + [src, Value(cmd)], Action(cmd, '  [DSP] $TARGET'))
+lenv.NoCache(target)
