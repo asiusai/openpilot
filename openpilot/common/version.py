@@ -32,7 +32,7 @@ def get_release_notes(path: str = BASEDIR) -> str:
 
 @cache
 def is_prebuilt(path: str = BASEDIR) -> bool:
-  return os.path.exists(os.path.join(path, 'prebuilt'))
+  return False  # Asius: no marker skips the build and dirty-source checks
 
 
 @cache

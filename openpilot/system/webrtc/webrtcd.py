@@ -52,18 +52,28 @@ class StreamSession:
     self.params = Params()
     self.is_body = "testJoystick" in body.bridge_services_in
 
-    builder = WebRTCAnswerBuilder(body.sdp, bind_address=_default_route_ip())
+    builder = WebRTCAnswerBuilder(body.sdp, bind_address=body.local_address or _default_route_ip(),
+                                  local_only=body.local_address is not None)
 
     # create video tracks and add to sdp
     from openpilot.system.webrtc.device.video import LiveStreamVideoStreamTrack
     self.video_enabled = body.enabled
+    self.session_timeout = None if body.in_car or "can" in body.bridge_services_out else SESSION_TIMEOUT_SECONDS
+    self.in_car_state = None
+    self.in_car_request_id = 0
+    self.in_car_request_at = 0.0
+    if body.in_car:
+      from openpilot.system.webrtc.in_car import InCarTelemetry
+      self.in_car_state = InCarTelemetry()
     self.video_tracks = []
     for camera in body.cameras:
       track = LiveStreamVideoStreamTrack(camera, self.video_enabled)
       self.video_tracks.append(track)
       builder.add_video_stream(camera, track)
     self.stream = builder.stream()
-    self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
+    self.bitrate_controller = None
+    if body.cameras:
+      self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
 
     # start proxies
     self.raw = body.raw
@@ -102,6 +112,9 @@ class StreamSession:
   async def get_answer(self):
     return await self.stream.start()
 
+  def send_event(self, message: str):
+    self.stream.get_messaging_channel().send(message)
+
   def message_handler(self, message: bytes | str):
     try:
       if self.raw and isinstance(message, bytes):
@@ -110,15 +123,28 @@ class StreamSession:
           self.shared_pub_master.send(service, message)
         return
 
-      payload = json.loads(message) if isinstance(message, (bytes, str)) else None
+      payload = json.loads(message)
       if isinstance(payload, dict):
         msg_type = payload.get("type")
 
         match msg_type:
+          case "canAck":
+            if self.outgoing_bridge is not None:
+              self.outgoing_bridge.acknowledge_can(payload.get("sequence"))
+          case "inCarState":
+            identifier = payload.get("id")
+            if (self.in_car_state is not None and type(identifier) is int and self.in_car_request_id < identifier < 2**32
+                and time.monotonic() - self.in_car_request_at >= 0.05):
+              self.in_car_request_id = identifier
+              self.in_car_request_at = time.monotonic()
+              self.send_event(json.dumps({"type": "inCarState", "id": identifier, "state": self.in_car_state.snapshot()}))
           case "livestreamCameraSwitch":
             # only needed for 1 track stream
             if len(self.video_tracks) == 1:
-              self.video_tracks[0].switch_camera(payload["data"]["camera"])
+              camera = payload["data"]["camera"]
+              if camera in self.video_tracks[0].camera_to_sock_mapping:
+                self.video_tracks[0].switch_camera(camera)
+                self.video_tracks[0].request_keyframe(force=True)
           case "livestreamSettings":
             if self.bitrate_controller is not None:
               self.bitrate_controller.set_quality(payload["data"]["quality"])
@@ -131,13 +157,13 @@ class StreamSession:
               self.outgoing_bridge.enable(video_enabled)
             if self.bitrate_controller is not None:
               self.bitrate_controller.enable(video_enabled)
-            if not video_enabled:
-              self.params.put("LivestreamRequestKeyframe", True)
+            if video_enabled and self.video_tracks:
+              self.video_tracks[0].request_keyframe(force=True)
           case "clockSync":
             pong = json.dumps({"type": "clockSync", "data": {
               "action": "pong", "browserSendTime": payload["data"]["browserSendTime"], "deviceTime": time.time() * 1000, # noqa: TID251
             }})
-            self.stream.get_messaging_channel().send(pong)
+            self.send_event(pong)
           case "enableTimingSei":
             for track in self.video_tracks:
               track.timing_sei_enabled = bool(payload["data"]["enabled"])
@@ -151,11 +177,11 @@ class StreamSession:
 
   async def run_normal_session(self):
     try:
-      await asyncio.wait_for(self.stream.wait_for_disconnection(), timeout=SESSION_TIMEOUT_SECONDS)
+      await asyncio.wait_for(self.stream.wait_for_disconnection(), timeout=self.session_timeout)
     except TimeoutError:
-      self.logger.warning("Stream session (%s) timed out after %d s", self.identifier, SESSION_TIMEOUT_SECONDS)
+      self.logger.warning("Stream session (%s) timed out after %d s", self.identifier, self.session_timeout)
       try:
-        self.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "Session timed out"}))
+        self.send_event(json.dumps({"type": "disconnect", "data": "Session timed out"}))
       except Exception:
         pass
 
@@ -164,13 +190,12 @@ class StreamSession:
 
   async def run(self):
     try:
-      if self.video_enabled:
-        self.params.put("LivestreamRequestKeyframe", True)
-
       # avoid datachannel race by adding messange_handler immediately
       self.stream.set_message_handler(self.message_handler)
 
       await asyncio.wait_for(self.stream.wait_for_connection(), timeout=15)
+      if self.video_enabled and self.video_tracks:
+        self.video_tracks[0].request_keyframe(force=True)
       if self.stream.has_messaging_channel():
         if self.incoming_bridge is not None:
           await self.shared_pub_master.add_services_if_needed(self.incoming_bridge_services)
@@ -201,11 +226,13 @@ class StreamSession:
       if self._cleanup_done:
         return
       self._cleanup_done = True
-      self.params.put("LivestreamRequestKeyframe", False)
+      if self.video_tracks:
+        self.params.put("LivestreamRequestKeyframe", False)
       for task in self.background_tasks:
         task.cancel()
       await asyncio.gather(*self.background_tasks, return_exceptions=True)
       self.background_tasks.clear()
+      self.in_car_state = None
       for track in self.video_tracks:
         track.stop()
       self.video_tracks.clear()
@@ -255,13 +282,14 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
     for sid, s in list(stream_dict.items()):
       if s.run_task and not s.run_task.done():
         try:
-          ch = s.stream.get_messaging_channel()
-          ch.send(json.dumps({"type": "disconnect", "data": "Another device has connected, closing this session."}))
+          s.send_event(json.dumps({"type": "disconnect", "data": "Another device has connected, closing this session."}))
         except Exception:
           pass
       await s.stop()
       stream_dict.pop(sid, None)
 
+    Params().put_bool("IsLiveStreaming", bool(body.cameras))
+    schedule_teardown(state)
     session = StreamSession(body)
     stream_dict[session.identifier] = session
     try:
@@ -275,6 +303,7 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
     except TimeoutError:
       await session.stop()
       stream_dict.pop(session.identifier, None)
+      schedule_teardown(state)
       logging.getLogger("webrtcd").exception("Timed out creating stream answer")
       with cloudlog.ctx(session_id=session.identifier):
         cloudlog.warning("webrtcd.session.answer_timeout")
@@ -282,6 +311,7 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
     except Exception:
       await session.stop()
       stream_dict.pop(session.identifier, None)
+      schedule_teardown(state)
       logging.getLogger("webrtcd").exception("Failed to create stream answer")
       with cloudlog.ctx(session_id=session.identifier):
         cloudlog.exception("webrtcd.session.answer_exception")
@@ -309,8 +339,7 @@ async def handle_get_schema(state: ServerState, services_param: str) -> tuple[in
 async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, bytes, str]:
   for session in list(state.streams.values()):
     try:
-      ch = session.stream.get_messaging_channel()
-      ch.send(json.dumps(payload))
+      session.send_event(json.dumps(payload))
     except Exception:
       continue
 
@@ -320,8 +349,7 @@ async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, byt
 async def on_shutdown(state: ServerState):
   for session in list(state.streams.values()):
     try:
-      ch = session.stream.get_messaging_channel()
-      ch.send(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
+      session.send_event(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
     except Exception:
       pass
     await session.stop()
@@ -440,6 +468,7 @@ def webrtcd_thread(host: str, port: int):
   loop = asyncio.new_event_loop()
   asyncio.set_event_loop(loop)
   state = ServerState()
+  Params().put_bool("IsLiveStreaming", False)
   # athenad asks for a stream right after we're up, but the request can die with its athena session
   loop.call_soon(schedule_teardown, state, 30.0)
 

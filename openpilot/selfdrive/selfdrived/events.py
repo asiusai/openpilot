@@ -461,6 +461,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   EventName.invalidLkasSetting: {
     ET.PERMANENT: invalid_lkas_setting_alert,
+    ET.SOFT_DISABLE: invalid_lkas_setting_alert,  # Tesla: stock Autopilot engaged while openpilot drives
     ET.NO_ENTRY: NoEntryAlert("Invalid LKAS setting"),
   },
 
@@ -631,6 +632,15 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "",
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
+  },
+
+  # Asius v0 has no screen: a chime tells the driver that the lane change started
+  EventName.desireStarted: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, .2),
   },
 
   EventName.steerSaturated: {

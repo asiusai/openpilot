@@ -1,4 +1,8 @@
 #include <cassert>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <mutex>
 #ifdef __COMMA_HARDWARE__
 #include <exception>
 #include <stdexcept>
@@ -13,6 +17,9 @@
 #ifdef __COMMA_HARDWARE__
 #include "system/loggerd/encoder/v4l_encoder.h"
 #define Encoder V4LEncoder
+#elif defined(__ASIUS_HARDWARE__)
+#include "system/loggerd/encoder/venus_encoder.h"
+#define Encoder VenusEncoder
 #else
 #include "system/loggerd/encoder/ffmpeg_encoder.h"
 #define Encoder FfmpegEncoder
@@ -28,6 +35,14 @@ struct EncoderdState {
   std::atomic<uint32_t> start_frame_id = 0;
   bool camera_ready[VISION_STREAM_WIDE_ROAD + 1] = {};
   bool camera_synced[VISION_STREAM_WIDE_ROAD + 1] = {};
+
+  // Live stream parameter state shared across live camera threads
+  std::mutex live_params_lock;
+  Params live_params;
+  uint64_t live_bitrate_poll_ns = 0;
+  uint64_t live_keyframe_poll_ns = 0;
+  int live_bitrate = 0;
+  uint64_t live_keyframe_gen = 0;
 };
 
 // Handle initial encoder syncing by waiting for all encoders to reach the same frame id
@@ -51,18 +66,41 @@ bool sync_encoders(EncoderdState *s, VisionStreamType cam_type, uint32_t frame_i
   }
 }
 
-void encoder_set_bitrate(std::unique_ptr<Encoder> &e) {
-  static Params params;
-  std::string val = params.get("LivestreamEncoderBitrate");
-  if (val.empty()) return;
-  int bitrate = std::stoi(val);
-  e->set_bitrate(bitrate);
-}
+struct LiveControlState {
+  int bitrate = 0;
+  uint64_t keyframe_gen = 0;
+};
 
-void encoder_request_keyframe(std::unique_ptr<Encoder> &e) {
-  static Params params;
-  if (!params.getBool("LivestreamRequestKeyframe")) return;
-  e->request_keyframe();
+LiveControlState poll_live_controls(EncoderdState *s) {
+  std::scoped_lock lk(s->live_params_lock);
+  const uint64_t now = nanos_since_boot();
+  constexpr uint64_t kKeyframePollNs = 20ULL * 1000 * 1000;  // 20 ms
+  constexpr uint64_t kBitratePollNs = 100ULL * 1000 * 1000;  // 100 ms
+
+  if (s->live_bitrate_poll_ns == 0 || now - s->live_bitrate_poll_ns >= kBitratePollNs) {
+    s->live_bitrate_poll_ns = now;
+    std::string val = s->live_params.get("LivestreamEncoderBitrate");
+    if (!val.empty()) {
+      char *end = nullptr;
+      errno = 0;
+      long parsed = std::strtol(val.c_str(), &end, 10);
+      if (errno == 0 && end != val.c_str() && *end == '\0' && parsed > 0 && parsed <= INT_MAX) {
+        s->live_bitrate = static_cast<int>(parsed);
+      } else {
+        LOGE("invalid LivestreamEncoderBitrate value '%s'", val.c_str());
+      }
+    }
+  }
+
+  if (s->live_keyframe_poll_ns == 0 || now - s->live_keyframe_poll_ns >= kKeyframePollNs) {
+    s->live_keyframe_poll_ns = now;
+    if (s->live_params.getBool("LivestreamRequestKeyframe")) {
+      s->live_params.putBool("LivestreamRequestKeyframe", false);
+      ++s->live_keyframe_gen;
+    }
+  }
+
+  return {s->live_bitrate, s->live_keyframe_gen};
 }
 
 void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
@@ -77,6 +115,8 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
   const bool live = std::all_of(cam_info.encoder_infos.begin(), cam_info.encoder_infos.end(), [](auto &e) { return e.is_live; });
 
   int cur_seg = 0;
+  int applied_bitrate = 0;
+  uint64_t applied_keyframe_gen = 0;
   while (!do_exit) {
     if (!vipc_client.connect(false)) {
       util::sleep_for(5);
@@ -103,10 +143,25 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
     bool lagging = false;
     bool subscribed = false;
     int frames_waited = 0;
+#ifdef __ASIUS_HARDWARE__
+    uint64_t last_frame_ns = nanos_since_boot();
+#endif
     while (!do_exit) {
       VisionIpcBufExtra extra;
       VisionBuf* buf = vipc_client.recv(&extra);
+#ifdef __ASIUS_HARDWARE__
+      if (buf == nullptr) {
+        constexpr uint64_t reconnect_timeout_ns = 2ULL * 1000 * 1000 * 1000;
+        if (!vipc_client.is_connected() || nanos_since_boot() - last_frame_ns >= reconnect_timeout_ns) {
+          LOGW("encoder %s reconnecting after camera frame timeout", cam_info.thread_name);
+          break;
+        }
+        continue;
+      }
+      last_frame_ns = nanos_since_boot();
+#else
       if (buf == nullptr) continue;
+#endif
 
       // detect loop around and drop the frames
       if (buf->get_frame_id() != extra.frame_id) {
@@ -140,11 +195,20 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
         ++cur_seg;
       }
 
+      LiveControlState live_ctrl;
+      if (live) {
+        live_ctrl = poll_live_controls(s);
+      }
+
       // encode a frame
       for (int i = 0; i < encoders.size(); ++i) {
         if (cam_info.encoder_infos[i].is_live) {
-          encoder_set_bitrate(encoders[i]);
-          encoder_request_keyframe(encoders[i]);
+          if (live_ctrl.bitrate > 0 && live_ctrl.bitrate != applied_bitrate) {
+            encoders[i]->set_bitrate(live_ctrl.bitrate);
+          }
+          if (live_ctrl.keyframe_gen != applied_keyframe_gen) {
+            encoders[i]->request_keyframe();
+          }
         }
 
         int out_id = encoders[i]->encode_frame(buf, &extra);
@@ -152,6 +216,10 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
         if (out_id == -1) {
           LOGE("Failed to encode frame. frame_id: %d", extra.frame_id);
         }
+      }
+      if (live) {
+        if (live_ctrl.bitrate > 0) applied_bitrate = live_ctrl.bitrate;
+        applied_keyframe_gen = live_ctrl.keyframe_gen;
       }
 
       if (jpeg_encoder && (extra.frame_id % 1200 == 100)) {
@@ -224,7 +292,13 @@ int main(int argc, char* argv[]) {
     int ret;
     ret = util::set_realtime_priority(52);
     assert(ret == 0);
+#ifdef __ASIUS_HARDWARE__
+    // Avoid SPI/pandad on core 3 and controls/cameras/models on cores 4/6/7.
+    // Core 5 provides onroad capacity; core 2 stays online during offroad power save.
+    ret = util::set_core_affinity({2, 5});
+#else
     ret = util::set_core_affinity({3});
+#endif
     assert(ret == 0);
   }
   if (argc > 1) {
