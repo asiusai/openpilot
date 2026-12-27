@@ -41,11 +41,30 @@ def decode_storage_public_key(value: str):
   return xwing.PublicKey(unb64(value))
 
 
+_LEGACY_ROLES = {
+  "write": {"storage": True, "read": True, "write": True},
+  "read": {"storage": True, "read": True, "write": False},
+  "storage": {"storage": True, "read": False, "write": False},
+}
+
+
+def _stored_permissions(app: dict[str, Any]) -> dict[str, bool]:
+  raw = app.get("permissions")
+  if isinstance(raw, dict) and set(raw).issubset(("storage", "read", "write")) and all(isinstance(v, bool) for v in raw.values()):
+    write = bool(raw.get("write", False))
+    read = bool(raw.get("read", False)) or write
+    storage = bool(raw.get("storage", False))
+    if storage or read or write:
+      return {"storage": storage, "read": read, "write": write}
+  legacy = app.get("role")
+  return dict(_LEGACY_ROLES.get(legacy, _LEGACY_ROLES["write"]) if isinstance(legacy, str) else _LEGACY_ROLES["write"])
+
+
 # Storage uploads read the paired apps for each file. Validate the stored keys once per file version.
-_cache: tuple[tuple[int, int, int] | None, dict[str, dict[str, str | int]]] | None = None
+_cache: tuple[tuple[int, int, int] | None, dict[str, dict[str, Any]]] | None = None
 
 
-def load_authorized_apps() -> dict[str, dict[str, str | int]]:
+def load_authorized_apps() -> dict[str, dict[str, Any]]:
   global _cache
   try:
     stat = AUTHORIZED_APPS.stat()
@@ -53,16 +72,16 @@ def load_authorized_apps() -> dict[str, dict[str, str | int]]:
   except FileNotFoundError:
     return {}
   if _cache is not None and _cache[0] == version:
-    return {key: dict(record) for key, record in _cache[1].items()}
+    return {key: {**record, "permissions": dict(record["permissions"])} for key, record in _cache[1].items()}
   try:
     raw = json.loads(AUTHORIZED_APPS.read_bytes())
   except (OSError, ValueError):
     return {}
-  apps: dict[str, dict[str, str | int]] = {}
+  apps: dict[str, dict[str, Any]] = {}
   for public_key, app in (raw.items() if isinstance(raw, dict) else ()):
     if not is_identity(public_key) or not isinstance(app, dict):
       continue
-    record: dict[str, str | int] = {"publicKey": public_key}
+    record: dict[str, Any] = {"publicKey": public_key}
     if isinstance(app.get("storagePublicKey"), str):
       try:
         decode_storage_public_key(app["storagePublicKey"])
@@ -73,11 +92,10 @@ def load_authorized_apps() -> dict[str, dict[str, str | int]]:
       record["label"] = app["label"]
     if isinstance(app.get("createdAt"), (int, float)):
       record["createdAt"] = int(app["createdAt"])
-    # VamOS roles: write, read, storage. A record without a role is write.
-    record["role"] = app["role"] if app.get("role") in ("write", "read", "storage") else "write"
+    record["permissions"] = _stored_permissions(app)
     apps[public_key] = record
   _cache = (version, apps)
-  return {key: dict(record) for key, record in apps.items()}
+  return {key: {**record, "permissions": dict(record["permissions"])} for key, record in apps.items()}
 
 
 class AgentError(RuntimeError):

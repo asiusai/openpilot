@@ -63,3 +63,45 @@ class TestRoles(unittest.TestCase):
   def test_legacy_ssh_params_are_blocked(self):
     assert {'SshEnabled', 'GithubSshKeys', 'GithubUsername'} <= methods.SAVE_PARAMS_BLOCKED_KEYS
     assert {'SshEnabled', 'GithubSshKeys', 'GithubUsername'} <= methods.READ_PARAMS_BLOCKED_KEYS
+
+  def test_authorized_apps_permissions_and_storage_filtering(self):
+    import os
+    import tempfile
+    from pathlib import Path
+    from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
+    from openpilot.system.asius import identity, vamos
+    from openpilot.system.asius.session import b64
+
+    def mkpeer():
+      n = int.from_bytes(os.urandom(32), 'big')
+      chars = []
+      while n:
+        n, r = divmod(n, 58)
+        chars.append(identity.BASE58[r])
+      pub = ''.join(reversed(chars)).rjust(44, identity.BASE58[0])
+      storage = b64(mlkem.MLKEM768PrivateKey.generate().public_key().public_bytes_raw() +
+                    x25519.X25519PrivateKey.generate().public_key().public_bytes_raw())
+      return pub, storage
+
+    full_k, full_s = mkpeer()
+    read_only_k, read_only_s = mkpeer()
+    storage_k, storage_s = mkpeer()
+    legacy_k, legacy_s = mkpeer()
+    with tempfile.TemporaryDirectory() as tmp:
+      path = Path(tmp) / 'authorized-apps.json'
+      path.write_text(json.dumps({
+        full_k: {'publicKey': full_k, 'storagePublicKey': full_s, 'permissions': {'storage': True, 'read': True, 'write': True}},
+        read_only_k: {'publicKey': read_only_k, 'storagePublicKey': read_only_s, 'permissions': {'storage': False, 'read': True, 'write': False}},
+        storage_k: {'publicKey': storage_k, 'storagePublicKey': storage_s, 'permissions': {'storage': True, 'read': False, 'write': False}},
+        legacy_k: {'publicKey': legacy_k, 'storagePublicKey': legacy_s, 'role': 'read'},
+      }))
+      with mock.patch.object(vamos, 'AUTHORIZED_APPS', path), mock.patch.object(vamos, '_cache', None):
+        loaded = vamos.load_authorized_apps()
+      assert loaded[full_k]['permissions'] == {'storage': True, 'read': True, 'write': True}
+      assert loaded[read_only_k]['permissions'] == {'storage': False, 'read': True, 'write': False}
+      assert loaded[storage_k]['permissions'] == {'storage': True, 'read': False, 'write': False}
+      assert loaded[legacy_k]['permissions'] == {'storage': True, 'read': True, 'write': False}
+      readers = sorted(k for k, app in loaded.items() if app['permissions']['storage'])
+      writers = sorted(k for k, app in loaded.items() if app['permissions']['storage'] and app['permissions']['write'])
+      assert readers == sorted([full_k, storage_k, legacy_k])
+      assert writers == [full_k]
