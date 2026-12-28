@@ -87,6 +87,8 @@ class TestRoles(unittest.TestCase):
     read_only_k, read_only_s = mkpeer()
     storage_k, storage_s = mkpeer()
     legacy_k, legacy_s = mkpeer()
+    expiring_k, expiring_s = mkpeer()
+    now = [1_800_000_000.0]
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'authorized-apps.json'
       path.write_text(json.dumps({
@@ -94,14 +96,21 @@ class TestRoles(unittest.TestCase):
         read_only_k: {'publicKey': read_only_k, 'storagePublicKey': read_only_s, 'permissions': {'storage': False, 'read': True, 'write': False}},
         storage_k: {'publicKey': storage_k, 'storagePublicKey': storage_s, 'permissions': {'storage': True, 'read': False, 'write': False}},
         legacy_k: {'publicKey': legacy_k, 'storagePublicKey': legacy_s, 'role': 'read'},
+        expiring_k: {'publicKey': expiring_k, 'storagePublicKey': expiring_s, 'permissions': {'storage': True, 'read': True, 'write': False}, 'expiresAt': int(now[0]) + 60},
       }))
-      with mock.patch.object(vamos, 'AUTHORIZED_APPS', path), mock.patch.object(vamos, '_cache', None):
+      with mock.patch.object(vamos, 'AUTHORIZED_APPS', path), mock.patch.object(vamos, '_cache', None), mock.patch.object(vamos, 'wall_time', lambda: now[0]):
         loaded = vamos.load_authorized_apps()
-      assert loaded[full_k]['permissions'] == {'storage': True, 'read': True, 'write': True}
-      assert loaded[read_only_k]['permissions'] == {'storage': False, 'read': True, 'write': False}
-      assert loaded[storage_k]['permissions'] == {'storage': True, 'read': False, 'write': False}
-      assert loaded[legacy_k]['permissions'] == {'storage': True, 'read': True, 'write': False}
-      readers = sorted(k for k, app in loaded.items() if app['permissions']['storage'])
-      writers = sorted(k for k, app in loaded.items() if app['permissions']['storage'] and app['permissions']['write'])
-      assert readers == sorted([full_k, storage_k, legacy_k])
-      assert writers == [full_k]
+        assert loaded[full_k]['permissions'] == {'storage': True, 'read': True, 'write': True}
+        assert loaded[read_only_k]['permissions'] == {'storage': False, 'read': True, 'write': False}
+        assert loaded[storage_k]['permissions'] == {'storage': True, 'read': False, 'write': False}
+        assert loaded[legacy_k]['permissions'] == {'storage': True, 'read': True, 'write': False}
+        assert loaded[expiring_k]['expiresAt'] == int(now[0]) + 60
+        readers = sorted(k for k, app in loaded.items() if app['permissions']['storage'])
+        writers = sorted(k for k, app in loaded.items() if app['permissions']['storage'] and app['permissions']['write'])
+        assert readers == sorted([full_k, storage_k, legacy_k, expiring_k])
+        assert writers == [full_k]
+        # Cached load filters out the peer as soon as wall_time reaches expiresAt
+        now[0] += 60
+        loaded_after = vamos.load_authorized_apps()
+        assert expiring_k not in loaded_after
+        assert sorted(k for k, app in loaded_after.items() if app['permissions']['storage']) == sorted([full_k, storage_k, legacy_k])

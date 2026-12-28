@@ -71,8 +71,13 @@ def load_authorized_apps() -> dict[str, dict[str, Any]]:
     version = (stat.st_ino, stat.st_ctime_ns, stat.st_size)
   except FileNotFoundError:
     return {}
+  now = wall_time()
   if _cache is not None and _cache[0] == version:
-    return {key: {**record, "permissions": dict(record["permissions"])} for key, record in _cache[1].items()}
+    return {
+      key: {**record, "permissions": dict(record["permissions"])}
+      for key, record in _cache[1].items()
+      if not (isinstance(record.get("expiresAt"), int) and now >= record["expiresAt"])
+    }
   try:
     raw = json.loads(AUTHORIZED_APPS.read_bytes())
   except (OSError, ValueError):
@@ -90,12 +95,19 @@ def load_authorized_apps() -> dict[str, dict[str, Any]]:
       record["storagePublicKey"] = app["storagePublicKey"]
     if isinstance(app.get("label"), str):
       record["label"] = app["label"]
-    if isinstance(app.get("createdAt"), (int, float)):
+    if isinstance(app.get("createdAt"), (int, float)) and not isinstance(app.get("createdAt"), bool):
       record["createdAt"] = int(app["createdAt"])
+    raw_expires = app.get("expiresAt")
+    if isinstance(raw_expires, (int, float)) and not isinstance(raw_expires, bool) and int(raw_expires) > 0:
+      record["expiresAt"] = int(raw_expires)
     record["permissions"] = _stored_permissions(app)
     apps[public_key] = record
   _cache = (version, apps)
-  return {key: {**record, "permissions": dict(record["permissions"])} for key, record in apps.items()}
+  return {
+    key: {**record, "permissions": dict(record["permissions"])}
+    for key, record in apps.items()
+    if not (isinstance(record.get("expiresAt"), int) and now >= record["expiresAt"])
+  }
 
 
 class AgentError(RuntimeError):
