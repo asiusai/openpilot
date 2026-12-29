@@ -10,6 +10,7 @@ import json
 import math
 import os
 import queue
+import select
 import signal
 import struct
 import sys
@@ -32,6 +33,9 @@ from openpilot.system.ubloxd.ubx import Ubx
 GNSS_PORT = Path('/dev/gnss')
 GNSS_PWR_EN_GPIO = 56
 POWER_ON_DELAY = 0.1
+INIT_BAUDRATE = 38400
+BAUDRATE = 115200
+CFG_UART1_BAUDRATE = 0x40520001
 ASSIST_NAME = 'onboard'
 GPIOHANDLE_REQUEST_OUTPUT = 0x2
 GPIO_GET_LINEHANDLE_IOCTL = 0xc16cb403
@@ -140,14 +144,23 @@ class M10:
     self.tty = tty
     self.framer = UbxFramer()
 
-  def receive(self) -> list[bytes]:
-    return self.framer.add_data(time.monotonic(), self.tty.read(4096))
+  def read_available(self, timeout: float = 0.1) -> bytes:
+    ready, _, _ = select.select([self.tty.fd], [], [], max(0.0, timeout))
+    if not ready:
+      return b''
+    try:
+      return os.read(self.tty.fd, 4096)
+    except BlockingIOError:
+      return b''
+
+  def receive(self, timeout: float = 0.1) -> list[bytes]:
+    return self.framer.add_data(time.monotonic(), self.read_available(timeout))
 
   def request(self, cls: int, mid: int, payload: bytes = b'', timeout: float = 2.0) -> bytes:
     self.tty.write(packet(cls, mid, payload))
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-      for frame in self.receive():
+    while (remaining := deadline - time.monotonic()) > 0:
+      for frame in self.receive(min(0.1, remaining)):
         if frame[2:4] == bytes((cls, mid)):
           return frame[6:-2]
         if frame[2:4] in (b'\x05\x00', b'\x05\x01') and frame[6:-2] == bytes((cls, mid)):
@@ -168,11 +181,18 @@ class M10:
       raise TimeoutError('M10 response timeout')
     if len(version) < 40 or version[30:40].rstrip(b'\0') != b'000A0000' or b'PROTVER=34.10' not in version:
       raise ValueError('Unsupported GNSS receiver')
+    # Raise UART1 baudrate in RAM so 1 Hz NAV-SAT/MON-RF bursts do not delay NAV-PVT.
+    self.tty.write(packet(0x06, 0x8a, b'\x00\x01\x00\x00' + struct.pack('<II', CFG_UART1_BAUDRATE, BAUDRATE)))
+    self.tty.flush()
+    time.sleep(0.02)
+    self.tty.baudrate = BAUDRATE
+    self.tty.reset_input_buffer()
+    self.framer.reset()
     payload = b'\x00\x01\x00\x00'  # RAM layer only
     for key, (size, value) in CONFIG.items():
       payload += struct.pack('<I', key) + value.to_bytes(size, 'little')
     self.request(0x06, 0x8a, payload)
-    for key, (size, value) in CONFIG.items():
+    for key, (size, value) in (*CONFIG.items(), (CFG_UART1_BAUDRATE, (4, BAUDRATE))):
       reply = self.request(0x06, 0x8b, b'\x00\x00\x00\x00' + struct.pack('<I', key))
       if len(reply) != 8 + size or reply[4:8] != struct.pack('<I', key) or int.from_bytes(reply[8:], 'little') != value:
         raise ValueError('M10 configuration readback failed')
@@ -265,6 +285,7 @@ class Assistance:
     self.position_path = ASSIST_DIR / f'{name}.position.ubx'
     self.pending: deque[bytes] = deque()
     self.started = False
+    self.utc_saved = False
     self.position: bytes | None = None
     self.dump: list[bytes] | None = None
     self.dump_start = 0.
@@ -312,8 +333,10 @@ class Assistance:
   def navigation(self, pvt: Ubx.NavPvt) -> None:
     now = time.monotonic()
     time_known = pvt.valid & 3 == 3
+    fully_resolved = pvt.valid & 7 == 7
     if not self.started:
       self.started = True
+      self.utc_saved = fully_resolved
       if not time_known:  # A receiver that kept power still has newer data.
         self.load()
     if not time_known and now >= self.next_time:
@@ -325,6 +348,10 @@ class Assistance:
       if self.position is None:
         self.next_save = now + FIRST_SAVE
       self.position = position_packet(pvt)
+      if fully_resolved and not self.utc_saved:
+        # Persist the sky UTC leap-second subframe soon after it first arrives so future starts do not wait for it.
+        self.utc_saved = True
+        self.next_save = min(self.next_save, now + 5.) if self.next_save is not None else now + 5.
     elif time_known:  # The receiver checks the age of orbits against its time.
       self.orbits.start()
 
@@ -377,12 +404,13 @@ class Publisher:
         return
       _, msg = result
       gps = msg.gpsLocationExternal
-      gps.hasFix = bool(pvt.flags & 1) and pvt.fix_type == 3 and not pvt.flags3 & 1
-      # Without a fix, the time can be our own assistance. Report it only after satellites confirm date and time.
-      confirmed = gps.hasFix or pvt.flags2 & 0xc0 == 0xc0
-      msg.valid = pvt.valid & 7 == 7 and gps.unixTimestampMillis > 0 and confirmed
-      gps.hasFix = gps.hasFix and msg.valid
-      if not msg.valid:
+      has_fix = bool(pvt.flags & 1) and pvt.fix_type == 3 and not pvt.flags3 & 1
+      # Without a fix, the time can be our own assistance. Report UTC only after satellites confirm date, time, and leap seconds.
+      confirmed = has_fix or pvt.flags2 & 0xc0 == 0xc0
+      time_valid = pvt.valid & 7 == 7 and gps.unixTimestampMillis > 0 and confirmed
+      msg.valid = has_fix or time_valid
+      gps.hasFix = has_fix
+      if not time_valid:
         gps.unixTimestampMillis = 0
       self.pm.send('gpsLocationExternal', msg)
     elif kind == b'\x01\x35' and len(frame) >= 16 and len(frame) == 16 + frame[11] * 12:
@@ -394,7 +422,7 @@ class Publisher:
 def run_receiver(tty: Serial, pm, name: str) -> None:
   receiver = M10(tty)
   receiver.configure()
-  cloudlog.info('M10 GNSS configured at 5 Hz')
+  cloudlog.info(f'M10 GNSS configured at 5 Hz ({BAUDRATE} baud)')
   publisher = Publisher(pm)
   assistance = Assistance(tty, name)
   try:
@@ -420,7 +448,7 @@ def main() -> None:
   while True:
     if GNSS_PORT.exists():
       try:
-        with GnssPower(), Serial(str(GNSS_PORT), baudrate=38400, timeout=0.1, exclusive=True) as tty:
+        with GnssPower(), Serial(str(GNSS_PORT), baudrate=INIT_BAUDRATE, timeout=0.1, exclusive=True) as tty:
           run_receiver(tty, pm, ASSIST_NAME)
       except (OSError, ValueError, TimeoutError):
         cloudlog.exception('M10 GNSS unavailable')
