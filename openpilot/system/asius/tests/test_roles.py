@@ -96,7 +96,10 @@ class TestRoles(unittest.TestCase):
         read_only_k: {'publicKey': read_only_k, 'storagePublicKey': read_only_s, 'permissions': {'storage': False, 'read': True, 'write': False}},
         storage_k: {'publicKey': storage_k, 'storagePublicKey': storage_s, 'permissions': {'storage': True, 'read': False, 'write': False}},
         legacy_k: {'publicKey': legacy_k, 'storagePublicKey': legacy_s, 'role': 'read'},
-        expiring_k: {'publicKey': expiring_k, 'storagePublicKey': expiring_s, 'permissions': {'storage': True, 'read': True, 'write': False}, 'expiresAt': int(now[0]) + 60},
+        expiring_k: {
+          'publicKey': expiring_k, 'storagePublicKey': expiring_s,
+          'permissions': {'storage': True, 'read': True, 'write': False}, 'expiresAt': int(now[0]) + 60,
+        },
       }))
       with mock.patch.object(vamos, 'AUTHORIZED_APPS', path), mock.patch.object(vamos, '_cache', None), mock.patch.object(vamos, 'wall_time', lambda: now[0]):
         loaded = vamos.load_authorized_apps()
