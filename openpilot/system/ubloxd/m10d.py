@@ -1,13 +1,18 @@
-"""USB M10 receiver transport for Asius. Receiver configuration is RAM-only.
+"""Onboard UART14 M10 GNSS receiver transport for Asius. Receiver configuration is RAM-only.
 
 The receiver forgets its time, position, and satellite orbits without power. Assistance saves them on the device and
 restores them at the next start, so the first fix does not wait for the slow satellite download.
 """
+import ctypes
+import fcntl
+import glob
 import json
 import math
 import os
 import queue
+import signal
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -15,6 +20,7 @@ from datetime import datetime, UTC
 from pathlib import Path
 
 from openpilot.cereal import messaging
+from openpilot.common.gpio import TLMM
 from openpilot.common.serial import Serial
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import atomic_write
@@ -23,8 +29,13 @@ from openpilot.system.ubloxd.ubloxd import UbloxMsgParser, UbxFramer
 from openpilot.system.ubloxd.ubx import Ubx
 
 
-# CP2102N bridges are candidates, not receiver identities. Verify MON-VER before configuring.
-PORT_PATTERN = 'usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_*-if00-port0'
+GNSS_PORT = Path('/dev/gnss')
+GNSS_PWR_EN_GPIO = 56
+POWER_ON_DELAY = 0.1
+ASSIST_NAME = 'onboard'
+GPIOHANDLE_REQUEST_OUTPUT = 0x2
+GPIO_GET_LINEHANDLE_IOCTL = 0xc16cb403
+GPIOHANDLE_SET_LINE_VALUES_IOCTL = 0xc040b409
 CONFIG = {
   0x30210001: (2, 200),  # CFG-RATE-MEAS: 5 Hz. At 10 Hz the receiver drops epochs when it tracks many satellites.
   0x30210002: (2, 1),    # CFG-RATE-NAV
@@ -58,6 +69,63 @@ ORBITS_RETRY = (10., 600.)  # s, first and longest wait after a failure
 ORBITS_MAX_BYTES = 16384
 
 
+class _GpioHandleRequest(ctypes.Structure):
+  _fields_ = [
+    ('lineoffsets', ctypes.c_uint32 * 64),
+    ('flags', ctypes.c_uint32),
+    ('default_values', ctypes.c_uint8 * 64),
+    ('consumer_label', ctypes.c_char * 32),
+    ('lines', ctypes.c_uint32),
+    ('fd', ctypes.c_int),
+  ]
+
+
+class _GpioHandleData(ctypes.Structure):
+  _fields_ = [('values', ctypes.c_uint8 * 64)]
+
+
+class GnssPower:
+  """Hold GNSS_PWR_EN (GPIO56) high while UART14 is open.
+
+  Enter before opening /dev/gnss and exit after closing it so Linux keeps
+  UART14 TX (GPIO58) driven low whenever GNSS_PWR_EN is low.
+  """
+  def __init__(self, pin: int = GNSS_PWR_EN_GPIO, label: str = 'm10d'):
+    self.pin = pin
+    self.label = label
+    self.fd = -1
+
+  def __enter__(self):
+    chips = glob.glob(f'{TLMM}/gpiochip*')
+    if not chips:
+      raise FileNotFoundError(f'TLMM gpiochip not found under {TLMM}')
+    req = _GpioHandleRequest()
+    req.lineoffsets[0] = self.pin
+    req.flags = GPIOHANDLE_REQUEST_OUTPUT
+    req.default_values[0] = 1
+    req.consumer_label = self.label.encode('utf-8')[:31]
+    req.lines = 1
+    chip_fd = os.open(f'/dev/{os.path.basename(chips[0])}', os.O_RDWR)
+    try:
+      fcntl.ioctl(chip_fd, GPIO_GET_LINEHANDLE_IOCTL, req)
+    finally:
+      os.close(chip_fd)
+    self.fd = int(req.fd)
+    time.sleep(POWER_ON_DELAY)
+    return self
+
+  def __exit__(self, *args) -> None:
+    if self.fd >= 0:
+      try:
+        fcntl.ioctl(self.fd, GPIOHANDLE_SET_LINE_VALUES_IOCTL, _GpioHandleData())
+      except OSError:
+        pass
+      try:
+        os.close(self.fd)
+      finally:
+        self.fd = -1
+
+
 def packet(cls: int, mid: int, payload: bytes = b'') -> bytes:
   body = bytes((cls, mid)) + struct.pack('<H', len(payload)) + payload
   a = b = 0
@@ -75,9 +143,9 @@ class M10:
   def receive(self) -> list[bytes]:
     return self.framer.add_data(time.monotonic(), self.tty.read(4096))
 
-  def request(self, cls: int, mid: int, payload: bytes = b'') -> bytes:
+  def request(self, cls: int, mid: int, payload: bytes = b'', timeout: float = 2.0) -> bytes:
     self.tty.write(packet(cls, mid, payload))
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
       for frame in self.receive():
         if frame[2:4] == bytes((cls, mid)):
@@ -89,9 +157,17 @@ class M10:
     raise TimeoutError('M10 response timeout')
 
   def configure(self) -> None:
-    version = self.request(0x0a, 0x04)
+    version = None
+    for _ in range(6):
+      try:
+        version = self.request(0x0a, 0x04, timeout=0.5)
+        break
+      except TimeoutError:
+        pass
+    if version is None:
+      raise TimeoutError('M10 response timeout')
     if len(version) < 40 or version[30:40].rstrip(b'\0') != b'000A0000' or b'PROTVER=34.10' not in version:
-      raise ValueError('Unsupported USB GNSS receiver')
+      raise ValueError('Unsupported GNSS receiver')
     payload = b'\x00\x01\x00\x00'  # RAM layer only
     for key, (size, value) in CONFIG.items():
       payload += struct.pack('<I', key) + value.to_bytes(size, 'little')
@@ -318,7 +394,7 @@ class Publisher:
 def run_receiver(tty: Serial, pm, name: str) -> None:
   receiver = M10(tty)
   receiver.configure()
-  cloudlog.info('M10 USB GNSS configured at 5 Hz')
+  cloudlog.info('M10 GNSS configured at 5 Hz')
   publisher = Publisher(pm)
   assistance = Assistance(tty, name)
   try:
@@ -339,14 +415,15 @@ def run_receiver(tty: Serial, pm, name: str) -> None:
 
 
 def main() -> None:
+  signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
   pm = messaging.PubMaster(['gpsLocationExternal', 'ubloxGnss', 'ubloxRaw'])
   while True:
-    for port in sorted(Path('/dev/serial/by-id').glob(PORT_PATTERN)):
+    if GNSS_PORT.exists():
       try:
-        with Serial(str(port), baudrate=38400, timeout=0.1, exclusive=True) as tty:
-          run_receiver(tty, pm, port.name)
+        with GnssPower(), Serial(str(GNSS_PORT), baudrate=38400, timeout=0.1, exclusive=True) as tty:
+          run_receiver(tty, pm, ASSIST_NAME)
       except (OSError, ValueError, TimeoutError):
-        cloudlog.exception('M10 USB GNSS disconnected or unavailable')
+        cloudlog.exception('M10 GNSS unavailable')
     time.sleep(1)
 
 
