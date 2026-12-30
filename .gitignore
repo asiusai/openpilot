@@ -78,6 +78,9 @@ htmlcov
 *.rlog
 
 build/
+.build_stamp
+.build_stamp.tmp
+openpilot/system/manager/build_check
 
 !**/.gitkeep
 

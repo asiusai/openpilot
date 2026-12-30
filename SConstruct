@@ -282,6 +282,8 @@ SConscript(['rednose_repo/rednose/SConscript'])
 SConscript([
   'openpilot/system/loggerd/SConscript',
 ])
+if ASIUS_HARDWARE:
+  SConscript(['openpilot/system/manager/SConscript'])
 
 if arch == "comma_arm64":
   SConscript(['openpilot/system/camerad/SConscript'])
@@ -339,3 +341,57 @@ def progress_function(node):
 
 Progress(progress_function)
 AddPostAction(BUILD_TARGETS or [Dir('.')], prune_cache_dir)
+
+def _register_build_stamp():
+  import atexit
+  from pathlib import Path
+  from SCons.Script import GetBuildFailures
+  from openpilot.system.manager.build_stamp import STAMP_FILENAME, write_build_stamp
+
+  default_extras = not (COMMA_HARDWARE or ASIUS_HARDWARE) and not release
+  is_full_default = (
+    not BUILD_TARGETS
+    and not GetOption('clean')
+    and not GetOption('no_exec')
+    and not GetOption('help')
+    and not GetOption('ccflags')
+    and not GetOption('installers')
+    and GetOption('extras') == default_extras
+  )
+  root_path = Path(Dir('#').abspath)
+  if GetOption('clean'):
+    try:
+      (root_path / STAMP_FILENAME).unlink()
+    except FileNotFoundError:
+      pass
+    return
+  if not is_full_default:
+    return
+
+  def _write_stamp_on_success():
+    if GetBuildFailures():
+      return
+    seen = set()
+    stack = [Dir('.')]
+    files = set()
+    while stack:
+      node = stack.pop().disambiguate()
+      if node in seen:
+        continue
+      seen.add(node)
+      if isinstance(node, SCons.Node.FS.File):
+        files.add(node.abspath)
+      # Include sources, explicit Depends, and scanner-discovered implicit headers.
+      stack += (node.prerequisites or []) + node.all_children(scan=True)
+    write_build_stamp(
+      root_path,
+      files,
+      cc=str(env.get('CC', 'clang')),
+      cxx=str(env.get('CXX', 'clang++')),
+      extras=bool(GetOption('extras')),
+    )
+
+  atexit.register(_write_stamp_on_success)
+
+if ASIUS_HARDWARE:
+  _register_build_stamp()

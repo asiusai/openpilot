@@ -10,12 +10,23 @@ from openpilot.common.text_window import TextWindow
 from openpilot.common.hardware import HARDWARE, AGNOS
 
 def build() -> None:
+  if os.path.isfile("/ASIUS"):
+    try:
+      os.unlink(os.path.join(BASEDIR, ".build_stamp"))
+    except FileNotFoundError:
+      pass
+
   spinner = Spinner()
   spinner.update_progress(0, 100)
 
   HARDWARE.set_power_save(False)
   if AGNOS:
     os.sched_setaffinity(0, range(8))  # ensure we can use the isolcpus cores
+  elif os.path.isfile("/ASIUS"):
+    try:
+      os.sched_setaffinity(0, range(4, 8))
+    except OSError:
+      pass
 
   # building with all cores can result in using too much memory, so retry serially
   compile_output: list[bytes] = []

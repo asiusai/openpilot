@@ -95,8 +95,10 @@ function launch {
   # start manager
   cd openpilot/system/manager
   if [ -f /ASIUS ]; then
-    taskset -c 4-7 ./build.py
-  else
+    if [ -n "${FORCE_BUILD:-}" ] || [ ! -x ./build_check ] || ! ./build_check "$DIR/.build_stamp"; then
+      ./build.py
+    fi
+  elif [ ! -f "$DIR/prebuilt" ]; then
     ./build.py
   fi
   ./manager.py
