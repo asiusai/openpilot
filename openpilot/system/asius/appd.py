@@ -19,6 +19,7 @@ from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL
 from openpilot.system.athena.rpc import handle
 
 STATE_INTERVAL_S = 0.2
+OFFROAD_STATE_INTERVAL_S = 1.0
 RECONNECT_S = 2.
 DEVICE_BUSY = -32001
 
@@ -159,7 +160,10 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
       break
     except Exception:
       cloudlog.exception("appd.state_failed")
-    connection.closed.wait(max(0., STATE_INTERVAL_S - (time.monotonic() - started)))
+    active = ((sm.alive["deviceState"] and sm["deviceState"].started) or
+              sm.alive["driverMonitoringState"] or params.get_bool("IsLiveStreaming"))
+    interval = STATE_INTERVAL_S if active else OFFROAD_STATE_INTERVAL_S
+    connection.closed.wait(max(0., interval - (time.monotonic() - started)))
   connection.close()
 
 

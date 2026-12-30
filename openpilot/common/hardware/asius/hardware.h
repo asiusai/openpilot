@@ -18,10 +18,15 @@ public:
 
   static void set_ir_power(int percent) {
     // get_ir_power applies the automatic limit before the safety checks.
+    static int last_brightness = -1;
     const int brightness = std::clamp(percent, 0, 100);
+    if (brightness == 0 && last_brightness == 0) {
+      return;
+    }
     for (int camera : {2, 3}) {
       std::ofstream("/sys/class/leds/asius:cam" + std::to_string(camera) + ":ir/brightness") << brightness << "\n";
     }
+    last_brightness = brightness;
   }
 
   static int get_ir_power(int automatic) {

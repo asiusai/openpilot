@@ -1,5 +1,6 @@
 import json
 import math
+import select
 import signal
 import socket
 import time
@@ -387,7 +388,8 @@ class AgentLeds:
 
   def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
     now = time.monotonic()
-    if not self.connect(now) or (not force and colors == self.last and now - self.last_sent < 1.0):
+    refresh_s = 10.0 if colors == [[0, 0, 0]] * 8 else 1.0
+    if not self.connect(now) or (not force and colors == self.last and now - self.last_sent < refresh_s):
       return
     self._send({"type": "leds", "colors": colors})
     self.last, self.last_sent = colors, now
@@ -457,7 +459,7 @@ def main() -> None:
     if now >= next_state_read:
       setup_complete = onboarding_status(params)["complete"]
       steer.max_lat_accel = car_max_lat_accel(params, steer.max_lat_accel)
-      next_state_read = time.monotonic() + .2
+      next_state_read = now + (2.0 if offroad_asleep and setup_complete else 0.2)
     if not taken_over:
       taken_over = take_over_leds(sm, now)
       if not taken_over:
@@ -465,8 +467,19 @@ def main() -> None:
         rk.keep_time()
         continue
     brightness = min(led_brightness_limit(sm), camera_led_brightness(sm))
-    leds.set_colors(automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, steer))
-    rk.keep_time()
+    channels = automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, steer)
+    leds.set_colors(channels)
+    if offroad_asleep and channels == [[0, 0, 0]] * 8 and (not fresh(sm, 'deviceState') or not sm['deviceState'].started):
+      if leds.sock is not None:
+        try:
+          select.select([leds.sock], [], [], 0.45)
+        except OSError:
+          time.sleep(0.45)
+      else:
+        time.sleep(0.45)
+      rk = Ratekeeper(RUNTIME_HZ)
+    else:
+      rk.keep_time()
 
   leds.set_colors(None, force=True)
   leds.close()

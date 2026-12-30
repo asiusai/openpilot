@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 import math
 import os
 import subprocess
@@ -324,57 +325,73 @@ def _json_safe(value: Any) -> Any:
   return str(value)
 
 
-def _live_services(sm: messaging.SubMaster) -> dict[str, Any]:
+def _live_services(sm: messaging.SubMaster,
+                   cache: dict[str, tuple[tuple[int, bool, bool, bool], Any]] | None = None) -> dict[str, Any]:
   services: dict[str, Any] = {}
   for service in LIVE_STATE_SERVICES:
     try:
-      if service in ("gpsLocation", "gpsLocationExternal") and not (sm.alive[service] and sm.valid[service]):
-        services[service] = {"hasFix": False, "connected": bool(sm.alive[service])}
-        if sm.alive[service]:
-          services[service]["sampleMonoTime"] = int(sm.logMonoTime[service]) / 1e9
+      alive = bool(sm.alive[service])
+      valid = bool(sm.valid[service])
+      seen = sm.recv_frame[service] > 0
+      key = (int(sm.logMonoTime[service]), alive, valid, seen)
+      if cache is not None and (cached := cache.get(service)) is not None and cached[0] == key:
+        if cached[1] is not None:
+          services[service] = dict(cached[1]) if service == "deviceState" else cached[1]
         continue
-      if (service in ("deviceState", "carState", "navInstruction", "selfdriveState", "onroadEvents", "extrinsicsCalibration")
-          and not (sm.alive[service] and sm.valid[service])):
-        continue
-      # Offroad, dmonitoringd runs only for the driver view and its car inputs are dead, so the message is never valid.
-      # The face result comes from the driver model alone; the app setup check needs it, also over Bluetooth only.
-      if service == "driverMonitoringState" and not sm.alive[service]:
-        continue
-      if sm.recv_frame[service] > 0:
+      entry: Any = None
+      if service in ("gpsLocation", "gpsLocationExternal") and not (alive and valid):
+        gps_entry: dict[str, Any] = {"hasFix": False, "connected": alive}
+        if alive:
+          gps_entry["sampleMonoTime"] = int(sm.logMonoTime[service]) / 1e9
+        entry = gps_entry
+      elif (service in ("deviceState", "carState", "navInstruction", "selfdriveState", "onroadEvents", "extrinsicsCalibration")
+            and not (alive and valid)):
+        entry = None
+      elif service == "driverMonitoringState" and not alive:
+        # Offroad, dmonitoringd runs only for the driver view and its car inputs are dead, so the message is never valid.
+        # The face result comes from the driver model alone; the app setup check needs it, also over Bluetooth only.
+        entry = None
+      elif seen:
         data = sm[service]
-        services[service] = ([event.to_dict() for event in data]
-                             if service == "onroadEvents" else data.to_dict())
-        if service == "deviceState":
-          services[service]["usbState"] = {"connected": data.usbState.connected}
-        if service in ("gpsLocation", "gpsLocationExternal"):
-          services[service]["connected"] = True
-          services[service]["sampleMonoTime"] = int(sm.logMonoTime[service]) / 1e9
-        if service == "driverMonitoringState":
-          # Keep Home telemetry small on both transports; no separate polling RPC.
-          state = services[service]
-          vision = state.get("visionPolicyState", {})
-          services[service] = {key: state[key] for key in ("activePolicy", "isRHD", "alertLevel", "lockout", "lockoutMinutesRemaining") if key in state}
-          if "visionPolicyState" in state:
-            services[service]["visionPolicyState"] = {
-              key: vision[key] for key in ("faceDetected", "isDistracted", "awarenessPercent") if key in vision
-            }
-            services[service]["visionPolicyState"]["pose"] = {
-              key: vision["pose"][key] for key in ("pitch", "yaw") if key in vision.get("pose", {})
-            }
+        if service == "onroadEvents":
+          entry = [event.to_dict() for event in data]
+        else:
+          d: dict[str, Any] = data.to_dict()
+          if service == "deviceState":
+            d["usbState"] = {"connected": data.usbState.connected}
+          elif service in ("gpsLocation", "gpsLocationExternal"):
+            d["connected"] = True
+            d["sampleMonoTime"] = int(sm.logMonoTime[service]) / 1e9
+          elif service == "driverMonitoringState":
+            # Keep Home telemetry small on both transports; no separate polling RPC.
+            has_vision = "visionPolicyState" in d
+            vision = d.get("visionPolicyState", {})
+            d = {k: d[k] for k in ("activePolicy", "isRHD", "alertLevel", "lockout", "lockoutMinutesRemaining") if k in d}
+            if has_vision:
+              d["visionPolicyState"] = {
+                k: vision[k] for k in ("faceDetected", "isDistracted", "awarenessPercent") if k in vision
+              }
+              d["visionPolicyState"]["pose"] = {
+                k: vision["pose"][k] for k in ("pitch", "yaw") if k in vision.get("pose", {})
+              }
+          if service in LIVE_STATE_FIELDS:
+            fields = LIVE_STATE_FIELDS[service]
+            d = {k: d[k] for k in fields if k in d}
+          elif service == "managerState":
+            d = {"processes": [
+              {k: process.get(k) for k in ("name", "running", "shouldBeRunning", "exitCode")}
+              for process in d.get("processes", []) if process.get("shouldBeRunning") and not process.get("running")
+            ]}
+          entry = d
+      if cache is not None:
+        cache[service] = (key, entry)
+      if entry is not None:
+        services[service] = dict(entry) if service == "deviceState" else entry
     except Exception:
       cloudlog.exception("relayd.live_state.service_failed service=%s", service)
 
   if "deviceState" in services:
     services["deviceState"]["uptime"] = int(time.monotonic())
-
-  for service, fields in LIVE_STATE_FIELDS.items():
-    if service in services:
-      services[service] = {key: services[service][key] for key in fields if key in services[service]}
-  if "managerState" in services:
-    services["managerState"] = {"processes": [
-      {key: process.get(key) for key in ("name", "running", "shouldBeRunning", "exitCode")}
-      for process in services["managerState"].get("processes", []) if process.get("shouldBeRunning") and not process.get("running")
-    ]}
   return services
 
 
@@ -418,6 +435,7 @@ def _car_identity(params: Params) -> dict[str, str] | None:
   return result
 
 
+@lru_cache(maxsize=1)
 def _live_version() -> dict[str, str]:
   # The live state must not stop when the commit date is unreadable, so it does not use getVersion().
   build_metadata = get_build_metadata()
@@ -426,7 +444,7 @@ def _live_version() -> dict[str, str]:
 
 
 def _live_state_snapshot(sm: messaging.SubMaster, params: Params) -> dict[str, Any]:
-  services = _live_services(sm)
+  has_live_cal = bool(sm.alive["extrinsicsCalibration"] and sm.valid["extrinsicsCalibration"] and sm.recv_frame["extrinsicsCalibration"] > 0)
   param_values = {}
   for key in LIVE_STATE_PARAM_KEYS:
     try:
@@ -440,7 +458,7 @@ def _live_state_snapshot(sm: messaging.SubMaster, params: Params) -> dict[str, A
     "params": param_values,
     "softwareUpdate": _software_update_state(params),
     "onboarding": onboarding_status(params),
-    "savedCalibration": _saved_calibration(params) if "extrinsicsCalibration" not in services else None,
+    "savedCalibration": _saved_calibration(params) if not has_live_cal else None,
     "offroadAlerts": offroad_alerts(params),
   }
 
@@ -450,20 +468,39 @@ class LiveStateSampler:
     self.sm, self.params = sm, params
     self.snapshot = None
     self.updated_at = 0.
+    self._service_cache: dict[str, tuple[tuple[int, bool, bool, bool], Any]] = {}
+    self._params_dir_key: tuple[int, int, bool] | None = None
+    self._navigation: dict[str, Any] | None = None
+    self._http_requests: list[str] | None = None
+
+  def _params_state_key(self) -> tuple[int, int, bool] | None:
+    has_live_cal = bool(self.sm.alive["extrinsicsCalibration"] and self.sm.valid["extrinsicsCalibration"]
+                        and self.sm.recv_frame["extrinsicsCalibration"] > 0)
+    try:
+      st = os.stat(self.params.get_param_path())
+      return (st.st_ino, st.st_mtime_ns, has_live_cal)
+    except (AttributeError, OSError, TypeError):
+      return None
 
   def sample(self):
     now = time.monotonic()
     self.sm.update(0)
-    if self.snapshot is None or now - self.updated_at >= 1:
+    dir_key = self._params_state_key()
+    params_changed = dir_key is None or dir_key != self._params_dir_key
+    if self.snapshot is None or (params_changed and now - self.updated_at >= 1) or now - self.updated_at >= 5:
       self.snapshot = _live_state_snapshot(self.sm, self.params)
       self.updated_at = now
-    navigation = RouteStore(self.params).state()
-    services = _live_services(self.sm)
+    if self._navigation is None or params_changed:
+      self._navigation = RouteStore(self.params).state()
+      self._http_requests = ProxyRequests(self.params).pending()
+      self._params_dir_key = dir_key
+    navigation = self._navigation
+    services = _live_services(self.sm, self._service_cache)
     if navigation.get("status") != "ready" or self.sm.logMonoTime["navInstruction"] / 1e9 < navigation.get("publishedAt", 0):
       services.pop("navInstruction", None)
     return {**self.snapshot, "services": services, "sampledAt": now,
             "params": {**self.snapshot["params"], "NavDestination": navigation.get("destination")},
-            "navigation": navigation, "httpRequests": ProxyRequests(self.params).pending()}
+            "navigation": navigation, "httpRequests": self._http_requests}
 
 
 @dispatcher.add_method(storage=_string, terms=either(one_of(None), _string), verification=either(one_of(None), _string))

@@ -735,9 +735,9 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   }
   sensor = std::make_unique<OS04C10>();
   LOG("cam %d: using OS04C10 RAW%d media path, %d CSI-2 lanes", cam_idx, sensor->bits_per_pixel, lanes);
-  // The four-lane mode retains the sensor's upstream black level.
-  // Only the two-lane table changes its black-level target to 128.
-  if (!driver) sensor->black_level = 128;
+  // Match each sensor mode's BLC target (0x4003: 0x40 for 4-lane driver, 0x80 for 2-lane road)
+  // before the ISP white-balance gains multiply any leftover pedestal into purple shadows.
+  sensor->black_level = driver ? 64 : 128;
   sensor->bayer_pattern = CAM_ISP_PATTERN_BAYER_RGRGRG;
   // RAW12: HTS=2140; PLL2=354 for driver and 340 for road cameras.
   // Scale EV by the exposure-line duration to retain the same metering policy.

@@ -186,6 +186,8 @@ def main():
   route_engine = AsiusRouteEngine(sm, pm)
   while True:
     route_engine.update()
+    if not route_engine.started and route_engine.route is None and route_engine.destination_request is None:
+      time.sleep(0.8)
     rk.keep_time()
 
 

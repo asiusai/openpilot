@@ -16,6 +16,7 @@ from openpilot.selfdrive.ui.soundd import (
   VOLUME_BASE,
   Soundd,
   check_selfdrive_timeout_alert,
+  shape_v0_sound,
 )
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
@@ -62,5 +63,21 @@ class TestSoundd(OpenpilotTestCase):
     s.offroad_speech = True
     offroad_out = s.get_sound_data(32)
     self.assertAlmostEqual(float(np.max(np.abs(offroad_out))), OFFROAD_SPEECH_VOLUME, places=6)
+
+  def test_shape_v0_sound_attenuates_sub_resonance_and_preserves_siren(self):
+    t = np.arange(4800, dtype=np.float32) / 48000.0
+    low = 0.25 * np.sin(2.0 * np.pi * 400.0 * t)
+    low_rms = float(np.sqrt(np.mean(shape_v0_sound(low) ** 2)))
+    self.assertLess(low_rms, 0.14)
+
+    chime = (0.15 * np.sin(2.0 * np.pi * 500.0 * t) + 0.20 * np.sin(2.0 * np.pi * 1450.0 * t)).astype(np.float32)
+    shaped_chime = shape_v0_sound(chime)
+    self.assertGreater(float(np.sqrt(np.mean(shaped_chime ** 2))), 0.25)
+    self.assertLessEqual(float(np.max(np.abs(shaped_chime))), 0.96)
+
+    siren = (0.85 * np.sign(np.sin(2.0 * np.pi * 1316.0 * t))).astype(np.float32)
+    shaped_siren = shape_v0_sound(siren)
+    self.assertLessEqual(float(np.max(np.abs(shaped_siren))), 0.99)
+    self.assertGreater(float(np.sqrt(np.mean(shaped_siren ** 2))), 0.75)
 
   # TODO: add test with micd for checking that soundd actually outputs sounds

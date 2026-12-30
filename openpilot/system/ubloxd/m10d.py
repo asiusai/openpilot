@@ -315,10 +315,10 @@ class Assistance:
     except OSError:
       cloudlog.exception('M10 assistance save failed')
 
-  def receive(self, frame: bytes) -> None:
+  def receive(self, frame: bytes, pvt: Ubx.NavPvt | None = None) -> None:
     kind, payload = frame[2:4], frame[6:-2]
     if kind == b'\x01\x07' and len(payload) == 92:
-      self.navigation(Ubx.NavPvt.from_bytes(payload))
+      self.navigation(pvt if pvt is not None else Ubx.NavPvt.from_bytes(payload))
     elif kind == MGA_DBD and self.dump is not None:
       self.dump.append(frame)
     elif kind == MGA_ACK and len(payload) == 8 and payload[3] == MGA_DBD[1] and self.dump is not None:
@@ -381,6 +381,7 @@ class Publisher:
     self.pm = pm
     self.parser = UbloxMsgParser()
     self.last_epoch: int | None = None
+    self.last_time_known = False
     self.last_sample = time.monotonic()
 
   def invalidate(self) -> None:
@@ -388,20 +389,24 @@ class Publisher:
     msg.gpsLocationExternal.source = 'ublox'
     self.pm.send('gpsLocationExternal', msg)
 
-  def publish(self, frame: bytes) -> None:
+  def publish(self, frame: bytes) -> Ubx.NavPvt | None:
     kind = frame[2:4]
     if kind == b'\x01\x07':
       if len(frame) != 100:
-        return
+        return None
       pvt = Ubx.NavPvt.from_bytes(frame[6:-2])
-      # iTOW wraps weekly. Duplicated or out-of-order epochs must not refresh a fix.
-      if self.last_epoch is not None and not 0 < (pvt.i_tow - self.last_epoch) % 604800000 < 302400000:
-        return
+      time_known = bool(pvt.valid & 3)
+      # iTOW wraps weekly. Duplicated or out-of-order epochs must not refresh a fix,
+      # while UTC assistance can step iTOW by more than half a week on startup.
+      if self.last_epoch is not None and time_known == self.last_time_known:
+        if (self.last_epoch - pvt.i_tow) % 604800000 < 60000:
+          return pvt
       self.last_epoch = pvt.i_tow
+      self.last_time_known = time_known
       self.last_sample = time.monotonic()
       result = self.parser.parse_frame(frame)
       if result is None:
-        return
+        return pvt
       _, msg = result
       gps = msg.gpsLocationExternal
       has_fix = bool(pvt.flags & 1) and pvt.fix_type == 3 and not pvt.flags3 & 1
@@ -413,10 +418,12 @@ class Publisher:
       if not time_valid:
         gps.unixTimestampMillis = 0
       self.pm.send('gpsLocationExternal', msg)
+      return pvt
     elif kind == b'\x01\x35' and len(frame) >= 16 and len(frame) == 16 + frame[11] * 12:
       result = self.parser.parse_frame(frame)
       if result is not None:
         self.pm.send(*result)
+    return None
 
 
 def run_receiver(tty: Serial, pm, name: str) -> None:
@@ -427,14 +434,14 @@ def run_receiver(tty: Serial, pm, name: str) -> None:
   assistance = Assistance(tty, name)
   try:
     while True:
-      frames = receiver.receive()
+      frames = receiver.receive(timeout=0.5)
       if frames:
         raw = messaging.new_message(None, valid=True)
         raw.ubloxRaw = b''.join(frames)
         pm.send('ubloxRaw', raw)
       for frame in frames:
-        publisher.publish(frame)
-        assistance.receive(frame)
+        pvt = publisher.publish(frame)
+        assistance.receive(frame, pvt=pvt)
       assistance.update()
       if time.monotonic() - publisher.last_sample > STALE_TIMEOUT:
         raise TimeoutError('M10 navigation output stalled')
@@ -445,14 +452,17 @@ def run_receiver(tty: Serial, pm, name: str) -> None:
 def main() -> None:
   signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
   pm = messaging.PubMaster(['gpsLocationExternal', 'ubloxGnss', 'ubloxRaw'])
-  while True:
-    if GNSS_PORT.exists():
-      try:
-        with GnssPower(), Serial(str(GNSS_PORT), baudrate=INIT_BAUDRATE, timeout=0.1, exclusive=True) as tty:
-          run_receiver(tty, pm, ASSIST_NAME)
-      except (OSError, ValueError, TimeoutError):
-        cloudlog.exception('M10 GNSS unavailable')
-    time.sleep(1)
+  try:
+    while True:
+      if GNSS_PORT.exists():
+        try:
+          with GnssPower(), Serial(str(GNSS_PORT), baudrate=INIT_BAUDRATE, timeout=0.1, exclusive=True) as tty:
+            run_receiver(tty, pm, ASSIST_NAME)
+        except (OSError, ValueError, TimeoutError):
+          cloudlog.exception('M10 GNSS unavailable')
+      time.sleep(1)
+  except KeyboardInterrupt:
+    pass
 
 
 if __name__ == '__main__':

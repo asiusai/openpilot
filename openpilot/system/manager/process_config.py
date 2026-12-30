@@ -133,7 +133,7 @@ procs = [
   PythonProcess("lagd", "openpilot.selfdrive.locationd.lagd", only_onroad),
   PythonProcess("ubloxd", "openpilot.system.ubloxd.ubloxd", ublox, enabled=COMMA_HARDWARE and not FAKE),
   PythonProcess("pigeond", "openpilot.system.ubloxd.pigeond", ublox, enabled=COMMA_HARDWARE and not FAKE),
-  PythonProcess("m10d", "openpilot.system.fake.fake_gps" if FAKE else "openpilot.system.ubloxd.m10d", always_run, enabled=ASIUS_HARDWARE),
+  PythonProcess("m10d", "openpilot.system.fake.fake_gps" if FAKE else "openpilot.system.ubloxd.m10d", only_onroad, enabled=ASIUS_HARDWARE),
   PythonProcess("plannerd", "openpilot.selfdrive.controls.plannerd", not_long_maneuver, enabled=not FAKE),
   PythonProcess("maneuversd", "openpilot.tools.longitudinal_maneuvers.maneuversd", long_maneuver, enabled=not FAKE),
   PythonProcess("lateral_maneuversd", "openpilot.tools.lateral_maneuvers.lateral_maneuversd", lat_maneuver, enabled=not FAKE),

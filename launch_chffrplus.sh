@@ -94,7 +94,11 @@ function launch {
 
   # start manager
   cd openpilot/system/manager
-  ./build.py
+  if [ -f /ASIUS ]; then
+    taskset -c 4-7 ./build.py
+  else
+    ./build.py
+  fi
   ./manager.py
 
   # if broken, keep on screen error

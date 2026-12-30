@@ -78,6 +78,8 @@ class StorageUploader(Uploader):
     self.client = StorageApiClient(storage_host, self.keys)
     self.retry_after: dict[str, float] = {}
     self.policy_retry_after = 0.0
+    self._synced_summaries: dict[str, tuple[int, int, int, int]] = {}
+    self._access_cache: tuple[Any, dict] | None = None
 
   def defer_storage_policy(self, error: Exception, path: str = "") -> None:
     if not isinstance(error, StorageError) or error.code not in PAUSE_ERRORS:
@@ -122,10 +124,18 @@ class StorageUploader(Uploader):
     if not path.exists():
       raise RuntimeError("Waiting for local route summary")
     marker = path.with_suffix('.uploaded')
+    p_stat = path.stat()
+    if marker.exists():
+      m_stat = marker.stat()
+      sig = (p_stat.st_mtime_ns, p_stat.st_size, m_stat.st_mtime_ns, m_stat.st_size)
+      if self._synced_summaries.get(route_id) == sig:
+        return
     content = path.read_bytes()
     fingerprint = hashlib.sha256(content).hexdigest()
     saved = json.loads(marker.read_text()) if marker.exists() else {}
     if saved.get('fingerprint') == fingerprint:
+      m_stat = marker.stat()
+      self._synced_summaries[route_id] = (p_stat.st_mtime_ns, p_stat.st_size, m_stat.st_mtime_ns, m_stat.st_size)
       return
     etag = {'etag': saved['etag']} if saved.get('etag') else {}
     state = self.sync_access()
@@ -153,6 +163,8 @@ class StorageUploader(Uploader):
             continue
         raise
     save_json(marker, {'fingerprint':fingerprint, 'etag':response.json()['etag']})
+    m_stat = marker.stat()
+    self._synced_summaries[route_id] = (p_stat.st_mtime_ns, p_stat.st_size, m_stat.st_mtime_ns, m_stat.st_size)
 
   def sync_summaries(self):
     for path in sorted((Path(self.root)/'.summaries').glob('*.json')):
@@ -180,21 +192,36 @@ class StorageUploader(Uploader):
 
   def sync_access(self) -> dict:
     # Peers with storage permission read recordings; peers with both storage and write may manage/publish them.
+    apps = load_authorized_apps()
+    raw_peers = tuple(
+      (key, app.get("storagePublicKey"), bool((app.get("permissions") or {}).get("write")))
+      for key, app in sorted(apps.items())
+      if (app.get("permissions") or {}).get("storage")
+    )
+    state_stat: tuple[int, int, int] | None = None
+    try:
+      st = os.stat(self.params.get_param_path(STATE_PARAM))
+      state_stat = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except (AttributeError, OSError, TypeError):
+      state_stat = None
+    cache_key = (raw_peers, state_stat, self.client.base_url)
+    if state_stat is not None and self._access_cache is not None and self._access_cache[0] == cache_key:
+      return self._access_cache[1]
+
     readers: list[dict[str, Any]] = []
     authorized_apps: list[str] = []
-    for key, app in sorted(load_authorized_apps().items()):
-      perms = app.get("permissions") or {}
-      if not perms.get("storage"):
-        continue
-      reader: dict[str, Any] = {"publicKey": key, "storagePublicKey": app.get("storagePublicKey")}
+    for key, storage_key, can_write in raw_peers:
+      reader: dict[str, Any] = {"publicKey": key, "storagePublicKey": storage_key}
       if not is_identity(key) or not can_wrap_for(reader):
         raise ValueError("Authorized app has no valid recording public key")
       readers.append(reader)
-      if perms.get("write"):
+      if can_write:
         authorized_apps.append(key)
     state = self.params.get(STATE_PARAM)
     state = initial_state(readers, authorized_apps) if not isinstance(state, dict) else update_state(state, readers, authorized_apps)
     if state.get("publishedVersion") == state["version"] and state.get("publishedHost") == self.client.base_url:
+      if state_stat is not None:
+        self._access_cache = (cache_key, state)
       return state
 
     try:
@@ -208,6 +235,7 @@ class StorageUploader(Uploader):
     state["publishedVersion"] = state["version"]
     state["publishedHost"] = self.client.base_url
     self.params.put(STATE_PARAM, state, block=True)
+    self._access_cache = None
     return state
 
   def do_upload(self, key: str, fn: str) -> requests.Response:
@@ -334,7 +362,7 @@ def main(exit_event: threading.Event | None = None) -> None:
 
     success = uploader.step(network_type, sm["deviceState"].networkMetered)
     if success is None:
-      backoff = 2
+      backoff = 5
     elif success:
       backoff = 0.1
     else:

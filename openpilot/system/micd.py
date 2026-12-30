@@ -32,6 +32,9 @@ def get_a_weighting_filter():
   # https://en.wikipedia.org/wiki/A-weighting
   freqs = np.fft.fftfreq(FFT_SAMPLES, d=1 / SAMPLE_RATE)
   A = 12194 ** 2 * freqs ** 4 / ((freqs ** 2 + 20.6 ** 2) * (freqs ** 2 + 12194 ** 2) * np.sqrt((freqs ** 2 + 107.7 ** 2) * (freqs ** 2 + 737.9 ** 2)))
+  if ASIUS_HARDWARE:
+    # Match comma four 16 kHz (8 kHz Nyquist) bandwidth and reject ultrasonic buck switching tones.
+    A[np.abs(freqs) > 8000] = 0
   return A / np.max(A)
 
 
