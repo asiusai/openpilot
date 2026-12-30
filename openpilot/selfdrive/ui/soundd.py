@@ -21,7 +21,7 @@ SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
 MIN_VOLUME = 0.1
-V0_VOLUME = 0.8
+OFFROAD_SPEECH_VOLUME = 0.8
 ALERT_RAMP_TIME = 4 # seconds to ramp critical alerts to max volume
 ALERT_MAX_TIME = 8 # seconds before critical alerts switch to the max sound
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
@@ -86,7 +86,8 @@ class Soundd:
 
     self.current_alert = AudibleAlert.none
     self.current_sound = AudibleAlert.none
-    self.current_volume = V0_VOLUME if HARDWARE.get_device_type() == "v0" else MIN_VOLUME
+    self.current_volume = MIN_VOLUME
+    self.offroad_speech = False
     self.current_sound_frame = 0
 
     self.ramp_start_volume = MIN_VOLUME
@@ -138,7 +139,7 @@ class Soundd:
           break
 
     critical = self.voice_critical or self.current_alert in critical_max_sounds
-    voice_volume = self.current_volume
+    voice_volume = OFFROAD_SPEECH_VOLUME if self.offroad_speech else self.current_volume
     mixed = self.voice.mix(ret * self.current_volume, voice_volume, critical)
     return self.pairing_speech.mix(mixed, voice_volume, critical)
 
@@ -182,8 +183,6 @@ class Soundd:
       self.selfdrive_timeout_alert = False
 
   def calculate_volume(self, weighted_db):
-    if HARDWARE.get_device_type() == "v0":
-      return V0_VOLUME
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
     return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
 
@@ -211,13 +210,13 @@ class Soundd:
         # freeze volume during alerts to avoid mic feedback increasing volume
         if sm.updated['soundPressure']:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
-        if ((sm.updated['soundPressure'] or HARDWARE.get_device_type() == 'v0') and
-            self.current_alert == AudibleAlert.none and not self.voice.playing and not self.pairing_speech.playing):
-          self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+          if self.current_alert == AudibleAlert.none and not self.voice.playing and not self.pairing_speech.playing:
+            self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
         self.get_audible_alert(sm)
         now = time.monotonic()
         onroad = not sm.seen['deviceState'] or sm['deviceState'].started
+        self.offroad_speech = not onroad
         state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] and now - sm.recv_time['selfdriveState'] < 1. else None
         self.voice_critical = (self.current_alert in critical_max_sounds or
                                (onroad and state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.critical))
