@@ -18,7 +18,9 @@
 
 namespace {
 
-constexpr unsigned int kInputBufferCount = 8;
+// Match or exceed VIPC_BUFFER_COUNT (18) so each VisionIPC DMABUF stays bound
+// to one V4L2 slot and vb2 reuses its SMMU attachment without remapping.
+constexpr unsigned int kInputBufferCount = 24;
 constexpr unsigned int kCaptureBufferCount = 8;
 
 bool ioctl_ok(int fd, unsigned long request, void *arg, const char *name) {
@@ -278,17 +280,7 @@ bool VenusEncoder::initialize() {
       input_request.count == 0) {
     return false;
   }
-  input_buffers.resize(input_request.count);
-  for (unsigned int i = 0; i < input_buffers.size(); ++i) {
-    input_buffers[i].allocate(input_size);
-    if (input_buffers[i].fd < 0) {
-      LOGE("failed to allocate Venus DMA input buffer %u", i);
-      return false;
-    }
-    input_buffers[i].init_yuv(in_width, in_height, input_stride,
-                              input_uv_offset);
-    free_input_buffers.push(i);
-  }
+  input_slots.resize(input_request.count);
 
   v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   if (!ioctl_ok(fd, VIDIOC_STREAMON, &type, "VIDIOC_STREAMON capture"))
@@ -332,11 +324,12 @@ void VenusEncoder::cleanup() {
       munmap(buffer.addr, buffer.len);
   }
   capture_buffers.clear();
-  for (auto &buffer : input_buffers) {
-    if (buffer.addr != nullptr && buffer.addr != MAP_FAILED)
-      buffer.free();
+  for (auto &slot : input_slots) {
+    if (slot.staging.addr != nullptr && slot.staging.addr != MAP_FAILED)
+      slot.staging.free();
   }
-  input_buffers.clear();
+  input_slots.clear();
+  in_flight_inputs = 0;
   close(fd);
   fd = -1;
   valid = false;
@@ -395,6 +388,67 @@ void VenusEncoder::request_keyframe() {
   }
 }
 
+bool VenusEncoder::can_direct_import(const VisionBuf *buf) const {
+  return buf != nullptr && buf->fd >= 0 && buf->addr != nullptr &&
+         buf->y == static_cast<uint8_t *>(buf->addr) && buf->uv != nullptr &&
+         buf->stride == input_stride &&
+         static_cast<size_t>(buf->uv - buf->y) == input_uv_offset &&
+         buf->len >= input_size;
+}
+
+bool VenusEncoder::acquire_input_slot(int preferred_fd, bool prefer_staging,
+                                      unsigned int &index) {
+  std::unique_lock lk(input_lock);
+  auto find_slot = [&]() -> int {
+    int free_unmatched = -1;
+    int free_lru = -1;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (unsigned int i = 0; i < input_slots.size(); ++i) {
+      const auto &slot = input_slots[i];
+      if (slot.in_use) continue;
+      if (preferred_fd >= 0 && slot.bound_fd == preferred_fd)
+        return static_cast<int>(i);
+      if (prefer_staging && slot.staging.fd >= 0) {
+        if (slot.bound_fd == slot.staging.fd) return static_cast<int>(i);
+        if (free_unmatched < 0) free_unmatched = static_cast<int>(i);
+      } else if (!prefer_staging && slot.bound_fd < 0 && slot.staging.fd < 0) {
+        if (free_unmatched < 0) free_unmatched = static_cast<int>(i);
+      } else if (prefer_staging && slot.bound_fd < 0 && free_unmatched < 0) {
+        free_unmatched = static_cast<int>(i);
+      }
+      if (slot.last_released < oldest_seq) {
+        oldest_seq = slot.last_released;
+        free_lru = static_cast<int>(i);
+      }
+    }
+    return free_unmatched >= 0 ? free_unmatched : free_lru;
+  };
+
+  int chosen = -1;
+  if (!input_cv.wait_for(lk, std::chrono::milliseconds(1000), [&] {
+        chosen = find_slot();
+        return chosen >= 0;
+      })) {
+    return false;
+  }
+  index = static_cast<unsigned int>(chosen);
+  input_slots[index].in_use = true;
+  in_flight_inputs.fetch_add(1);
+  return true;
+}
+
+void VenusEncoder::release_input_slot(unsigned int index) {
+  {
+    std::scoped_lock lk(input_lock);
+    if (index < input_slots.size() && input_slots[index].in_use) {
+      input_slots[index].in_use = false;
+      input_slots[index].last_released = ++release_seq;
+      if (in_flight_inputs.load() > 0) in_flight_inputs.fetch_sub(1);
+    }
+  }
+  input_cv.notify_all();
+}
+
 bool VenusEncoder::copy_input(VisionBuf *source, VisionBuf &destination) const {
   if (!sync_dma_buffer(source->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)) {
     LOGE("failed to begin Venus DMA buffer synchronization");
@@ -431,22 +485,42 @@ int VenusEncoder::encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) {
   if (!valid || !is_open)
     return -1;
 
-  unsigned int index;
-  if (!free_input_buffers.try_pop(index, 1000)) {
+  const bool direct = can_direct_import(buf);
+  unsigned int index = 0;
+  if (!acquire_input_slot(direct ? buf->fd : -1, !direct, index)) {
     LOGE("Venus encoder %s input queue timed out", encoder_info.publish_name);
     return -1;
   }
 
-  VisionBuf &input = input_buffers[index];
-  if (!copy_input(buf, input)) {
-    free_input_buffers.push(index);
-    return -1;
+  int input_fd = -1;
+  size_t input_len = 0;
+  if (direct) {
+    input_fd = buf->fd;
+    input_len = buf->len;
+  } else {
+    VisionBuf &staging = input_slots[index].staging;
+    if (staging.fd < 0) {
+      staging.allocate(input_size);
+      if (staging.fd < 0) {
+        LOGE("failed to allocate Venus DMA staging buffer %u", index);
+        release_input_slot(index);
+        return -1;
+      }
+      staging.init_yuv(in_width, in_height, input_stride, input_uv_offset);
+    }
+    if (!copy_input(buf, staging)) {
+      release_input_slot(index);
+      return -1;
+    }
+    input_fd = staging.fd;
+    input_len = staging.len;
   }
+  input_slots[index].bound_fd = input_fd;
 
   struct v4l2_plane plane = {};
   plane.bytesused = input_size;
-  plane.length = input.len;
-  plane.m.fd = input.fd;
+  plane.length = input_len;
+  plane.m.fd = input_fd;
   auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, plane, index);
   buffer.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
   buffer.timestamp.tv_sec = extra->timestamp_eof / 1000000000ULL;
@@ -459,7 +533,7 @@ int VenusEncoder::encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) {
     if (!ioctl_ok(fd, VIDIOC_QBUF, &buffer, "VIDIOC_QBUF input")) {
       extras.pop_back();
       outstanding.fetch_sub(1);
-      free_input_buffers.push(index);
+      release_input_slot(index);
       return -1;
     }
   }
@@ -551,13 +625,13 @@ void VenusEncoder::dequeue_handler() {
         struct v4l2_plane plane = {};
         auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, plane);
         if (!try_dequeue(fd, buffer)) break;
-        if (buffer.index >= input_buffers.size()) {
+        if (buffer.index >= input_slots.size()) {
           LOGE("Venus encoder returned invalid input index %u", buffer.index);
           outstanding = 0;
           stop_dequeue = true;
           break;
         }
-        free_input_buffers.push(buffer.index);
+        release_input_slot(buffer.index);
       }
     }
 
@@ -574,17 +648,15 @@ void VenusEncoder::encoder_close() {
     return;
 
   for (int i = 0;
-       i < 200 && (outstanding.load() > 0 ||
-                   free_input_buffers.size() < input_buffers.size());
+       i < 200 && (outstanding.load() > 0 || in_flight_inputs.load() > 0);
        ++i)
     util::sleep_for(10);
   bool timed_out = false;
-  if (outstanding.load() > 0 ||
-      free_input_buffers.size() < input_buffers.size()) {
+  if (outstanding.load() > 0 || in_flight_inputs.load() > 0) {
     LOGE("Venus encoder %s close timed out with %u frames outstanding and "
-         "%zu/%zu input buffers free",
+         "%u/%zu input buffers in flight",
          encoder_info.publish_name, outstanding.load(),
-         free_input_buffers.size(), input_buffers.size());
+         in_flight_inputs.load(), input_slots.size());
     outstanding = 0;
     timed_out = true;
   }

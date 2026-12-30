@@ -2,12 +2,12 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
 
-#include "common/queue.h"
 #include "system/loggerd/encoder/encoder.h"
 
 class VenusEncoder : public VideoEncoder {
@@ -27,11 +27,21 @@ private:
     size_t len = 0;
   };
 
+  struct InputSlot {
+    bool in_use = false;
+    int bound_fd = -1;
+    uint64_t last_released = 0;
+    VisionBuf staging;
+  };
+
   bool initialize();
   void cleanup();
   void dequeue_handler();
   bool queue_capture_buffer(unsigned int index);
   bool set_control(uint32_t id, int32_t value, bool required = true);
+  bool can_direct_import(const VisionBuf *buf) const;
+  bool acquire_input_slot(int preferred_fd, bool prefer_staging, unsigned int &index);
+  void release_input_slot(unsigned int index);
   bool copy_input(VisionBuf *source, VisionBuf &destination) const;
 
   int fd = -1;
@@ -50,12 +60,15 @@ private:
 
   std::atomic<bool> stop_dequeue = false;
   std::atomic<unsigned int> outstanding = 0;
+  std::atomic<unsigned int> in_flight_inputs = 0;
   std::thread dequeue_thread;
   std::mutex extras_lock;
   std::condition_variable extras_cv;
   std::deque<VisionIpcBufExtra> extras;
-  SafeQueue<unsigned int> free_input_buffers;
+  std::mutex input_lock;
+  std::condition_variable input_cv;
+  uint64_t release_seq = 0;
   std::vector<CaptureBuffer> capture_buffers;
-  std::vector<VisionBuf> input_buffers;
+  std::vector<InputSlot> input_slots;
   std::vector<capnp::byte> codec_header;
 };
