@@ -30,8 +30,9 @@ public:
   }
 
   static int get_ir_power(int automatic) {
-    // Automatic exposure uses at most 100 mA of the controller's 185 mA full scale.
-    return std::clamp(automatic, 0, 100) * 100 / 185;
+    // Automatic exposure uses at most 150 mA of the controller's 185 mA full scale
+    // (81%, 300 mA total across CAM2 and CAM3, within the 0.5 A per-board CN1 budget).
+    return std::clamp(automatic, 0, 100) * 150 / 185;
   }
 
   static std::map<std::string, std::string> get_init_logs(bool = false) {
