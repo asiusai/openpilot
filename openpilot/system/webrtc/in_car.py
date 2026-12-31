@@ -46,7 +46,9 @@ class InCarTelemetry:
     self.wide = False
     self.alerts = []
     self.alerts_updated = 0.0
+    self._alerts_params_mtime: int | None = None
     self._service_cache: dict[str, tuple[int, dict | None]] = {}
+    self._confidence_cache: tuple[int, float | None] = (-1, None)
     self._params_dir = self.params.get_param_path()
     self._params_mtime: int | None = None
     self._is_metric = False
@@ -61,6 +63,35 @@ class InCarTelemetry:
       self._is_metric = self.params.get_bool('IsMetric')
       self._always_on_dm = self.params.get_bool('AlwaysOnDM')
       self._params_mtime = mtime
+
+  @staticmethod
+  def _extract_service(name: str, msg, fields: list[str]) -> dict | None:
+    if name == 'modelV2':
+      # Avoid serializing all of ModelDataV2 (~85% unused fields) at 20 Hz.
+      if not (len(msg.position.x) and len(msg.laneLines) and len(msg.laneLineProbs) and len(msg.roadEdges) and len(msg.roadEdgeStds)):
+        return None
+      return {
+        'position': msg.position.to_dict(),
+        'laneLines': [line.to_dict() for line in msg.laneLines],
+        'laneLineProbs': list(msg.laneLineProbs),
+        'roadEdges': [edge.to_dict() for edge in msg.roadEdges],
+        'roadEdgeStds': list(msg.roadEdgeStds),
+      }
+    if name == 'carState':
+      return {
+        'vEgo': msg.vEgo,
+        'vEgoCluster': msg.vEgoCluster,
+        'vCruiseCluster': msg.vCruiseCluster,
+        'steeringAngleDeg': msg.steeringAngleDeg,
+        'leftBlinker': msg.leftBlinker,
+        'rightBlinker': msg.rightBlinker,
+      }
+    values = msg.to_dict()
+    if name == 'deviceState':
+      values['usbState'] = {'connected': msg.usbState.connected}
+    if name == 'extrinsicsCalibration' and not all(key in values for key in ('rpyCalib', 'wideFromDeviceEuler', 'calStatus')):
+      return None
+    return {key: values[key] for key in fields if key in values}
 
   def snapshot(self) -> dict:
     self.sm.update(0)
@@ -79,15 +110,7 @@ class InCarTelemetry:
       if cached is not None and cached[0] == mono_ns:
         entry = cached[1]
       else:
-        values = self.sm[name].to_dict()
-        if name == 'deviceState':
-          values['usbState'] = {'connected': self.sm[name].usbState.connected}
-        if name == 'modelV2' and not all(key in values for key in FIELDS[name]):
-          entry = None
-        elif name == 'extrinsicsCalibration' and not all(key in values for key in ('rpyCalib', 'wideFromDeviceEuler', 'calStatus')):
-          entry = None
-        else:
-          entry = {key: values[key] for key in fields if key in values}
+        entry = self._extract_service(name, self.sm[name], fields)
         self._service_cache[name] = (mono_ns, entry)
       if entry is not None:
         services[name] = entry
@@ -95,8 +118,9 @@ class InCarTelemetry:
     started = ds.get('started', False)
     if started and not self.was_started:
       self.started_at = now
-    model_seen = self.sm.seen['modelV2'] and self.sm.logMonoTime['modelV2'] / 1e9 > self.started_at
-    model_fresh = model_seen and self.sm.valid['modelV2'] and now - self.sm.logMonoTime['modelV2'] / 1e9 < 1
+    model_mono = self.sm.logMonoTime['modelV2']
+    model_seen = self.sm.seen['modelV2'] and model_mono / 1e9 > self.started_at
+    model_fresh = model_seen and self.sm.valid['modelV2'] and now - model_mono / 1e9 < 1
     self.was_started = started
     alert = services.get('selfdriveState')
     if started and alert is None:
@@ -112,16 +136,23 @@ class InCarTelemetry:
       alert = {key: value for key, value in alert.items() if key.startswith('alert')}
     confidence = None
     if model_fresh:
-      predictions = self.sm['modelV2'].meta.disengagePredictions
-      confidence = (1 - max(predictions.brakeDisengageProbs or [1])) * (1 - max(predictions.steerOverrideProbs or [1]))
+      if self._confidence_cache[0] == model_mono:
+        confidence = self._confidence_cache[1]
+      else:
+        predictions = self.sm['modelV2'].meta.disengagePredictions
+        confidence = (1 - max(predictions.brakeDisengageProbs or [1])) * (1 - max(predictions.steerOverrideProbs or [1]))
+        self._confidence_cache = (model_mono, confidence)
     torque = None
     if self.sm.seen['carOutput'] and self.sm.valid['carOutput'] and now - self.sm.logMonoTime['carOutput'] / 1e9 < 1:
       torque = -self.sm['carOutput'].actuatorsOutput.torque
     if now - self.alerts_updated > 1:
-      self.alerts = []
-      if not started:
+      if started:
+        self.alerts = []
+        self._alerts_params_mtime = None
+      elif self._params_mtime is None or self._params_mtime != self._alerts_params_mtime:
         self.alerts = [{**alert, 'text': alert['text'][:1024]} for alert in offroad_alerts(self.params)]
         self.alerts.sort(key=lambda alert: -alert['severity'])
+        self._alerts_params_mtime = self._params_mtime
       self.alerts_updated = now
     car = services.get('carState', {})
     if car.get('vEgo', 0) < 5:

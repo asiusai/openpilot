@@ -71,17 +71,14 @@ kj::Array<uint8_t> get_raw_frame_image(const CameraBuf *b) {
 }
 
 float calculate_exposure_value(const CameraBuf *b, Rect ae_xywh, int x_skip, int y_skip) {
-  return calculate_exposure_value(b->cur_yuv_buf->y, b->out_img_width, ae_xywh, x_skip, y_skip);
-}
-
-float calculate_exposure_value(const uint8_t *pix_ptr, int stride, Rect ae_xywh, int x_skip, int y_skip) {
   int lum_med;
   uint32_t lum_binning[256] = {0};
+  const uint8_t *pix_ptr = b->cur_yuv_buf->y;
 
   unsigned int lum_total = 0;
   for (int y = ae_xywh.y; y < ae_xywh.y + ae_xywh.h; y += y_skip) {
     for (int x = ae_xywh.x; x < ae_xywh.x + ae_xywh.w; x += x_skip) {
-      uint8_t lum = pix_ptr[(y * stride) + x];
+      uint8_t lum = pix_ptr[(y * b->out_img_width) + x];
       lum_binning[lum]++;
       lum_total += 1;
     }

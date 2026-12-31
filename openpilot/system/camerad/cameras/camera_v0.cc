@@ -1032,6 +1032,62 @@ void CameraState::update_camera_exposure(float grey_frac, std::vector<i2c_random
   }
 }
 
+// 4-way unrolled luminance median histogram avoiding ARM64 store-to-load forwarding stalls on smooth scenes.
+static float calculate_exposure_value_fast(const uint8_t * __restrict pix_ptr, int stride, Rect ae_xywh, int x_skip, int y_skip) {
+  if (ae_xywh.w <= 0 || ae_xywh.h <= 0 || x_skip <= 0 || y_skip <= 0) return 0.0f;
+  uint32_t h0[256] = {0}, h1[256] = {0}, h2[256] = {0}, h3[256] = {0};
+  const int y_end = ae_xywh.y + ae_xywh.h;
+  const int x_end = ae_xywh.x + ae_xywh.w;
+  const unsigned int n_rows = static_cast<unsigned int>((ae_xywh.h + y_skip - 1) / y_skip);
+  const unsigned int n_cols = static_cast<unsigned int>((ae_xywh.w + x_skip - 1) / x_skip);
+  const unsigned int lum_total = n_rows * n_cols;
+
+  if (x_skip == 2) {
+    for (int y = ae_xywh.y; y < y_end; y += y_skip) {
+      const uint8_t * __restrict row = pix_ptr + static_cast<size_t>(y) * stride;
+      int x = ae_xywh.x;
+      for (; x + 7 < x_end; x += 8) {
+        uint64_t w;
+        memcpy(&w, row + x, sizeof(w));
+        h0[w & 0xff]++;
+        h1[(w >> 16) & 0xff]++;
+        h2[(w >> 32) & 0xff]++;
+        h3[(w >> 48) & 0xff]++;
+      }
+      for (; x < x_end; x += 2) {
+        h0[row[x]]++;
+      }
+    }
+  } else {
+    const int step4 = x_skip * 4;
+    for (int y = ae_xywh.y; y < y_end; y += y_skip) {
+      const uint8_t * __restrict row = pix_ptr + static_cast<size_t>(y) * stride;
+      int x = ae_xywh.x;
+      for (; x + x_skip * 3 < x_end; x += step4) {
+        h0[row[x]]++;
+        h1[row[x + x_skip]]++;
+        h2[row[x + x_skip * 2]]++;
+        h3[row[x + x_skip * 3]]++;
+      }
+      for (; x < x_end; x += x_skip) {
+        h0[row[x]]++;
+      }
+    }
+  }
+
+  for (int i = 0; i < 256; i++) {
+    h0[i] += h1[i] + h2[i] + h3[i];
+  }
+
+  unsigned int lum_cur = 0;
+  int lum_med;
+  for (lum_med = 255; lum_med >= 0; lum_med--) {
+    lum_cur += h0[lum_med];
+    if (lum_cur >= lum_total / 2) break;
+  }
+  return lum_med / 256.0f;
+}
+
 void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector<i2c_random_wr_payload> &pending_regs) {
   if (buf_idx < 0 || buf_idx >= camera.n_bufs) {
     LOGE("cam %d: invalid V4L2 buffer index %d (n_bufs=%d)", camera.cc.camera_num, buf_idx, camera.n_bufs);
@@ -1045,16 +1101,24 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector
   VisionBuf *capture = camera.zero_copy ? camera.vipc_buffers[buf_idx] : &camera.vfe_buffers[buf_idx];
   capture->sync(VISIONBUF_SYNC_FROM_DEVICE);
   const uint8_t *nv12 = (const uint8_t *)capture->addr;
+
+  // On the zero-copy path, deliver the immutable frame to VisionIPC consumers (modeld, encoderd)
+  // before running exposure metering so histogram scanning adds zero latency to SOF->VIPC.
+  if (publish && camera.zero_copy) {
+    VisionIpcBufExtra extra = {frame_id, timestamp, timestamp_eof};
+    capture->set_frame_id(frame_id);
+    camera.vipc_server->send(capture, &extra, false);
+  }
+
   float grey = 0.5f;
   if (ae_xywh.w > 0 && ae_xywh.h > 0) {
-    grey = calculate_exposure_value(nv12, camera.stride, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4);
+    grey = calculate_exposure_value_fast(nv12, camera.stride, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4);
   }
   update_camera_exposure(grey, pending_regs);
   if (!publish) return;
 
-  VisionBuf *vb = capture;
   if (!camera.zero_copy) {
-    vb = camera.vipc_server->get_buffer(camera.stream_type);
+    VisionBuf *vb = camera.vipc_server->get_buffer(camera.stream_type);
     uint8_t *published = (uint8_t *)vb->addr;
     if (camera.stride == camera.vipc_stride) {
       memcpy(published, nv12, (size_t)camera.stride * camera.output_height);
@@ -1070,11 +1134,10 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector
       }
     }
     vb->sync(VISIONBUF_SYNC_TO_DEVICE);
+    VisionIpcBufExtra extra = {frame_id, timestamp, timestamp_eof};
+    vb->set_frame_id(frame_id);
+    camera.vipc_server->send(vb, &extra, false);
   }
-
-  VisionIpcBufExtra extra = {frame_id, timestamp, timestamp_eof};
-  vb->set_frame_id(frame_id);
-  camera.vipc_server->send(vb, &extra, false);
 
   MessageBuilder msg;
   auto framed = (msg.initEvent().*camera.cc.init_camera_state)();

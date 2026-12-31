@@ -48,6 +48,7 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
     self._seen_keyframe = False
     self._last_keyframe_request = 0.0
     self.video_enabled = video_enabled
+    self._enabled_event: asyncio.Event | None = None
 
   def stop(self) -> None:
     super().stop()
@@ -64,6 +65,11 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
     self.video_enabled = enabled
     if not enabled:
       self._seen_keyframe = False
+    if self._enabled_event is not None:
+      if enabled:
+        self._enabled_event.set()
+      else:
+        self._enabled_event.clear()
 
   def request_keyframe(self, force: bool = False) -> None:
     now = time.monotonic()
@@ -88,9 +94,12 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
 
   async def recv(self):
     while True:
-      # while video is disabled, pause here without returning
+      # while video is disabled, wait on an event instead of spinning at 200 Hz
       if not self.video_enabled:
-        await asyncio.sleep(0.005)
+        if self._enabled_event is None:
+          self._enabled_event = asyncio.Event()
+        if not self.video_enabled:
+          await self._enabled_event.wait()
         continue
 
       assert self._sock is not None

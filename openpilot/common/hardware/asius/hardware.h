@@ -20,7 +20,7 @@ public:
     // get_ir_power applies the automatic limit before the safety checks.
     static int last_brightness = -1;
     const int brightness = std::clamp(percent, 0, 100);
-    if (brightness == 0 && last_brightness == 0) {
+    if (brightness == last_brightness) {
       return;
     }
     for (int camera : {2, 3}) {
