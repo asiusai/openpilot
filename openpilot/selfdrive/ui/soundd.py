@@ -36,7 +36,9 @@ if HARDWARE.get_device_type() == "tizi":
   VOLUME_BASE = 10
 elif HARDWARE.get_device_type() == "v0":
   # Match comma four micd road loudness (v0 DFSDM FOSR=50 vs c4 FOSR=55, -3.3 dB)
+  # and keep quiet-cabin alerts audible on the open-back 16x9 mm speaker (~4-7 dB quieter than c4).
   AMBIENT_DB = 19
+  VOLUME_BASE = 5
 
 V0_HPF_HZ = 800.0
 V0_PRESENCE_HZ = 1450.0
