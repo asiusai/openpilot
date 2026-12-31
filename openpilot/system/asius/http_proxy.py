@@ -83,13 +83,27 @@ class ProxyRequests:
     base = Path(root) if root is not None else (Path(Paths.shm_path()) / f"asius-{os.getuid()}")
     self.path = base / f"asius-proxy-{namespace}.sqlite3"
     self._empty_token: tuple[int, int, int, bytes] | None = None
+    self._db_missing = False
+
+  def _part_path(self, request_id: str) -> Path:
+    return self.path.parent / f"{request_id}.part"
 
   def _db_token(self) -> tuple[int, int, int, bytes] | None:
     try:
-      fd = os.open(self.path, os.O_RDONLY)
+      st = os.stat(self.path)
     except FileNotFoundError:
       self._empty_token = None
+      self._db_missing = True
       return None
+    except OSError:
+      self._db_missing = False
+      return None
+    self._db_missing = False
+    stat_token = (st.st_ino, st.st_size, st.st_mtime_ns)
+    if self._empty_token is not None and self._empty_token[:3] == stat_token:
+      return self._empty_token
+    try:
+      fd = os.open(self.path, os.O_RDONLY)
     except OSError:
       return None
     try:
@@ -143,7 +157,7 @@ class ProxyRequests:
     token = self._db_token()
     if token is not None and token == self._empty_token:
       return []
-    if token is None and not self.path.exists():
+    if self._db_missing:
       return []
     now = time.monotonic()
     try:
@@ -216,6 +230,7 @@ class ProxyRequests:
     finally:
       with self.database() as db:
         db.execute("DELETE FROM requests WHERE id = ?", (request_id,))
+      self._part_path(request_id).unlink(missing_ok=True)
 
   def claim(self, peer: str, requestId: str) -> dict[str, Any]:
     if not isinstance(peer, str):
@@ -227,6 +242,8 @@ class ProxyRequests:
       if not self.current(row) or row["done"] or row["lease_until"] >= time.monotonic():
         return {"accepted": False}
       lease = secrets.token_hex(16)
+      with self._part_path(requestId).open("wb"):
+        pass
       db.execute(
         "UPDATE requests SET owner = ?, lease = ?, lease_until = ?, status = 0, total = 0, digest = '', data = ? WHERE id = ?",
         (peer, lease, time.monotonic() + LEASE_SECONDS, b"", requestId),
@@ -295,17 +312,36 @@ class ProxyRequests:
       row = db.execute("SELECT * FROM requests WHERE id = ?", (requestId,)).fetchone()
       if (not self.current(row) or row["done"] or row["owner"] != peer or row["lease"] != lease or row["lease_until"] < time.monotonic()):
         raise ValueError("Proxy request expired")
-      if offset != len(row["data"]) or (offset and (row["status"], row["total"], row["digest"]) != (status, total, digest)):
+      part_path = self._part_path(requestId)
+      try:
+        current_size = part_path.stat().st_size
+      except OSError:
+        raise ValueError("Proxy request expired") from None
+      if offset != current_size or (offset and (row["status"], row["total"], row["digest"]) != (status, total, digest)):
         raise ValueError("Proxy response changed")
-      data = row["data"] + part
-      done = len(data) == total
-      if done and hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("Proxy response integrity check failed")
+      try:
+        with part_path.open("r+b") as output:
+          if output.seek(0, os.SEEK_END) != offset:
+            raise ValueError("Proxy response changed")
+          output.write(part)
+          output.flush()
+          total_received = output.tell()
+          done = total_received == total
+          data = b""
+          if done:
+            output.seek(0)
+            if hashlib.file_digest(output, "sha256").hexdigest() != digest:
+              output.truncate(offset)
+              raise ValueError("Proxy response integrity check failed")
+            output.seek(0)
+            data = output.read()
+      except OSError:
+        raise ValueError("Proxy request expired") from None
       db.execute(
         "UPDATE requests SET status = ?, total = ?, digest = ?, data = ?, done = ?, lease_until = ? WHERE id = ?",
         (status, total, digest, data, done, time.monotonic() + LEASE_SECONDS, requestId),
       )
-      return {"nextOffset": len(data), "done": done}
+      return {"nextOffset": total_received, "done": done}
 
   def methods(self, peer: str) -> dict[str, Any]:
     def claimHttpRequest(requestId: str) -> dict[str, Any]:

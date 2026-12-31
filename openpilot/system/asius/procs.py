@@ -1,0 +1,105 @@
+"""Asius changes to the manager process list. process_config.py calls apply_asius_procs() on the stock list."""
+import os
+from collections.abc import Sequence
+
+from opendbc.car.structs import car
+from openpilot.common.hardware import ASIUS_HARDWARE, PC
+from openpilot.common.params import Params
+from openpilot.system.manager.process import ManagerProcess, NativeProcess, PythonProcess
+
+FAKE = os.getenv("FAKE_HARDWARE") == "1" or os.path.exists(os.getenv("ASIUS_FAKE_FLAG", "/data/fake_hardware"))
+# A Dragon runs the stock loops of modeld and dmonitoringmodeld with its models on the NPU
+NPU_OR_MODELD = "npu" if ASIUS_HARDWARE else "modeld"
+
+
+def offroad_camera_ready() -> bool:
+  # hardwared restores these CPUs asynchronously when a headless preview starts.
+  return not ASIUS_HARDWARE or {6, 7}.issubset(os.sched_getaffinity(0))
+
+def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started or (params.get_bool("IsDriverViewEnabled") and offroad_camera_ready())
+
+def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return params.get_bool("IsLiveStreaming") and (started or offroad_camera_ready())
+
+def sound(started: bool, params: Params, CP: car.CarParams) -> bool:
+  from openpilot.system.asius.vamos import pairing_sound_active
+  return driverview(started, params, CP) or params.get_bool("VoiceAlertsEnabled") or pairing_sound_active()
+
+def navd(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Asius v0 has no screen. navd also serves the app there, on every drive and offroad when navigation is on.
+  if ASIUS_HARDWARE:
+    return started or params.get_bool("NavigationEnabled")
+  return started and params.get_bool("NavigationEnabled")
+
+def storage_upload(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return not PC and params.get_bool("StorageUploadEnabled")
+
+def m10d(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # m10d publishes gpsLocationExternal, like ubloxd on comma hardware (see ublox() in process_config.py)
+  if not params.get_bool("UbloxAvailable"):
+    params.put_bool("UbloxAvailable", True, block=True)
+  return started
+
+
+def _insert_after(procs: list[ManagerProcess], name: str, proc: ManagerProcess) -> None:
+  idx = next((i for i, p in enumerate(procs) if p.name == name), len(procs) - 1)
+  procs.insert(idx + 1, proc)
+
+
+def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
+  # process_config.py is still loading here, but everything above the hook already exists
+  from openpilot.system.manager.process_config import always_run, logging, notcar, or_
+
+  out = list(procs)
+  by_name = {p.name: p for p in out}
+
+  def python(name: str, module: str | None = None, should_run=None, enabled: bool | None = None) -> None:
+    p = by_name[name]
+    assert isinstance(p, PythonProcess)
+    if module is not None:
+      p.module = module
+    if should_run is not None:
+      p.should_run = should_run
+    if enabled is not None:
+      p.enabled = enabled
+
+  # Asius has no comma services: athena and the comma uploader are replaced by appd and the storage uploader
+  by_name["manage_athenad"].enabled = False
+  by_name["uploader"].enabled = False
+  _insert_after(out, "manage_athenad", PythonProcess("appd", "openpilot.system.asius.appd", always_run, enabled=ASIUS_HARDWARE))
+  _insert_after(out, "uploader", PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run))
+  _insert_after(out, "route_summaryd", PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload))
+
+  # the app connects through webrtcd at any time, also to view CAN and settings
+  python("webrtcd", "openpilot.system.asius.webrtcd", always_run)
+  python("soundd", "openpilot.selfdrive.v0.soundd" if ASIUS_HARDWARE else None, sound)
+  python("navd", "openpilot.selfdrive.v0.navd" if ASIUS_HARDWARE else None, navd)
+  python("updated", "openpilot.system.updated.manual" if ASIUS_HARDWARE else None, always_run)
+  _insert_after(out, "soundd", PythonProcess("ledd", "openpilot.selfdrive.v0.ledd", always_run, enabled=ASIUS_HARDWARE))
+  _insert_after(out, "pigeond", PythonProcess("m10d", "openpilot.system.ubloxd.m10d", m10d, enabled=ASIUS_HARDWARE))
+
+  if ASIUS_HARDWARE:
+    encoderd = by_name["encoderd"]
+    assert isinstance(encoderd, NativeProcess)
+    encoderd.should_run = logging
+    stream_encoderd = by_name["stream_encoderd"]
+    assert isinstance(stream_encoderd, NativeProcess)
+    stream_encoderd.should_run = or_(livestream, notcar)
+    camerad = by_name["camerad"]
+    assert isinstance(camerad, NativeProcess)
+    camerad.should_run = or_(driverview, livestream)
+    python("webcamerad", should_run=driverview)
+    python("dmonitoringd", should_run=driverview)
+    python("dmonitoringmodeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.dmonitoringmodeld", driverview)
+    python("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld")
+    python("timed", "openpilot.selfdrive.v0.timed")
+    python("micd", "openpilot.selfdrive.v0.micd")
+    python("sensord", "openpilot.selfdrive.v0.sensord")
+    python("mapsd", "openpilot.selfdrive.v0.mapsd")
+    python("ui", enabled=False)
+
+  if FAKE:
+    from openpilot.system.fake.state import apply_fake_procs
+    out = apply_fake_procs(out)
+  return out

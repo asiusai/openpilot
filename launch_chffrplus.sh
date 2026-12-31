@@ -43,7 +43,7 @@ function launch {
     if [ $? -eq 0 ]; then
       echo "${DIR} has been modified, skipping overlay update installation"
     else
-      if [ -f "${STAGING_ROOT}/finalized/.overlay_consistent" ] && [ -f "${STAGING_ROOT}/finalized/.install_requested" ]; then
+      if [ -f "${STAGING_ROOT}/finalized/.overlay_consistent" ]; then
         if [ ! -d /data/safe_staging/old_openpilot ]; then
           echo "Valid overlay update found, installing"
           LAUNCHER_LOCATION="${BASH_SOURCE[0]}"
@@ -51,13 +51,6 @@ function launch {
           mv "$DIR" /data/safe_staging/old_openpilot
           mv "${STAGING_ROOT}/finalized" "$DIR"
           cd "$DIR"
-          rm -f .install_requested .vamos_update_pending
-          if [ -f "$DIR/launch.sh" ]; then
-            chmod 0755 "$DIR/launch.sh"
-            if [ ! -L /data/launch.sh ] && [ -w /data/launch.sh ]; then
-              cp "$DIR/launch.sh" /data/launch.sh && chmod 0755 /data/launch.sh
-            fi
-          fi
           # releases before the openpilot/ move can't swap AGNOS on newer AGNOS, use ours
           [ ! -L system/hardware/tici/agnos.json ] && /data/safe_staging/old_openpilot/openpilot/common/hardware/comma/agnos.py --verify system/hardware/tici/agnos.json && sudo reboot
 
@@ -94,11 +87,7 @@ function launch {
 
   # start manager
   cd openpilot/system/manager
-  if [ -f /ASIUS ]; then
-    if [ -n "${FORCE_BUILD:-}" ] || [ ! -x ./build_check ] || ! ./build_check "$DIR/.build_stamp"; then
-      ./build.py
-    fi
-  elif [ ! -f "$DIR/prebuilt" ]; then
+  if [ ! -f "$DIR/prebuilt" ]; then
     ./build.py
   fi
   ./manager.py

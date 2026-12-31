@@ -73,11 +73,13 @@ class InCarTelemetry:
       # Avoid serializing all of ModelDataV2 (~85% unused fields) at 20 Hz.
       if not (len(msg.position.x) and len(msg.laneLines) and len(msg.laneLineProbs) and len(msg.roadEdges) and len(msg.roadEdgeStds)):
         return None
+      def path(points):
+        return {'x': list(points.x), 'y': list(points.y), 'z': list(points.z)}
       return {
-        'position': msg.position.to_dict(),
-        'laneLines': [line.to_dict() for line in msg.laneLines],
+        'position': path(msg.position),
+        'laneLines': [path(line) for line in msg.laneLines],
         'laneLineProbs': list(msg.laneLineProbs),
-        'roadEdges': [edge.to_dict() for edge in msg.roadEdges],
+        'roadEdges': [path(edge) for edge in msg.roadEdges],
         'roadEdgeStds': list(msg.roadEdgeStds),
       }
     if name == 'carState':
@@ -122,7 +124,15 @@ class InCarTelemetry:
         'lockoutMinutesRemaining': msg.lockoutMinutesRemaining,
       }
       if msg._has('visionPolicyState'):
-        out['visionPolicyState'] = msg.visionPolicyState.to_dict()
+        vision = msg.visionPolicyState
+        state = {}
+        for field in ('faceDetected', 'isDistracted', 'awarenessPercent'):
+          if vision._has(field):
+            state[field] = getattr(vision, field)
+        if vision._has('pose'):
+          pose = vision.pose
+          state['pose'] = {field: getattr(pose, field) for field in ('pitch', 'yaw') if pose._has(field)}
+        out['visionPolicyState'] = state
       return out
     if name == 'extrinsicsCalibration':
       if not (msg._has('rpyCalib') and msg._has('wideFromDeviceEuler')):

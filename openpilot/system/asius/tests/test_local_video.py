@@ -7,7 +7,7 @@ from unittest import mock
 from openpilot.system.asius import local_video
 from openpilot.system.asius.appd import peer_methods
 from openpilot.system.athena.rpc import handle
-from openpilot.system.webrtc import helpers
+from openpilot.system.asius import webrtcd
 
 LEASE = 'a' * 48
 OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridgeServicesOut': [], 'inCar': True}
@@ -25,8 +25,8 @@ class TestLocalVideo(unittest.TestCase):
       wifi,
       post,
       mock.patch.object(local_video, 'wifi', wifi),
-      mock.patch.object(helpers, 'wait_for_webrtcd', mock.Mock()),
-      mock.patch.object(helpers, 'post_stream_request', post),
+      mock.patch.object(webrtcd, 'wait_for_webrtcd', mock.Mock()),
+      mock.patch.object(webrtcd, 'post_stream_request', post),
     )
 
   def test_local_stream_checks_the_lease_and_answers_on_the_hotspot(self):

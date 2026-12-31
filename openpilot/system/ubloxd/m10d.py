@@ -21,7 +21,6 @@ from datetime import datetime, UTC
 from pathlib import Path
 
 from openpilot.cereal import messaging
-from openpilot.common.gpio import TLMM
 from openpilot.common.serial import Serial
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import atomic_write
@@ -31,6 +30,7 @@ from openpilot.system.ubloxd.ubx import Ubx
 
 
 GNSS_PORT = Path('/dev/gnss')
+TLMM = '/sys/bus/platform/devices/f100000.pinctrl'
 GNSS_PWR_EN_GPIO = 56
 POWER_ON_DELAY = 0.1
 INIT_BAUDRATE = 38400

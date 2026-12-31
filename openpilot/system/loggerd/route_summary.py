@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import fastcapnp as capnp
@@ -340,13 +341,17 @@ def summary_files(directory):
   return files
 
 
-def load_parsed(path):
-  """Read which logs are already parsed into the saved segments. A missing or bad file means none."""
-  try:
-    value = json.loads(path.read_text())
-    return value['segments'] if value['version'] == PARSER_VERSION and isinstance(value['segments'], dict) else {}
-  except Exception:
-    return {}
+def load_segments(value):
+  """Return saved summaries and fingerprints from a versioned .segments document."""
+  if not isinstance(value, dict) or value.get('version') != PARSER_VERSION or not isinstance(value.get('segments'), dict):
+    return {}, {}
+  summaries, fingerprints = {}, {}
+  for segment, entry in value['segments'].items():
+    if not isinstance(entry, dict) or not isinstance(entry.get('summary'), dict) or not isinstance(entry.get('fingerprint'), list):
+      continue
+    summaries[segment] = entry['summary']
+    fingerprints[segment] = entry['fingerprint']
+  return summaries, fingerprints
 
 
 def process_name(pid):
@@ -368,6 +373,32 @@ class SummaryCollector:
     self.routes = {}
     # Route -> logs parsed in this run and not saved yet. A failed save must not parse them again.
     self.unsaved = {}
+    # Avoid reparsing the route summary dictionaries on every collector pass.
+    self.route_json_cache: dict[Path, tuple[tuple[int, int], Any]] = {}
+
+  def read_route_json(self, path):
+    path = Path(path)
+    try:
+      st = path.stat()
+    except OSError:
+      self.route_json_cache.pop(path, None)
+      return None
+    fingerprint = (st.st_mtime_ns, st.st_size)
+    cached = self.route_json_cache.get(path)
+    if cached is not None and cached[0] == fingerprint:
+      return cached[1]
+    try:
+      value = json.loads(path.read_text())
+    except (OSError, ValueError):
+      value = None
+    self.route_json_cache[path] = (fingerprint, value)
+    return value
+
+  def write_route_json(self, path, value):
+    path = Path(path)
+    save_json(path, value)
+    st = path.stat()
+    self.route_json_cache[path] = ((st.st_mtime_ns, st.st_size), value)
 
   def cached(self, path, read, recheck=False):
     """Return read(path). Read again only when the directory time changed, or for a recheck."""
@@ -436,10 +467,8 @@ class SummaryCollector:
         self.routes[route] = last
         continue
       state_path = summary_path(self.root, route).with_suffix('.segments')
-      saved = json.loads(state_path.read_text()) if state_path.exists() else {}
+      saved, parsed = load_segments(self.read_route_json(state_path))
       saved_changed = False
-      cache_path = state_path.with_suffix('.parsed')
-      parsed = load_parsed(cache_path)
       previous_parsed = dict(parsed)
       unsaved = self.unsaved.setdefault(route, {})
       active = failed = False
@@ -466,10 +495,14 @@ class SummaryCollector:
           saved[key] = merged
           saved_changed = True
         parsed[key] = list(fingerprint)
-      if saved_changed:
-        save_json(state_path, saved)
-      if parsed != previous_parsed:
-        save_json(cache_path, {'version': PARSER_VERSION, 'segments': parsed})
+      if saved_changed or parsed != previous_parsed:
+        self.write_route_json(state_path, {
+          'version': PARSER_VERSION,
+          'segments': {
+            key: {'fingerprint': parsed[key], 'summary': value}
+            for key, value in saved.items() if key in parsed
+          },
+        })
       del self.unsaved[route]
       parts = sorted((int(segment), value) for segment, value in saved.items())
       # A failed log is tried again in the next pass.
@@ -483,9 +516,9 @@ class SummaryCollector:
       timed = next((part for part in values if part['startTime'] is not None and not part.get('timeEstimated', True)), values[0])
       summary = recording_summary(route, parts, 'complete' if not active and (idle or values[-1]['ended']) else 'recording', timed)
       path = summary_path(self.root, route)
-      old = json.loads(path.read_text()) if path.exists() else None
+      old = self.read_route_json(path)
       if old != summary:
-        save_json(path, summary)
+        self.write_route_json(path, summary)
       if done is not None:
         self.routes[route] = done
 

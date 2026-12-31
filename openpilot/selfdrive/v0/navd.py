@@ -2,6 +2,8 @@
 """navd on Asius v0: the stock route engine at 5 Hz with the route store of the app, the Asius map proxy,
 route previews, the last known position, and a wrong-way check."""
 import os
+import signal
+import threading
 import time
 
 import numpy as np
@@ -123,6 +125,10 @@ class AsiusRouteEngine(RouteEngine):
         except OSError:
           cloudlog.exception("navd.failed_to_save_position")
     self.last_known = source is None
+
+  def persist_position(self):
+    if self.last_position is not None:
+      self.store.save_position(self.last_position, force=True)
 
   def update(self):
     self.sm.update(0)
@@ -291,12 +297,18 @@ def main():
 
   rk = Ratekeeper(NAVIGATION_HZ, print_delay_threshold=None)
   route_engine = AsiusRouteEngine(sm, pm)
-  while True:
-    route_engine.update()
-    if not route_engine.started and route_engine.route is None and route_engine.destination_request is None:
-      time.sleep(0.8)
-    else:
-      rk.keep_time()
+  stop = threading.Event()
+  signal.signal(signal.SIGTERM, lambda *_: stop.set())
+  signal.signal(signal.SIGINT, lambda *_: stop.set())
+  try:
+    while not stop.is_set():
+      route_engine.update()
+      if not route_engine.started and route_engine.route is None and route_engine.destination_request is None:
+        stop.wait(0.8)
+      else:
+        rk.keep_time()
+  finally:
+    route_engine.persist_position()
 
 
 if __name__ == "__main__":

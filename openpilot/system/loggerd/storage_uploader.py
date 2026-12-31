@@ -86,6 +86,7 @@ class StorageUploader(Uploader):
     self._access_cache: tuple[Any, dict] | None = None
     self._empty_queue_cache: tuple[tuple[int | None, int | None, tuple[int, int] | None], float] | None = None
     self._last_scan_had_locked = False
+    self._route_encrypted: dict[str, bool] = {}
 
   def defer_storage_policy(self, error: Exception, path: str = "") -> None:
     if not isinstance(error, StorageError) or error.code not in PAUSE_ERRORS:
@@ -141,14 +142,18 @@ class StorageUploader(Uploader):
 
   def route_encrypted(self, route_id: str) -> bool:
     """Return the route encryption mode. The first summary upload fixes it with the local route state."""
+    if route_id in self._route_encrypted:
+      return self._route_encrypted[route_id]
     path = summary_path(self.root, route_id).with_suffix('.encryption')
     if path.exists():
       encrypted = json.loads(path.read_text()).get('encrypted')
       if not isinstance(encrypted, bool):
         raise ValueError("Invalid route encryption state")
+      self._route_encrypted[route_id] = encrypted
       return encrypted
     encrypted = self.params.get(ENCRYPTION_PARAM, return_default=True) is not False
     save_json(path, {'encrypted': encrypted})
+    self._route_encrypted[route_id] = encrypted
     return encrypted
 
   def sync_summary(self, route_id):
@@ -186,6 +191,7 @@ class StorageUploader(Uploader):
         if error.code == 'encryption_mismatch' and 'summary' in body and attempt == 0:
           # Storage already has this recording encrypted. Keep encryption; never downgrade a stored recording.
           save_json(path.with_suffix('.encryption'), {'encrypted': True})
+          self._route_encrypted[route_id] = True
           body = {'encrypted': b64url(encrypt_object(self.owner, storage_path(route_id), content, self.sync_access())), **etag}
           continue
         if error.code == 'precondition_failed' and error.etag:
@@ -355,7 +361,7 @@ class StorageUploader(Uploader):
           break
       stream, _ = get_upload_stream(fn, key.endswith(".zst") and not fn.endswith(".zst"))
       try:
-        source_checksum = b64url(hashlib.sha256(stream.read()).digest())
+        source_checksum = b64url(hashlib.file_digest(stream, "sha256").digest())
       finally:
         stream.close()
       path = object_path(key)
@@ -412,6 +418,7 @@ class StorageUploader(Uploader):
 
 def main(exit_event: threading.Event | None = None) -> None:
   exit_event = exit_event or threading.Event()
+  os.nice(19)
   try:
     set_core_affinity([0, 1, 2, 3])
   except Exception:
@@ -423,9 +430,20 @@ def main(exit_event: threading.Event | None = None) -> None:
   sm = messaging.SubMaster(["deviceState"])
   sm.update(1000)
   uploader = StorageUploader(dongle_id, Paths.log_root())
+  params_dir = params.get_param_path()
+  storage_host_mtime: int | None = None
+  host: str | None = None
+  first_host_check = True
   backoff = 0.1
   while not exit_event.is_set():
-    host = service_host(params.get("StorageHost", return_default=True) or "", "https")
+    try:
+      current_mtime = os.stat(params_dir).st_mtime_ns
+    except OSError:
+      current_mtime = None
+    if first_host_check or current_mtime != storage_host_mtime:
+      host = service_host(params.get("StorageHost", return_default=True) or "", "https")
+      storage_host_mtime = current_mtime
+      first_host_check = False
     if host and host != uploader.client.base_url:
       uploader = StorageUploader(dongle_id, Paths.log_root())
     sm.update(0)

@@ -46,9 +46,7 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
     self.timing_sei_enabled = False
     self.params = Params()
     self._seen_keyframe = False
-    self._last_keyframe_request = 0.0
     self.video_enabled = video_enabled
-    self._enabled_event: asyncio.Event | None = None
 
   def stop(self) -> None:
     super().stop()
@@ -59,23 +57,13 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
 
   def switch_camera(self, camera_type: str) -> None:
     self._sock = self._make_sock(camera_type)
-    self._seen_keyframe = False
 
   def enable(self, enabled: bool):
     self.video_enabled = enabled
     if not enabled:
       self._seen_keyframe = False
-    if self._enabled_event is not None:
-      if enabled:
-        self._enabled_event.set()
-      else:
-        self._enabled_event.clear()
 
-  def request_keyframe(self, force: bool = False) -> None:
-    now = time.monotonic()
-    if not force and now - self._last_keyframe_request < 0.25:
-      return
-    self._last_keyframe_request = now
+  def request_keyframe(self) -> None:
     self.params.put("LivestreamRequestKeyframe", True, block=False)
 
   def _build_frame_data(self, msg) -> bytes:
@@ -94,21 +82,17 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
 
   async def recv(self):
     while True:
-      # while video is disabled, wait on an event instead of spinning at 200 Hz
+      # while video is disabled, pause here without returning
       if not self.video_enabled:
-        if self._enabled_event is None:
-          self._enabled_event = asyncio.Event()
-        await self._enabled_event.wait()
+        await asyncio.sleep(0.005)
         continue
 
       assert self._sock is not None
       msg = messaging.recv_one_or_none(self._sock)
       if msg is not None:
-        if not self._seen_keyframe:
-          if not (getattr(msg, msg.which()).idx.flags & V4L2_BUF_FLAG_KEYFRAME):
-            self.request_keyframe()
-            continue
+        if not self._seen_keyframe and (getattr(msg, msg.which()).idx.flags & V4L2_BUF_FLAG_KEYFRAME):
           self._seen_keyframe = True
+          self.params.put("LivestreamRequestKeyframe", False, block=False)
         break
       await asyncio.sleep(0.005)
 

@@ -11,6 +11,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.utils import atomic_write
 from openpilot.system.asius.http_proxy import CHUNK_BYTES, MAX_ROUTE_BYTES, request_json
@@ -137,6 +138,15 @@ class RouteStore:
   def __init__(self, params=None):
     self.params = params if params is not None else Params()
     self.root = Path(self.params.get_param_path()).parent / "navigation"
+    self.flash_position_path = self.root / "position.json"
+    self.shm_position_path = Path(Paths.shm_path()) / "asius-navigation-position.json"
+    try:
+      self._last_flash_position = self._valid_position(json.loads(self.flash_position_path.read_bytes()))
+      age = max(0.0, time.time_ns() / 1e9 - self.flash_position_path.stat().st_mtime)
+      self._last_flash_save = time.monotonic() - age
+    except (OSError, ValueError):
+      self._last_flash_position = None
+      self._last_flash_save = float("-inf")
 
   def read(self):
     try:
@@ -192,18 +202,38 @@ class RouteStore:
     data = (self.root / f"{revision}.gz").read_bytes()
     return route_chunk(revision, offset, data)
 
-  def save_position(self, position):
-    write_bytes(self.root / "position.json", json.dumps(position).encode())
+  @staticmethod
+  def _valid_position(position):
+    if (isinstance(position, list) and len(position) == 2 and
+        all(type(value) in (int, float) and math.isfinite(value) for value in position) and
+        abs(position[0]) <= 180 and abs(position[1]) <= 90):
+      return position
+    return None
+
+  def save_position(self, position, *, force: bool = False):
+    encoded = json.dumps(position, separators=(",", ":"), allow_nan=False).encode()
+    write_bytes(self.shm_position_path, encoded)
+    now = time.monotonic()
+    previous = self._last_flash_position
+    if previous is None:
+      moved = float("inf")
+    else:
+      latitude = (position[1] + previous[1]) / 2
+      moved = math.hypot((position[0] - previous[0]) * math.cos(math.radians(latitude)),
+                         position[1] - previous[1]) * 111320
+    if force or previous is None or (moved >= 100 and now - self._last_flash_save >= 60):
+      write_bytes(self.flash_position_path, encoded)
+      self._last_flash_position = list(position)
+      self._last_flash_save = now
 
   def position(self):
-    try:
-      position = json.loads((self.root / "position.json").read_bytes())
-      if isinstance(position, list) and len(position) == 2:
-        if all(type(value) in (int, float) and math.isfinite(value) for value in position):
-          if abs(position[0]) <= 180 and abs(position[1]) <= 90:
-            return position
-    except (OSError, ValueError):
-      pass
+    for path in (self.shm_position_path, self.flash_position_path):
+      try:
+        position = self._valid_position(json.loads(path.read_bytes()))
+        if position is not None:
+          return position
+      except (OSError, ValueError):
+        pass
     return None
 
 

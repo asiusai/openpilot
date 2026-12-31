@@ -328,7 +328,9 @@ function op_build() {
   CDIR=$(pwd)
   op_before_cmd
   cd "$CDIR"
-  if [[ -f "/AGNOS" ]]; then
+  if [[ -f "/ASIUS" ]]; then
+    op_run_command python3 -m openpilot.system.manager.build_stamp
+  elif [[ -f "/AGNOS" ]]; then
     # needed on AGNOS to not run out of memory
     op_run_command openpilot/system/manager/build.py
   else

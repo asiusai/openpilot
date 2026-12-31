@@ -41,7 +41,7 @@ STEER_MIN_WIDTH = 2.          # two LEDs at the end at full steering use
 DEFAULT_MAX_LAT_ACCEL = 3.0   # m/s^2, without CarParams
 YELLOW_RGB = (255, 190, 0)
 # Alerts the LEDs show in their own way: the steering limit in the steering indicator, the lane change chime not at all
-LED_OWN_ALERTS = ('steerSaturated', 'desireStarted')
+LED_OWN_ALERTS = ('steerSaturated',)
 WARNING_ALERT_SOUNDS = {"warningSoft", "warningImmediateSystem", "warningImmediateUser", "prompt", "promptRepeat",
                         "promptDistracted", "preAlert"}
 

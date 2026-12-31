@@ -248,7 +248,8 @@ def apply_fake_procs(procs: list) -> list:
   """Rewrite process_config.procs for FAKE_HARDWARE without cluttering upstream rows."""
   from openpilot.common.hardware import ASIUS_HARDWARE, PC
   from openpilot.system.manager.process import PythonProcess
-  from openpilot.system.manager.process_config import always_run, driverview, livestream, only_onroad, or_
+  from openpilot.system.asius.procs import driverview, livestream, m10d
+  from openpilot.system.manager.process_config import always_run, only_onroad, or_
 
   disabled = {
     "webcamerad", "micd", "mapsd", "calibrationd", "torqued", "controlsd", "joystickd",
@@ -261,7 +262,7 @@ def apply_fake_procs(procs: list) -> list:
     "soundd": PythonProcess("soundd", "openpilot.system.fake.fake_speakers", always_run),
     "ledd": PythonProcess("ledd", "openpilot.system.fake.fake_leds", always_run, enabled=ASIUS_HARDWARE),
     "pandad": PythonProcess("pandad", "openpilot.system.fake.fake_panda", always_run),
-    "m10d": PythonProcess("m10d", "openpilot.system.fake.fake_gps", only_onroad, enabled=ASIUS_HARDWARE),
+    "m10d": PythonProcess("m10d", "openpilot.system.fake.fake_gps", m10d, enabled=ASIUS_HARDWARE),
   }
   out = []
   for p in procs:

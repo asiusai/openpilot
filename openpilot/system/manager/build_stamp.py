@@ -250,6 +250,34 @@ def prepare_build(hardware, basedir: str | Path) -> None:
   atexit.register(hardware.set_power_save, False)
 
 
+def main() -> None:
+  import subprocess
+
+  from openpilot.common.basedir import BASEDIR
+  from openpilot.common.hardware import HARDWARE
+
+  prepare_build(HARDWARE, BASEDIR)
+  os.sched_setaffinity(0, range(8))
+  compile_output: list[bytes] = []
+  returncode = 1
+  for parallelism in (["-j8"], ["-j4"], ["-j1"]):
+    compile_output.clear()
+    with subprocess.Popen(["scons", *parallelism], cwd=BASEDIR, env={**os.environ, "PWD": BASEDIR},
+                          stderr=subprocess.PIPE) as scons:
+      assert scons.stderr is not None
+      for line in iter(scons.stderr.readline, b""):
+        line = line.rstrip()
+        if line:
+          compile_output.append(line)
+          print(line.decode("utf-8", "replace"), file=sys.stderr, flush=True)
+      returncode = scons.wait()
+    if returncode == 0:
+      break
+  os.sync()
+  if returncode:
+    raise SystemExit(1)
+
+
 def register_build_stamp(env, default_extras: bool = False) -> None:
   import atexit
   import SCons.Node.FS
@@ -298,3 +326,7 @@ def register_build_stamp(env, default_extras: bool = False) -> None:
     )
 
   atexit.register(_write_stamp_on_success)
+
+
+if __name__ == "__main__":
+  main()

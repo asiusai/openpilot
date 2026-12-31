@@ -7,7 +7,7 @@ from unittest import mock
 from openpilot.system.asius import methods
 from openpilot.system.asius.appd import BUSY_BLOCKED_METHODS, DEVICE_BUSY, READ_METHODS, busy_reason, dispatch_call, method_names, peer_methods
 from openpilot.system.athena.rpc import handle
-from openpilot.system.webrtc import helpers
+from openpilot.system.asius import webrtcd
 
 OFFER = {'sdp': 'v=0\r\n', 'cameras': ['road'], 'bridgeServicesOut': []}
 
@@ -22,8 +22,8 @@ class TestRoles(unittest.TestCase):
   def test_only_write_role_sends_joystick(self):
     post = mock.Mock(return_value={'sdp': 'answer', 'type': 'answer'})
     not_car = methods._car_capnp.CarParams.new_message(notCar=True).to_bytes()
-    with mock.patch.object(helpers, 'wait_for_webrtcd', mock.Mock()), \
-         mock.patch.object(helpers, 'post_stream_request', post), \
+    with mock.patch.object(webrtcd, 'wait_for_webrtcd', mock.Mock()), \
+         mock.patch.object(webrtcd, 'post_stream_request', post), \
          mock.patch.object(methods.Params, 'get', lambda self, key, *args, **kwargs: not_car if key == 'CarParamsPersistent' else None):
       for role, joystick in (('write', ['testJoystick']), ('read', [])):
         reply = json.loads(handle({'jsonrpc': '2.0', 'id': 1, 'method': 'startStream', 'params': OFFER}, peer_methods('app', role)))

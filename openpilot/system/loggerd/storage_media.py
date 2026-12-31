@@ -336,7 +336,7 @@ def encrypt_sample(data: bytearray, mv: memoryview, offset: int, size: int, trac
     length_end = cursor + track.nal_length_size
     if length_end > end:
       raise InvalidRecordingError("truncated NAL length")
-    nal_size = int.from_bytes(mv[cursor:length_end], "big")
+    nal_size = struct.unpack_from(">I", mv, cursor)[0] if track.nal_length_size == 4 else int.from_bytes(mv[cursor:length_end], "big")
     if nal_size < track.nal_header_size or length_end + nal_size > end:
       raise InvalidRecordingError("invalid NAL size")
     clear_size = track.nal_length_size + track.nal_header_size
@@ -505,7 +505,6 @@ def recording_start_offset(data, moov):
 def _build_mp4_parts(
   clear: bytearray, clear_mv: memoryview, cenc: tuple[bytes, bytes] | None
 ) -> tuple[list[list[bytes | memoryview]], int, dict[str, Any], str]:
-  source_checksum = b64url(hashlib.sha256(clear_mv).digest())
   top_level = recording_boxes(clear)
   moov = next((box for box in top_level if box.type == b"moov"), None)
   first_moof = next((box for box in top_level if box.type == b"moof"), None)
@@ -522,55 +521,87 @@ def _build_mp4_parts(
     raise InvalidRecordingError("MP4 has no supported video track")
 
   aes = algorithms.AES(cenc[0]) if cenc is not None else None
-  auxiliary: dict[int, dict[int, AuxiliaryInfo]] = {}
   timings: list[tuple[float, float]] = []
-  for box in top_level:
-    if box.type != b"moof":
-      continue
-    if aes is not None:
-      aux, timing = fragment_auxiliary_info(clear, box, tracks, aes, clear_mv, primary)
-      if timing is None:
-        raise InvalidRecordingError("media fragment is missing the primary video track")
-      auxiliary[box.start] = aux
-      timings.append(timing)
-    else:
-      timings.append(fragment_timing(clear, box, primary))
-  # Keep zero-copy memoryview slices into `clear` for mdat payloads so packaging a 75 MB
-  # segment never allocates a second 75 MB bytearray in RAM.
-  fragment_parts: list[list[bytes | memoryview]] = [[]]
-  dropped_mfra = False
-  for box in top_level:
-    if box.type == b"moov" and cenc is not None:
-      fragment_parts[-1].append(transform_moov_box(clear, box, cenc[1]))
-    elif box.type == b"moof":
-      fragment_parts.append([transform_moof(clear, box, auxiliary[box.start]) if cenc is not None else clear_mv[box.start:box.end]])
-    elif box.type != b"mfra":
-      fragment_parts[-1].append(clear_mv[box.start:box.end])
-    else:
-      dropped_mfra = True
-
-  if len(fragment_parts) < 2:
-    raise InvalidRecordingError("packaged MP4 has no media fragments")
-
+  dropped_mfra = any(box.type == b"mfra" for box in top_level)
   same_as_source = cenc is None and not dropped_mfra and top_level[-1].end == len(clear)
+  source_hash = hashlib.sha256()
   whole_hash = None if same_as_source else hashlib.sha256()
+  fragment_parts: list[list[bytes | memoryview]] = []
   fragments: list[dict[str, Any]] = []
   offset = 0
-  for index, parts in enumerate(fragment_parts):
-    frag_hash = hashlib.sha256()
-    length = 0
-    for part in parts:
-      if whole_hash is not None:
-        whole_hash.update(part)
-      frag_hash.update(part)
-      length += len(part)
+
+  current_kind = "init"
+  current_parts: list[bytes | memoryview] = []
+  current_hash = hashlib.sha256()
+  current_length = 0
+
+  def add_part(part: bytes | memoryview) -> None:
+    nonlocal current_length
+    current_parts.append(part)
+    current_hash.update(part)
+    if whole_hash is not None:
+      whole_hash.update(part)
+    current_length += len(part)
+
+  def finish_fragment() -> None:
+    nonlocal offset, current_parts, current_hash, current_length
+    if not current_parts:
+      return
+    fragment_parts.append(current_parts)
     fragments.append({
-      "kind": "init" if index == 0 else "media",
+      "kind": current_kind,
       "offset": offset,
-      "length": length,
-      "sha256": b64url(frag_hash.digest()),
+      "length": current_length,
+      "sha256": b64url(current_hash.digest()),
     })
-    offset += length
+    offset += current_length
+    current_parts = []
+    current_hash = hashlib.sha256()
+    current_length = 0
+
+  # Hash source bytes before in-place encryption, then hash the output fragment
+  # while its moof and mdat pages are still resident in cache.
+  index = 0
+  while index < len(top_level):
+    box = top_level[index]
+    source_hash.update(clear_mv[box.start:box.end])
+    if box.type == b"moof":
+      if index + 1 >= len(top_level) or top_level[index + 1].type != b"mdat":
+        raise InvalidRecordingError("media fragment is missing its mdat")
+      mdat = top_level[index + 1]
+      source_hash.update(clear_mv[mdat.start:mdat.end])
+      if aes is not None:
+        auxiliary, timing = fragment_auxiliary_info(clear, box, tracks, aes, clear_mv, primary)
+        if timing is None:
+          raise InvalidRecordingError("media fragment is missing the primary video track")
+        moof_data = transform_moof(clear, box, auxiliary)
+      else:
+        timing = fragment_timing(clear, box, primary)
+        moof_data = clear_mv[box.start:box.end]
+      timings.append(timing)
+      if current_kind == "init":
+        finish_fragment()
+        current_kind = "media"
+      else:
+        finish_fragment()
+      add_part(moof_data)
+      add_part(clear_mv[mdat.start:mdat.end])
+      index += 2
+      continue
+
+    if box.type != b"mfra":
+      if box.type == b"moov" and cenc is not None:
+        add_part(transform_moov_box(clear, box, cenc[1]))
+      else:
+        add_part(clear_mv[box.start:box.end])
+    index += 1
+
+  if top_level[-1].end < len(clear):
+    source_hash.update(clear_mv[top_level[-1].end:])
+  finish_fragment()
+  if len(fragment_parts) < 2:
+    raise InvalidRecordingError("packaged MP4 has no media fragments")
+  source_checksum = b64url(source_hash.digest())
 
   for fragment, (start_time, duration) in zip(fragments[1:], timings, strict=True):
     fragment["timeMs"] = round(start_time * 1000)

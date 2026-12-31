@@ -42,6 +42,7 @@ class Soundd(UpstreamSoundd):
     self.voice_critical = False
     self.offroad_speech = False
     self.last_sound_time = -math.inf
+    self.prev_lane_change_state = log.LaneChangeState.off
 
   def load_sounds(self):
     super().load_sounds()
@@ -72,6 +73,10 @@ class Soundd(UpstreamSoundd):
       self.update_alert(AudibleAlert.none)
       self.selfdrive_timeout_alert = False
       return
+    if sm.updated['selfdriveState'] and self.current_alert == AudibleAlert.prompt:
+      new_alert = sm['selfdriveState'].alertSound.raw
+      if new_alert == AudibleAlert.none and self.current_sound_frame < len(self.loaded_sounds[self.current_sound]):
+        return
     super().get_audible_alert(sm)
 
   def calculate_volume(self, weighted_db):
@@ -93,7 +98,7 @@ class Soundd(UpstreamSoundd):
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'deviceState'])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'deviceState', 'modelV2'])
 
     with self.get_stream(sd) as stream:
       rk = Ratekeeper(20)
@@ -117,6 +122,16 @@ class Soundd(UpstreamSoundd):
                                (onroad and state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.critical))
         self.voice.update(state, onroad, self.voice_critical, now)
         self.pairing_speech.update(onroad, self.voice_critical, now)
+
+        if sm.updated['modelV2']:
+          lane_state = sm['modelV2'].meta.laneChangeState if sm.valid['modelV2'] else log.LaneChangeState.off
+          rising_start = lane_state == log.LaneChangeState.laneChangeStarting and self.prev_lane_change_state != log.LaneChangeState.laneChangeStarting
+          self.prev_lane_change_state = lane_state
+          selfdrive_state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] else None
+          if (rising_start and selfdrive_state is not None and selfdrive_state.active and
+              str(selfdrive_state.alertStatus) == "normal" and self.current_alert == AudibleAlert.none and
+              not self.voice.playing and not self.pairing_speech.playing):
+            self.update_alert(AudibleAlert.prompt)
 
         if self.current_alert in critical_max_sounds:
           elapsed = time.monotonic() - self.ramp_start_time

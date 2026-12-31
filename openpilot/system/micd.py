@@ -4,7 +4,6 @@ from functools import cache
 import threading
 
 from openpilot.cereal import messaging
-from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
@@ -14,8 +13,6 @@ FFT_SAMPLES = 1600 # 100ms
 REFERENCE_SPL = 2e-5  # newtons/m^2
 SAMPLE_RATE = 16000
 SAMPLE_BUFFER = 800  # 50ms
-if ASIUS_HARDWARE:  # Dragon exposes the Panda microphone at a fixed 48 kHz.
-  SAMPLE_RATE, FFT_SAMPLES, SAMPLE_BUFFER = 48000, 4800, 2400
 
 
 def patch_sounddevice(sd):
@@ -32,9 +29,6 @@ def get_a_weighting_filter():
   # https://en.wikipedia.org/wiki/A-weighting
   freqs = np.fft.fftfreq(FFT_SAMPLES, d=1 / SAMPLE_RATE)
   A = 12194 ** 2 * freqs ** 4 / ((freqs ** 2 + 20.6 ** 2) * (freqs ** 2 + 12194 ** 2) * np.sqrt((freqs ** 2 + 107.7 ** 2) * (freqs ** 2 + 737.9 ** 2)))
-  if ASIUS_HARDWARE:
-    # Match comma four 16 kHz (8 kHz Nyquist) bandwidth and reject ultrasonic buck switching tones.
-    A[np.abs(freqs) > 8000] = 0
   return A / np.max(A)
 
 

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """timed on Asius v0: publishes clocks and syncs GPS time through vamos-clock."""
 import datetime
+import json
 import subprocess
 import time
+from pathlib import Path
 from typing import NoReturn
 
 import openpilot.cereal.messaging as messaging
@@ -10,6 +12,9 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.time_helpers import MAX_DATE, min_date, system_time_valid
+
+SYNCED_PATH = Path("/run/vamos-time-synced")
+CLOCK_STATE_PATH = Path("/run/vamos-clock.json")
 
 
 def set_time(new_time: datetime.datetime, sample_mono: float) -> None:
@@ -27,6 +32,7 @@ def main() -> NoReturn:
 
   pm = messaging.PubMaster(['clocks'])
   sm = messaging.SubMaster([gps_location_service])
+  last_sync = float("-inf")
   while True:
     sm.update(1000)
 
@@ -44,8 +50,21 @@ def main() -> NoReturn:
     if gps_time < min_date() or gps_time > MAX_DATE:
       continue
 
-    set_time(gps_time, sm.logMonoTime[gps_location_service] / 1e9)
-    time.sleep(10)
+    now = time.monotonic()
+    try:
+      clock_state = json.loads(CLOCK_STATE_PATH.read_text())
+      nts_recent = (isinstance(clock_state, dict) and clock_state.get("source") == "nts" and
+                    0 <= now - float(clock_state["monotonic"]) < 600)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+      nts_recent = False
+    if nts_recent:
+      continue
+
+    gps_unix_s = gps_time.replace(tzinfo=datetime.UTC).timestamp()
+    needs_sync = (not SYNCED_PATH.exists() or abs(time.time_ns() / 1e9 - gps_unix_s) >= 0.5 or now - last_sync >= 300.0)
+    if needs_sync:
+      set_time(gps_time, sm.logMonoTime[gps_location_service] / 1e9)
+      last_sync = now
 
 
 if __name__ == "__main__":

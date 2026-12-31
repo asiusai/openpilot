@@ -1,16 +1,18 @@
 import asyncio
 import base64
 import json
+import threading
 from typing import cast
 
 from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.asius.bitrate import LivestreamBitrateController
-from openpilot.system.webrtc.device.video import LiveStreamVideoStreamTrack, V4L2_BUF_FLAG_KEYFRAME
-from openpilot.system.webrtc.helpers import StreamRequestBody
 from openpilot.system.webrtc.in_car import AsiusOutgoingMessageProxy, FIELDS, InCarTelemetry
-from openpilot.system.webrtc.webrtcd import ServerState, StreamSession, handle_get_stream, on_shutdown
+from openpilot.system.asius.webrtcd import (
+  LiveStreamVideoStreamTrack, ServerState, StreamRequestBody, StreamSession, V4L2_BUF_FLAG_KEYFRAME,
+  handle_get_stream, on_shutdown,
+)
 from teleoprtc.decoder import RtcpReceiverReport
 
 
@@ -69,7 +71,7 @@ class TestWebrtcV0(OpenpilotTestCase):
       "a=fingerprint:sha-256 15:F3:F0:23:67:44:EE:2C:AA:8C:D9:50:95:26:42:7C:67:EA:1F:D2:92:C5:97:01:7B:2E:57:C9:A3:13:00:4A",
       "a=setup:actpass", "",
     ])
-    mocker.patch("openpilot.system.webrtc.webrtcd.ASIUS_HARDWARE", True)
+    mocker.patch("openpilot.system.asius.webrtcd.ASIUS_HARDWARE", True)
     real_put = Params.put
     mocker.patch.object(Params, "put", lambda self_p, k, v, block=False: real_put(self_p, k, v, block=True))
     session = StreamSession(StreamRequestBody(sdp=offer, cameras=["road"], enabled=True, local_address="127.0.0.1"))
@@ -91,18 +93,24 @@ class TestWebrtcV0(OpenpilotTestCase):
     key_frame = messaging.new_message("livestreamNarrowRoadEncodeData")
     key_frame.livestreamNarrowRoadEncodeData.idx.flags = V4L2_BUF_FLAG_KEYFRAME
 
-    mocker.patch("msgq.SubSocket", spec=True, **{"receive.side_effect": [p_frame.to_bytes(), key_frame.to_bytes()]})
     track = LiveStreamVideoStreamTrack("road")
+    track._reader = threading.current_thread()
+    track._frame_ready = asyncio.Event()
     put = mocker.patch.object(track.params, "put")
+    self.loop.call_soon(track._deliver, track._generation, messaging.log_from_bytes(p_frame.to_bytes()))
+    self.loop.call_later(0.001, track._deliver, track._generation, messaging.log_from_bytes(key_frame.to_bytes()))
 
-    self.loop.run_until_complete(track.recv())
-    assert put.call_count == 1
-    assert put.call_args.args[:2] == ("LivestreamRequestKeyframe", True)
+    try:
+      self.loop.run_until_complete(track.recv())
+      assert put.call_count == 1
+      assert put.call_args.args[:2] == ("LivestreamRequestKeyframe", True)
 
-    track.request_keyframe()
-    assert put.call_count == 1
-    track.request_keyframe(force=True)
-    assert put.call_count == 2
+      track.request_keyframe()
+      assert put.call_count == 1
+      track.request_keyframe(force=True)
+      assert put.call_count == 2
+    finally:
+      track.stop()
 
   def test_in_car_extract_service_matches_to_dict(self):
     samples = [
@@ -128,6 +136,10 @@ class TestWebrtcV0(OpenpilotTestCase):
         m.init("visionPolicyState"),
         setattr(m.visionPolicyState, "faceDetected", True),
         setattr(m.visionPolicyState, "awarenessPercent", 85),
+        setattr(m.visionPolicyState, "isDistracted", False),
+        m.visionPolicyState.init("pose"),
+        setattr(m.visionPolicyState.pose, "pitch", 0.1),
+        setattr(m.visionPolicyState.pose, "yaw", -0.2),
       )),
       ("driverMonitoringState", lambda m: setattr(m, "activePolicy", "wheeltouch")),
       ("extrinsicsCalibration", lambda m: (
@@ -143,12 +155,42 @@ class TestWebrtcV0(OpenpilotTestCase):
       populate(getattr(ev, name))
       reader = getattr(ev, name).as_reader()
       expected = {k: v for k, v in reader.to_dict().items() if k in FIELDS[name]}
+      if name == "driverMonitoringState" and "visionPolicyState" in expected:
+        vision = reader.visionPolicyState
+        expected["visionPolicyState"] = {
+          "faceDetected": vision.faceDetected,
+          "isDistracted": vision.isDistracted,
+          "awarenessPercent": vision.awarenessPercent,
+          "pose": {"pitch": vision.pose.pitch, "yaw": vision.pose.yaw},
+        }
       assert InCarTelemetry._extract_service(name, reader, FIELDS[name]) == expected
 
     # Unpopulated extrinsicsCalibration returns None (matching required-keys filter).
     ev = log.Event.new_message()
     ev.init("extrinsicsCalibration")
     assert InCarTelemetry._extract_service("extrinsicsCalibration", ev.extrinsicsCalibration.as_reader(), FIELDS["extrinsicsCalibration"]) is None
+
+  def test_model_paths_only_send_xyz_arrays(self):
+    ev = log.Event.new_message()
+    model = ev.init("modelV2")
+    model.position.x = [1.0, 2.0]
+    model.position.y = [3.0, 4.0]
+    model.position.z = [5.0, 6.0]
+    model.laneLineProbs = [0.8]
+    model.roadEdgeStds = [0.2]
+    lane = model.init("laneLines", 1)[0]
+    lane.x, lane.y, lane.z = [1.0], [2.0], [3.0]
+    edge = model.init("roadEdges", 1)[0]
+    edge.x, edge.y, edge.z = [4.0], [5.0], [6.0]
+    reader = model.as_reader()
+    result = InCarTelemetry._extract_service("modelV2", reader, FIELDS["modelV2"])
+    assert result == {
+      "position": {"x": [1.0, 2.0], "y": [3.0, 4.0], "z": [5.0, 6.0]},
+      "laneLines": [{"x": [1.0], "y": [2.0], "z": [3.0]}],
+      "laneLineProbs": list(reader.laneLineProbs),
+      "roadEdges": [{"x": [4.0], "y": [5.0], "z": [6.0]}],
+      "roadEdgeStds": list(reader.roadEdgeStds),
+    }
 
   def test_asius_outgoing_proxy_streams_can_and_car_params_fingerprint(self, mocker):
     can_ev = log.Event.new_message()

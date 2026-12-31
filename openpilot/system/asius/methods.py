@@ -305,7 +305,7 @@ def stream_method(owner: str, role: str):
 
 def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], enabled: bool = True,
                  inCar: bool = False, local_address: str | None = None, role: str = "write") -> dict:
-  from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
+  from openpilot.system.asius.webrtcd import StreamRequestBody, post_stream_request, wait_for_webrtcd
   if len(set(cameras)) != len(cameras):
     raise ValueError("cameras must contain unique road, wideRoad or driver names")
   bridge_services_in = []

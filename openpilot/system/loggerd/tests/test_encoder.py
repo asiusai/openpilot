@@ -9,7 +9,6 @@ import time
 import unittest
 from pathlib import Path
 
-import numpy as np
 from tqdm import trange
 
 from openpilot.common.test import OpenpilotTestCase
@@ -27,12 +26,8 @@ CAMERAS = [
   ("fcamera.mp4", 20, hevc_size, "narrowRoadEncodeIdx"),
   ("dcamera.mp4", 20, hevc_size, "cabinEncodeIdx"),
   ("ecamera.mp4", 20, hevc_size, "wideRoadEncodeIdx"),
-  ("qcamera.mp4", 20, lambda x: 256000 * SEGMENT_LENGTH // 8 if ASIUS_HARDWARE else 130000, None),
+  ("qcamera.mp4", 20, lambda x: 256000 * SEGMENT_LENGTH // 8, None),
 ]
-WARMUP_SEGMENTS = 1 if ASIUS_HARDWARE else 0
-
-# we check frame count, so we don't have to be too strict on size
-FILE_SIZE_TOLERANCE = 0.9 if ASIUS_HARDWARE else 0.7
 
 
 class TestEncoder(OpenpilotTestCase):
@@ -69,7 +64,7 @@ class TestEncoder(OpenpilotTestCase):
     time.sleep(1.0)
     managed_processes['camerad'].start()
 
-    num_segments = 3 + WARMUP_SEGMENTS
+    num_segments = 4
 
     # wait for loggerd to make the dir for first segment
     route_prefix_path = None
@@ -82,7 +77,6 @@ class TestEncoder(OpenpilotTestCase):
 
     def check_seg(i):
       # check each camera file size
-      counts = []
       first_frames = []
       for camera, fps, size_lambda, encode_idx_name in CAMERAS:
         file_path = f"{route_prefix_path}--{i}/{camera}"
@@ -99,20 +93,13 @@ class TestEncoder(OpenpilotTestCase):
         expected_frames = fps * SEGMENT_LENGTH
         probe = subprocess.check_output(cmd, shell=True, encoding='utf8').split('\n')[0].strip().split(',')
         frame_width, frame_count = int(probe[0]), int(probe[1])
-        counts.append(frame_count)
-
-        if ASIUS_HARDWARE:
-          min_frames = expected_frames - fps
-          assert min_frames <= frame_count <= expected_frames, \
-            f"segment #{i}: {camera} expected {min_frames}-{expected_frames} frames, got {frame_count}"
-        else:
-          assert frame_count == expected_frames, \
-            f"segment #{i}: {camera} failed frame count check: expected {expected_frames}, got {frame_count}"
+        assert frame_count == expected_frames, \
+          f"segment #{i}: {camera} failed frame count check: expected {expected_frames}, got {frame_count}"
 
         # sanity check file size
         file_size = os.path.getsize(file_path)
         target_size = size_lambda(frame_width)
-        assert math.isclose(file_size, target_size, rel_tol=FILE_SIZE_TOLERANCE), \
+        assert math.isclose(file_size, target_size, rel_tol=0.7), \
                         f"{file_path} size {file_size} isn't close to target size {target_size}"
 
         # Check encodeIdx
@@ -131,29 +118,15 @@ class TestEncoder(OpenpilotTestCase):
           assert frame_count == len(encode_idxs)
 
           # Check for duplicates or skips
-          if ASIUS_HARDWARE:
-            assert 0 <= segment_idxs[0] < fps
-          else:
-            assert segment_idxs[0] == 0
-          assert len(set(segment_idxs)) == len(segment_idxs)
-          if ASIUS_HARDWARE:
-            assert set(np.diff(segment_idxs)) == {1, }
+          assert segment_idxs == list(range(expected_frames))
 
           assert all(valid)
 
-          if not ASIUS_HARDWARE:
-            assert expected_frames * i == encode_idxs[0]
+          assert encode_idxs == list(range(expected_frames * i, expected_frames * (i + 1)))
           first_frames.append(frame_idxs[0])
           assert len(set(encode_idxs)) == len(encode_idxs)
-          if ASIUS_HARDWARE:
-            assert set(np.diff(encode_idxs)) == {1, }
 
-      if not ASIUS_HARDWARE:
-        assert 1 == len(set(first_frames))
-
-      if COMMA_HARDWARE:
-        expected_frames = fps * SEGMENT_LENGTH
-        assert min(counts) == expected_frames
+      assert len(set(first_frames)) == 1
       shutil.rmtree(f"{route_prefix_path}--{i}")
 
     try:
@@ -162,10 +135,7 @@ class TestEncoder(OpenpilotTestCase):
         with Timeout(int(SEGMENT_LENGTH*10), error_msg=f"timed out waiting for segment {i}"):
           while Path(f"{route_prefix_path}--{i+1}") not in Path(Paths.log_root()).iterdir():
             time.sleep(0.1)
-        if i < WARMUP_SEGMENTS:
-          shutil.rmtree(f"{route_prefix_path}--{i}")
-        else:
-          check_seg(i)
+        check_seg(i)
     finally:
       managed_processes['loggerd'].stop()
       managed_processes['encoderd'].stop()

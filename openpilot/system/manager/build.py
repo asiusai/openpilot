@@ -7,23 +7,19 @@ import subprocess
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.spinner import Spinner
 from openpilot.common.text_window import TextWindow
-from openpilot.common.hardware import HARDWARE, AGNOS, ASIUS_HARDWARE
-from openpilot.system.manager.build_stamp import NoOpSpinner, prepare_build
+from openpilot.common.hardware import HARDWARE, AGNOS
 
 def build() -> None:
-  spinner = NoOpSpinner() if ASIUS_HARDWARE else Spinner()
+  spinner = Spinner()
   spinner.update_progress(0, 100)
 
-  if ASIUS_HARDWARE:
-    prepare_build(HARDWARE, BASEDIR)
-  else:
-    HARDWARE.set_power_save(False)
-  if AGNOS or ASIUS_HARDWARE:
+  HARDWARE.set_power_save(False)
+  if AGNOS:
     os.sched_setaffinity(0, range(8))  # ensure we can use the isolcpus cores
 
   # building with all cores can result in using too much memory, so retry serially
   compile_output: list[bytes] = []
-  for parallelism in (["-j8"], ["-j4"], ["-j1"]) if ASIUS_HARDWARE else ([], ["-j4"], ["-j1"]):
+  for parallelism in ([], ["-j4"], ["-j1"]):
     compile_output.clear()
     with subprocess.Popen(["scons", *parallelism], cwd=BASEDIR, env={**os.environ, "PWD": BASEDIR}, stderr=subprocess.PIPE) as scons:
       assert scons.stderr is not None
