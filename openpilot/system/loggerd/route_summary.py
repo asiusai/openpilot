@@ -86,23 +86,38 @@ def save_json(path, value):
     os.fsync(stream.fileno())
 
 
-def _iter_log_events(path: str | Path):
-  """Read local rlog/qlog files directly without importing tools.lib.logreader (numpy/requests/tqdm)."""
+_ZSTD = zstd.ZstdDecompressor()
+_ENCODE_IDX_PRIORITY = {
+  'narrowRoadEncodeIdx': 0,
+  'qNarrowRoadEncodeIdx': 0,
+  'wideRoadEncodeIdx': 1,
+  'cabinEncodeIdx': 2,
+}
+
+
+def _read_log_bytes(path: str | Path) -> bytes:
+  """Read and decompress local rlog/qlog files directly without importing tools.lib.logreader."""
   file_path = Path(path)
   dat = file_path.read_bytes()
   if file_path.suffix == ".bz2" or dat.startswith(b"BZh9"):
-    dat = bz2.decompress(dat)
-  elif file_path.suffix == ".zst" or dat.startswith(b"\x28\xb5\x2f\xfd"):
-    with zstd.ZstdDecompressor().stream_reader(dat) as reader:
-      dat = reader.read()
+    return bz2.decompress(dat)
+  if file_path.suffix == ".zst" or dat.startswith(b"\x28\xb5\x2f\xfd"):
+    with _ZSTD.stream_reader(dat, read_size=1 << 20) as reader:
+      return reader.read()
+  return dat
+
+
+def _iter_log_events(path: str | Path):
+  """Read local rlog/qlog files directly without importing tools.lib.logreader (numpy/requests/tqdm)."""
   try:
-    yield from capnp_log.Event.read_multiple_bytes(dat)
+    yield from capnp_log.Event.read_multiple_bytes(_read_log_bytes(path))
   except capnp.KjException:
     pass
 
 
 def segment_summary(path):
-  first = last = wall = origin = None
+  first_ns = last_ns = None
+  wall = origin = None
   speed = enabled = None
   speed_t = state_t = None
   meters = engaged = 0.0
@@ -114,69 +129,100 @@ def segment_summary(path):
   video_priority = 3
   coords = []
   intervals = []
-  previous_state = None
+  prev_state_kind = prev_alert = prev_severity = None
   info = {}
 
   def detail(name, value):
     if isinstance(value, str) and value.strip() and len(value) <= 200:
       info.setdefault(name, value.strip())
 
-  for event in _iter_log_events(path):
-    timestamp = event.logMonoTime / 1e9
-    kind = event.which()
-    if kind != 'initData':
-      first = timestamp if first is None else min(first, timestamp)
-      last = timestamp if last is None else max(last, timestamp)
-    if kind == 'initData':
-      for key, value in init_info(event.initData).items():
-        detail(key, value)
-      value = event.initData.wallTimeNanos / 1e6
-      if value >= 1577836800000:
-        wall, origin = value, timestamp
-    elif kind == 'carParams':
-      detail('carFingerprint', event.carParams.carFingerprint)
-      detail('carBrand', event.carParams.brand)
-    elif kind in ('narrowRoadEncodeIdx', 'qNarrowRoadEncodeIdx', 'wideRoadEncodeIdx', 'cabinEncodeIdx'):
-      priority = 0 if kind in ('narrowRoadEncodeIdx', 'qNarrowRoadEncodeIdx') else 1 if kind == 'wideRoadEncodeIdx' else 2
-      if priority < video_priority:
-        index = getattr(event, kind)
-        video_origin = index.timestampEof / 1e9 - index.segmentId / 20
-        video_priority = priority
-    elif kind == 'carState':
-      if speed is not None and speed_t is not None and math.isfinite(speed) and 0 <= timestamp - speed_t <= 2:
-        meters += max(0, speed) * (timestamp - speed_t)
-        have_speed = True
-      speed, speed_t = event.carState.vEgo, timestamp
-    elif kind == 'selfdriveState':
-      if state_t is not None and 0 <= timestamp - state_t <= 2:
-        engaged += bool(enabled) * (timestamp - state_t)
-        have_state = True
-      state = event.selfdriveState
-      alert = '\n'.join(text for text in (state.alertText1, state.alertText2) if text) if str(state.alertSize) != 'none' else ''
-      current = {'state': 'alert' if alert else 'engaged' if state.enabled and str(state.state) != 'overriding' else 'disengaged'}
-      if alert:
-        current.update(alert=alert, severity='critical' if str(state.alertStatus) == 'critical' else 'warning')
-      if previous_state is not None and state_t is not None and 0 < timestamp - state_t <= 2:
-        if intervals and intervals[-1]['end'] == state_t and all(intervals[-1].get(k) == previous_state.get(k) for k in ('state', 'alert', 'severity')):
-          intervals[-1]['end'] = timestamp
+  dat = _read_log_bytes(path)
+  try:
+    for event in capnp_log.Event.read_multiple_bytes(dat):
+      ts_ns = event.logMonoTime
+      kind = event.which()
+      if kind != 'initData':
+        if first_ns is None or ts_ns < first_ns:
+          first_ns = ts_ns
+        if last_ns is None or ts_ns > last_ns:
+          last_ns = ts_ns
+      if kind == 'carState':
+        timestamp = ts_ns / 1e9
+        if speed is not None and speed_t is not None and math.isfinite(speed):
+          dt = timestamp - speed_t
+          if 0 <= dt <= 2:
+            if speed > 0:
+              meters += speed * dt
+            have_speed = True
+        speed, speed_t = event.carState.vEgo, timestamp
+      elif kind == 'selfdriveState':
+        timestamp = ts_ns / 1e9
+        if state_t is not None:
+          dt = timestamp - state_t
+          if 0 <= dt <= 2:
+            if enabled:
+              engaged += dt
+            have_state = True
         else:
-          intervals.append({'start': state_t, 'end': timestamp, **previous_state})
-      previous_state = current
-      enabled, state_t = state.enabled, timestamp
-    elif kind in ('gpsLocationExternal', 'gpsLocation'):
-      gps = getattr(event, kind)
-      if (gps.hasFix and math.isfinite(gps.latitude) and math.isfinite(gps.longitude)
-          and abs(gps.latitude) <= 90 and abs(gps.longitude) <= 180 and 0 <= gps.horizontalAccuracy <= 100):
-        location = {'latitude': gps.latitude, 'longitude': gps.longitude}
-        start_location = start_location or location
-        end_location = location
-        if not coords or timestamp - coords[-1][0] >= 1:
-          coords.append([timestamp, round(gps.latitude, 6), round(gps.longitude, 6)])
-        if gps.unixTimestampMillis >= 1577836800000 and origin is not None:
-          wall = gps.unixTimestampMillis - (timestamp - origin) * 1000
-          estimated = False
-    elif kind == 'sentinel' and str(event.sentinel.type) == 'endOfRoute':
-      ended = True
+          dt = -1.0
+        state = event.selfdriveState
+        if str(state.alertSize) != 'none':
+          t1, t2 = state.alertText1, state.alertText2
+          alert = f'{t1}\n{t2}' if t1 and t2 else (t1 or t2 or '')
+        else:
+          alert = ''
+        if alert:
+          cur_kind = 'alert'
+          cur_severity = 'critical' if str(state.alertStatus) == 'critical' else 'warning'
+        else:
+          cur_kind = 'engaged' if state.enabled and str(state.state) != 'overriding' else 'disengaged'
+          cur_severity = None
+        if prev_state_kind is not None and 0 < dt <= 2:
+          if (intervals and intervals[-1]['end'] == state_t and intervals[-1]['state'] == prev_state_kind
+              and intervals[-1].get('alert') == (prev_alert or None) and intervals[-1].get('severity') == prev_severity):
+            intervals[-1]['end'] = timestamp
+          else:
+            item = {'start': state_t, 'end': timestamp, 'state': prev_state_kind}
+            if prev_alert:
+              item['alert'] = prev_alert
+              item['severity'] = prev_severity
+            intervals.append(item)
+        prev_state_kind, prev_alert, prev_severity = cur_kind, alert, cur_severity
+        enabled, state_t = state.enabled, timestamp
+      elif kind == 'gpsLocationExternal' or kind == 'gpsLocation':
+        gps = event.gpsLocationExternal if kind == 'gpsLocationExternal' else event.gpsLocation
+        if (gps.hasFix and math.isfinite(gps.latitude) and math.isfinite(gps.longitude)
+            and -90 <= gps.latitude <= 90 and -180 <= gps.longitude <= 180 and 0 <= gps.horizontalAccuracy <= 100):
+          timestamp = ts_ns / 1e9
+          location = {'latitude': gps.latitude, 'longitude': gps.longitude}
+          if start_location is None:
+            start_location = location
+          end_location = location
+          if not coords or timestamp - coords[-1][0] >= 1:
+            coords.append([timestamp, round(gps.latitude, 6), round(gps.longitude, 6)])
+          if gps.unixTimestampMillis >= 1577836800000 and origin is not None:
+            wall = gps.unixTimestampMillis - (timestamp - origin) * 1000
+            estimated = False
+      elif kind == 'initData':
+        for key, value in init_info(event.initData).items():
+          detail(key, value)
+        value = event.initData.wallTimeNanos / 1e6
+        if value >= 1577836800000:
+          wall, origin = value, ts_ns / 1e9
+      elif kind == 'carParams':
+        detail('carFingerprint', event.carParams.carFingerprint)
+        detail('carBrand', event.carParams.brand)
+      elif (priority := _ENCODE_IDX_PRIORITY.get(kind)) is not None:
+        if priority < video_priority:
+          index = getattr(event, kind)
+          video_origin = index.timestampEof / 1e9 - index.segmentId / 20
+          video_priority = priority
+      elif kind == 'sentinel' and str(event.sentinel.type) == 'endOfRoute':
+        ended = True
+  except capnp.KjException:
+    pass
+  first = first_ns / 1e9 if first_ns is not None else None
+  last = last_ns / 1e9 if last_ns is not None else None
   # Match the video clock. initData repeats the route start in every segment.
   base = video_origin if video_origin is not None else first
   if base is not None:
@@ -376,8 +422,9 @@ class SummaryCollector:
                            if 'segments' in endings and route not in routes and ROUTE.fullmatch(route + '--0')}}
     states = {folder: self.folder_state(folder, recheck) for folder in folders}
     locked = any(active for active, _ in states.values())
-    # A running logger keeps a lock file in its segment. Search for the logger only then, and in each recheck.
-    idle = not self.logger_running(locked or recheck)
+    # A running logger keeps a lock file in its segment. Search /proc only when locks exist or a route status depends on loggerd.
+    needs_logger_check = locked or (recheck and (not self.routes or any(not entry[1] for entry in self.routes.values())))
+    idle = not self.logger_running(needs_logger_check)
     if idle and locked:
       clear_stale_locks(self.root)
       states = {folder: self.folder_state(folder) for folder in folders}
@@ -398,7 +445,7 @@ class SummaryCollector:
         continue
       state_path = summary_path(self.root, route).with_suffix('.segments')
       saved = json.loads(state_path.read_text()) if state_path.exists() else {}
-      previous_saved = None
+      saved_changed = False
       cache_path = state_path.with_suffix('.parsed')
       parsed = load_parsed(cache_path)
       previous_parsed = dict(parsed)
@@ -422,10 +469,12 @@ class SummaryCollector:
             failed = True
             continue
         part = unsaved[key][1]
-        previous_saved = previous_saved or json.dumps(saved, sort_keys=True)
-        saved[key] = {**part, 'info': {**saved.get(key, {}).get('info', {}), **part['info']}}
+        merged = {**part, 'info': {**saved.get(key, {}).get('info', {}), **part['info']}}
+        if saved.get(key) != merged:
+          saved[key] = merged
+          saved_changed = True
         parsed[key] = list(fingerprint)
-      if previous_saved is not None and json.dumps(saved, sort_keys=True) != previous_saved:
+      if saved_changed:
         save_json(state_path, saved)
       if parsed != previous_parsed:
         save_json(cache_path, {'version': PARSER_VERSION, 'segments': parsed})

@@ -325,6 +325,41 @@ def _json_safe(value: Any) -> Any:
   return str(value)
 
 
+_MISSING = object()
+_LIVE_STATE_EXTRACT_FIELDS = {
+  "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC",
+                  "gpuTempC", "memoryTempC", "freeSpacePercent", "memoryUsagePercent", "somPowerDrawW", "powerDrawW"),
+  "carState": LIVE_STATE_FIELDS["carState"],
+  "peripheralState": LIVE_STATE_FIELDS["peripheralState"],
+  "extrinsicsCalibration": LIVE_STATE_FIELDS["extrinsicsCalibration"],
+  "gpsLocation": ("hasFix", "latitude", "longitude", "horizontalAccuracy", "source", "unixTimestampMillis",
+                  "speed", "bearingDeg", "bearingAccuracyDeg"),
+  "gpsLocationExternal": ("hasFix", "latitude", "longitude", "horizontalAccuracy", "source", "unixTimestampMillis",
+                          "speed", "bearingDeg", "bearingAccuracyDeg"),
+  "navInstruction": LIVE_STATE_FIELDS["navInstruction"],
+  "selfdriveState": LIVE_STATE_FIELDS["selfdriveState"],
+}
+
+
+def _extract_capnp_fields(data: Any, fields: tuple[str, ...]) -> dict[str, Any]:
+  out: dict[str, Any] = {}
+  for k in fields:
+    v = getattr(data, k, _MISSING)
+    if v is _MISSING:
+      continue
+    if isinstance(v, (bool, int, float, str)) or v is None:
+      out[k] = v
+    elif isinstance(v, bytes):
+      out[k] = base64.b64encode(v).decode("utf-8")
+    elif hasattr(v, "to_dict"):
+      out[k] = _json_safe(v.to_dict())
+    elif hasattr(v, "__iter__"):
+      out[k] = [_json_safe(item) for item in v]
+    else:
+      out[k] = str(v)
+  return out
+
+
 def _live_services(sm: messaging.SubMaster,
                    cache: dict[str, tuple[tuple[int, bool, bool, bool], Any]] | None = None) -> dict[str, Any]:
   services: dict[str, Any] = {}
@@ -360,29 +395,26 @@ def _live_services(sm: messaging.SubMaster,
             {"name": str(p.name), "running": bool(p.running), "shouldBeRunning": bool(p.shouldBeRunning), "exitCode": int(p.exitCode)}
             for p in data.processes if p.shouldBeRunning and not p.running
           ]}
-        else:
-          d: dict[str, Any] = data.to_dict()
+        elif service == "driverMonitoringState":
+          # Keep Home telemetry small on both transports; no separate polling RPC.
+          d = _extract_capnp_fields(data, ("activePolicy", "isRHD", "alertLevel", "lockout", "lockoutMinutesRemaining"))
+          if hasattr(data, "visionPolicyState"):
+            vision = data.visionPolicyState
+            d["visionPolicyState"] = {
+              **_extract_capnp_fields(vision, ("faceDetected", "isDistracted", "awarenessPercent")),
+              "pose": _extract_capnp_fields(vision.pose, ("pitch", "yaw")) if hasattr(vision, "pose") else {},
+            }
+          entry = d
+        elif (extract_fields := _LIVE_STATE_EXTRACT_FIELDS.get(service)) is not None:
+          d = _extract_capnp_fields(data, extract_fields)
           if service == "deviceState":
-            d["usbState"] = {"connected": data.usbState.connected}
+            d["usbState"] = {"connected": bool(data.usbState.connected)}
           elif service in ("gpsLocation", "gpsLocationExternal"):
             d["connected"] = True
             d["sampleMonoTime"] = int(sm.logMonoTime[service]) / 1e9
-          elif service == "driverMonitoringState":
-            # Keep Home telemetry small on both transports; no separate polling RPC.
-            has_vision = "visionPolicyState" in d
-            vision = d.get("visionPolicyState", {})
-            d = {k: d[k] for k in ("activePolicy", "isRHD", "alertLevel", "lockout", "lockoutMinutesRemaining") if k in d}
-            if has_vision:
-              d["visionPolicyState"] = {
-                k: vision[k] for k in ("faceDetected", "isDistracted", "awarenessPercent") if k in vision
-              }
-              d["visionPolicyState"]["pose"] = {
-                k: vision["pose"][k] for k in ("pitch", "yaw") if k in vision.get("pose", {})
-              }
-          if service in LIVE_STATE_FIELDS:
-            fields = LIVE_STATE_FIELDS[service]
-            d = {k: d[k] for k in fields if k in d}
-          entry = _json_safe(d)
+          entry = d
+        else:
+          entry = _json_safe(data.to_dict())
       if cache is not None:
         cache[service] = (key, entry)
       if entry is not None:

@@ -157,13 +157,14 @@ class M10:
     return self.framer.add_data(time.monotonic(), self.read_available(timeout))
 
   def request(self, cls: int, mid: int, payload: bytes = b'', timeout: float = 2.0) -> bytes:
+    target = bytes((cls, mid))
     self.tty.write(packet(cls, mid, payload))
     deadline = time.monotonic() + timeout
     while (remaining := deadline - time.monotonic()) > 0:
       for frame in self.receive(min(0.1, remaining)):
-        if frame[2:4] == bytes((cls, mid)):
+        if frame[2:4] == target:
           return frame[6:-2]
-        if frame[2:4] in (b'\x05\x00', b'\x05\x01') and frame[6:-2] == bytes((cls, mid)):
+        if frame[2:4] in (b'\x05\x00', b'\x05\x01') and frame[6:-2] == target:
           if frame[3] == 0:
             raise ValueError('M10 rejected configuration')
           return b''
@@ -411,7 +412,7 @@ class Publisher:
       self.last_epoch = pvt.i_tow
       self.last_time_known = time_known
       self.last_sample = time.monotonic()
-      result = self.parser.parse_frame(frame)
+      result = self.parser._gen_nav_pvt(pvt)
       if result is None:
         return pvt
       _, msg = result

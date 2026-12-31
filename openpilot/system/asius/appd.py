@@ -47,10 +47,22 @@ BUSY_BLOCKED_METHODS = frozenset({
 })
 
 
+_LOCAL_VIDEO_METHODS = frozenset({"startLocalVideo", "renewLocalVideo", "stopLocalVideo"})
+_HTTP_PROXY_METHODS = frozenset({"claimHttpRequest", "sendHttpResponse"})
+_proxy_requests = None
+
+
+def _get_proxy_requests():
+  global _proxy_requests
+  if _proxy_requests is None:
+    from openpilot.system.asius.http_proxy import ProxyRequests
+    _proxy_requests = ProxyRequests()
+  return _proxy_requests
+
+
 def peer_methods(sender: str, role: str = "write") -> dict:
   from openpilot.system.asius.local_video import methods as local_video_methods
-  from openpilot.system.asius.http_proxy import ProxyRequests
-  return methods.dispatcher | local_video_methods(sender) | ProxyRequests().methods(sender) | {
+  return methods.dispatcher | local_video_methods(sender) | _get_proxy_requests().methods(sender) | {
     "startStream": methods.stream_method(sender, role),
   }
 
@@ -78,8 +90,19 @@ def dispatch_call(message: dict, busy: str | None = None) -> dict:
       "error": {"code": DEVICE_BUSY, "message": f"Device is busy: {busy}", "data": {"reason": busy}},
     }
   body = {"jsonrpc": "2.0", "id": message.get("id"), "method": method, "params": message.get("params") or {}}
-  role = "write" if message.get("role") == "write" else "read"
-  reply = json.loads(handle(body, peer_methods(str(message.get("sender", "")), role)))
+  if method in methods.dispatcher:
+    dispatcher = methods.dispatcher
+  elif method == "startStream":
+    role = "write" if message.get("role") == "write" else "read"
+    dispatcher = {"startStream": methods.stream_method(str(message.get("sender", "")), role)}
+  elif method in _LOCAL_VIDEO_METHODS:
+    from openpilot.system.asius.local_video import methods as local_video_methods
+    dispatcher = local_video_methods(str(message.get("sender", "")))
+  elif method in _HTTP_PROXY_METHODS:
+    dispatcher = _get_proxy_requests().methods(str(message.get("sender", "")))
+  else:
+    dispatcher = methods.dispatcher
+  reply = json.loads(handle(body, dispatcher))
   result = {"type": "result", "id": message.get("id")}
   result.update({"error": reply["error"]} if "error" in reply else {"result": reply.get("result")})
   return result

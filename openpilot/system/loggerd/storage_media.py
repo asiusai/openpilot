@@ -492,93 +492,80 @@ def recording_start_offset(data, moov):
   return 0
 
 
-def _build_mp4(source: str | Path, cenc: tuple[bytes, bytes] | None) -> tuple[bytearray, dict[str, Any], str]:
-  source_path = Path(source)
-  with source_path.open("rb") as f:
-    size = os.fstat(f.fileno()).st_size
-    clear = bytearray(size)
-    if size:
-      read = f.readinto(clear)
-      if read != size:
-        del clear[read:]
-  clear_mv = memoryview(clear)
-  try:
-    source_checksum = b64url(hashlib.sha256(clear_mv).digest())
-    top_level = recording_boxes(clear)
-    moov = next((box for box in top_level if box.type == b"moov"), None)
-    first_moof = next((box for box in top_level if box.type == b"moof"), None)
-    if moov is None or first_moof is None or moov.start > first_moof.start:
-      raise InvalidRecordingError("input must be a fast-start fragmented MP4")
+def _build_mp4_parts(
+  clear: bytearray, clear_mv: memoryview, cenc: tuple[bytes, bytes] | None
+) -> tuple[list[list[bytes | memoryview]], int, dict[str, Any], str]:
+  source_checksum = b64url(hashlib.sha256(clear_mv).digest())
+  top_level = recording_boxes(clear)
+  moov = next((box for box in top_level if box.type == b"moov"), None)
+  first_moof = next((box for box in top_level if box.type == b"moof"), None)
+  if moov is None or first_moof is None or moov.start > first_moof.start:
+    raise InvalidRecordingError("input must be a fast-start fragmented MP4")
 
-    tracks = {
-      track.track_id: track
-      for trak in (box for box in read_boxes(clear, moov.payload_start, moov.end) if box.type == b"trak")
-      if (track := parse_track(clear, trak)) is not None
-    }
-    if not tracks or not any(track.sample_type in VIDEO_SAMPLE_TYPES for track in tracks.values()):
-      raise InvalidRecordingError("MP4 has no supported video track")
+  tracks = {
+    track.track_id: track
+    for trak in (box for box in read_boxes(clear, moov.payload_start, moov.end) if box.type == b"trak")
+    if (track := parse_track(clear, trak)) is not None
+  }
+  if not tracks or not any(track.sample_type in VIDEO_SAMPLE_TYPES for track in tracks.values()):
+    raise InvalidRecordingError("MP4 has no supported video track")
 
-    aes = algorithms.AES(cenc[0]) if cenc is not None else None
-    auxiliary = {
-      box.start: fragment_auxiliary_info(clear, box, tracks, aes, clear_mv)
-      for box in top_level
-      if box.type == b"moof" and aes is not None
-    }
-    output = bytearray()
-    moof_starts: list[int] = []
-    for box in top_level:
-      if box.type == b"moov" and cenc is not None:
-        output += transform_moov_box(clear, box, cenc[1])
-      elif box.type == b"moof":
-        moof_starts.append(len(output))
-        if cenc is not None:
-          output += transform_moof(clear, box, auxiliary[box.start])
-        else:
-          output += clear_mv[box.start:box.end]
-      elif box.type != b"mfra":
-        output += clear_mv[box.start:box.end]
+  aes = algorithms.AES(cenc[0]) if cenc is not None else None
+  auxiliary = {
+    box.start: fragment_auxiliary_info(clear, box, tracks, aes, clear_mv)
+    for box in top_level
+    if box.type == b"moof" and aes is not None
+  }
+  # Keep zero-copy memoryview slices into `clear` for mdat payloads so packaging a 75 MB
+  # segment never allocates a second 75 MB bytearray in RAM.
+  fragment_parts: list[list[bytes | memoryview]] = [[]]
+  for box in top_level:
+    if box.type == b"moov" and cenc is not None:
+      fragment_parts[-1].append(transform_moov_box(clear, box, cenc[1]))
+    elif box.type == b"moof":
+      fragment_parts.append([transform_moof(clear, box, auxiliary[box.start]) if cenc is not None else clear_mv[box.start:box.end]])
+    elif box.type != b"mfra":
+      fragment_parts[-1].append(clear_mv[box.start:box.end])
 
-    if not moof_starts:
-      raise InvalidRecordingError("packaged MP4 has no media fragments")
-    ranges = [
-      (0, moof_starts[0]),
-      *[(start, moof_starts[index + 1] if index + 1 < len(moof_starts) else len(output)) for index, start in enumerate(moof_starts)],
-    ]
-    whole_hash = hashlib.sha256()
-    fragments: list[dict[str, Any]] = []
-    out_mv = memoryview(output)
-    try:
-      for index, (start, end) in enumerate(ranges):
-        chunk = out_mv[start:end]
-        whole_hash.update(chunk)
-        fragments.append({
-          "kind": "init" if index == 0 else "media",
-          "offset": start,
-          "length": end - start,
-          "sha256": b64url(hashlib.sha256(chunk).digest()),
-        })
-    finally:
-      out_mv.release()
-    primary = next(track for track in tracks.values() if track.sample_type in VIDEO_SAMPLE_TYPES)
-    timings = [fragment_timing(clear, box, primary) for box in top_level if box.type == b"moof"]
-    for fragment, (start_time, duration) in zip(fragments[1:], timings, strict=True):
-      fragment["timeMs"] = round(start_time * 1000)
-      fragment["durationMs"] = max(1, round(duration * 1000))
-    media = {
-      "v": PROTOCOL_VERSION,
-      **({"alg": "CENC-A256CTR", "kid": b64url(cenc[1])} if cenc is not None else {"alg": "none"}),
-      "codec": primary.codec,
-      "startOffsetMs": recording_start_offset(clear, moov),
-      "contentType": f'video/mp4; codecs="{primary.codec}"',
-      "plaintextLength": len(clear),
-      **({"discardedBytes": len(clear) - top_level[-1].end} if top_level[-1].end < len(clear) else {}),
-      "storedLength": len(output),
-      "checksumSha256": b64url(whole_hash.digest()),
-      "fragments": fragments,
-    }
-    return output, media, source_checksum
-  finally:
-    clear_mv.release()
+  if len(fragment_parts) < 2:
+    raise InvalidRecordingError("packaged MP4 has no media fragments")
+
+  whole_hash = hashlib.sha256()
+  fragments: list[dict[str, Any]] = []
+  offset = 0
+  for index, parts in enumerate(fragment_parts):
+    frag_hash = hashlib.sha256()
+    length = 0
+    for part in parts:
+      whole_hash.update(part)
+      frag_hash.update(part)
+      length += len(part)
+    fragments.append({
+      "kind": "init" if index == 0 else "media",
+      "offset": offset,
+      "length": length,
+      "sha256": b64url(frag_hash.digest()),
+    })
+    offset += length
+
+  primary = next(track for track in tracks.values() if track.sample_type in VIDEO_SAMPLE_TYPES)
+  timings = [fragment_timing(clear, box, primary) for box in top_level if box.type == b"moof"]
+  for fragment, (start_time, duration) in zip(fragments[1:], timings, strict=True):
+    fragment["timeMs"] = round(start_time * 1000)
+    fragment["durationMs"] = max(1, round(duration * 1000))
+  media = {
+    "v": PROTOCOL_VERSION,
+    **({"alg": "CENC-A256CTR", "kid": b64url(cenc[1])} if cenc is not None else {"alg": "none"}),
+    "codec": primary.codec,
+    "startOffsetMs": recording_start_offset(clear, moov),
+    "contentType": f'video/mp4; codecs="{primary.codec}"',
+    "plaintextLength": len(clear),
+    **({"discardedBytes": len(clear) - top_level[-1].end} if top_level[-1].end < len(clear) else {}),
+    "storedLength": offset,
+    "checksumSha256": b64url(whole_hash.digest()),
+    "fragments": fragments,
+  }
+  return fragment_parts, offset, media, source_checksum
 
 
 # A bounded MP4 UUID box stores the signed seek index before the media payload.
@@ -605,13 +592,32 @@ def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path
 
 def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None,
                         owner: str, path: str, key_id: str | None, keys) -> tuple[dict[str, Any], str, str, int]:
-  """Package, sign, hash, and write an indexed MP4 in one pass without re-reading the file."""
-  output, media, source_checksum = _build_mp4(source, cenc)
-  header, indexed = _make_index_box(len(output), media, owner, path, key_id, keys)
-  digest = hashlib.sha256()
-  digest.update(header)
-  digest.update(output)
-  with open(destination, "wb") as dest:
-    dest.write(header)
-    dest.write(output)
-  return indexed, b64url(digest.digest()), source_checksum, len(header) + len(output)
+  """Package, sign, hash, and write an indexed MP4 in one pass without duplicating the payload in memory."""
+  source_path = Path(source)
+  with source_path.open("rb") as f:
+    size = os.fstat(f.fileno()).st_size
+    clear = bytearray(size)
+    if size:
+      read = f.readinto(clear)
+      if read != size:
+        del clear[read:]
+  clear_mv = memoryview(clear)
+  fragment_parts: list[list[bytes | memoryview]] = []
+  try:
+    fragment_parts, stored_length, media, source_checksum = _build_mp4_parts(clear, clear_mv, cenc)
+    header, indexed = _make_index_box(stored_length, media, owner, path, key_id, keys)
+    digest = hashlib.sha256()
+    digest.update(header)
+    with open(destination, "wb") as dest:
+      dest.write(header)
+      for parts in fragment_parts:
+        for part in parts:
+          digest.update(part)
+          dest.write(part)
+    return indexed, b64url(digest.digest()), source_checksum, len(header) + stored_length
+  finally:
+    for parts in fragment_parts:
+      for part in parts:
+        if isinstance(part, memoryview):
+          part.release()
+    clear_mv.release()
