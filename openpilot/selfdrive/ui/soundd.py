@@ -47,6 +47,7 @@ V0_PRESENCE_Q = 0.9
 V0_CHIME_DRIVE = 2.5
 V0_CHIME_KNEE = 0.55
 V0_CHIME_PEAK = 0.95
+V0_SPEECH_PEAK = 0.85
 V0_ENV_SIGMA_S = 0.008
 
 
@@ -60,6 +61,27 @@ def _biquad_fft(samples: np.ndarray, b: tuple[float, float, float], a: tuple[flo
   return np.fft.irfft(np.fft.rfft(samples.astype(np.float64), n=nfft) * h, n=nfft)[:n]
 
 
+def _v0_highpass(samples: np.ndarray) -> np.ndarray:
+  # Protect the 16x9 mm v0 micro-speaker below its ~850 Hz resonance where >0.45 amplitude pops.
+  w0 = 2.0 * math.pi * V0_HPF_HZ / SAMPLE_RATE
+  cw, sw = math.cos(w0), math.sin(w0)
+  alpha = sw / math.sqrt(2.0)
+  a0 = 1.0 + alpha
+  return _biquad_fft(
+    samples,
+    ((1.0 + cw) / (2.0 * a0), -(1.0 + cw) / a0, (1.0 + cw) / (2.0 * a0)),
+    (1.0, -2.0 * cw / a0, (1.0 - alpha) / a0),
+  )
+
+
+def shape_v0_speech(samples: np.ndarray) -> np.ndarray:
+  y = _v0_highpass(samples)
+  peak = float(np.max(np.abs(y))) if len(y) else 0.0
+  if peak > V0_SPEECH_PEAK:
+    y *= V0_SPEECH_PEAK / peak
+  return np.clip(y, -V0_SPEECH_PEAK, V0_SPEECH_PEAK).astype(np.float32)
+
+
 def shape_v0_sound(samples: np.ndarray) -> np.ndarray:
   # Keep pure high-frequency sirens untouched (0% energy below 850 Hz) at full loudness.
   x = samples.astype(np.float64)
@@ -70,15 +92,7 @@ def shape_v0_sound(samples: np.ndarray) -> np.ndarray:
     return np.clip(samples, -0.99, 0.99).astype(np.float32)
 
   # Protect the 16x9 mm v0 micro-speaker below its ~850 Hz resonance and lift its clean 1-2 kHz band.
-  w0 = 2.0 * math.pi * V0_HPF_HZ / SAMPLE_RATE
-  cw, sw = math.cos(w0), math.sin(w0)
-  alpha = sw / math.sqrt(2.0)
-  a0 = 1.0 + alpha
-  y = _biquad_fft(
-    x,
-    ((1.0 + cw) / (2.0 * a0), -(1.0 + cw) / a0, (1.0 + cw) / (2.0 * a0)),
-    (1.0, -2.0 * cw / a0, (1.0 - alpha) / a0),
-  )
+  y = _v0_highpass(x)
 
   amp = 10.0 ** (V0_PRESENCE_DB / 40.0)
   wp = 2.0 * math.pi * V0_PRESENCE_HZ / SAMPLE_RATE
@@ -157,8 +171,9 @@ class Soundd:
   def __init__(self):
     self.load_sounds()
     self.params = Params()
-    self.voice = VoiceAlerts(self.params)
-    self.pairing_speech = PairingSpeech()
+    speech_transform = shape_v0_speech if HARDWARE.get_device_type() == "v0" else None
+    self.voice = VoiceAlerts(self.params, transform=speech_transform)
+    self.pairing_speech = PairingSpeech(transform=speech_transform)
     self.voice_critical = False
 
     self.current_alert = AudibleAlert.none

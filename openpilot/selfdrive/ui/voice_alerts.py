@@ -38,8 +38,9 @@ def alert_voice(state):
 
 
 class VoiceAlerts:
-  def __init__(self, params):
+  def __init__(self, params, transform=None):
     self.params = params
+    self.transform = transform
     self.enabled = False
     self.next_poll = 0.
     self.offroad = []
@@ -67,6 +68,8 @@ class VoiceAlerts:
           samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768
           if not len(samples) or len(samples) > 8 * SAMPLE_RATE or np.max(np.abs(samples)) > .851:
             raise ValueError("Invalid speech length or peak level")
+          if self.transform is not None:
+            samples = self.transform(samples)
           self.loaded[key] = samples
       except (OSError, EOFError, wave.Error, ValueError):
         cloudlog.exception("Cannot load voice alert %s", key)

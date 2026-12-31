@@ -17,6 +17,7 @@ from openpilot.selfdrive.ui.soundd import (
   Soundd,
   check_selfdrive_timeout_alert,
   shape_v0_sound,
+  shape_v0_speech,
 )
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
@@ -105,5 +106,16 @@ class TestSoundd(OpenpilotTestCase):
   def test_soundd_offroad_param_key_is_valid(self):
     s = Soundd()
     self.assertIsInstance(s.params.get_bool("IsOffroad"), bool)
+
+  def test_shape_v0_speech_attenuates_sub_resonance_and_caps_peak(self):
+    t = np.arange(4800, dtype=np.float32) / 48000.0
+    low = 0.85 * np.sin(2.0 * np.pi * 400.0 * t)
+    shaped_low = shape_v0_speech(low)
+    self.assertLess(float(np.max(np.abs(shaped_low))), 0.25)
+
+    mid = 0.80 * np.sin(2.0 * np.pi * 1500.0 * t)
+    shaped_mid = shape_v0_speech(mid)
+    self.assertGreater(float(np.sqrt(np.mean(shaped_mid ** 2))), 0.45)
+    self.assertLessEqual(float(np.max(np.abs(shaped_mid))), 0.85)
 
   # TODO: add test with micd for checking that soundd actually outputs sounds

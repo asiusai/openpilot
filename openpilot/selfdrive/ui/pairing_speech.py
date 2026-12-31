@@ -13,8 +13,9 @@ SAMPLE_RATE = 48000
 
 class PairingSpeech:
   # VamOS ships the pairing clips. openpilot speaks them only while it owns the speaker (pairing-speech hook).
-  def __init__(self, root: Path = Path('/usr/share/vamos/sounds/pairing')):
+  def __init__(self, root: Path = Path('/usr/share/vamos/sounds/pairing'), transform=None):
     self.root = root
+    self.transform = transform
     self.digits = {}
     self.outcomes = {}
     self.instructions = {}
@@ -36,7 +37,10 @@ class PairingSpeech:
           if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, SAMPLE_RATE):
             raise ValueError('Invalid pairing speech format')
           target = self.digits if digit.isdigit() else self.outcomes if digit in ANNOUNCEMENTS else self.instructions
-          target[digit] = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16).astype(np.float32) / 32768.
+          samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16).astype(np.float32) / 32768.
+          if self.transform is not None:
+            samples = self.transform(samples)
+          target[digit] = samples
     except (OSError, ValueError, wave.Error):
       self.digits.clear()
       self.outcomes.clear()
