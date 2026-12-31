@@ -2,11 +2,14 @@ import base64
 import gzip
 import hashlib
 import json
+import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 from openpilot.system.asius.http_proxy import CHUNK_BYTES, MAX_ROUTE_BYTES, REQUEST_PATH, ProxyRequests
 from openpilot.system.athena.rpc import handle
@@ -150,3 +153,26 @@ class TestHttpProxy(unittest.TestCase):
     assert REQUEST_PATH.fullmatch("/places/" + "dXJuOm1ieGFkcjo".ljust(2048, "A"))
     assert REQUEST_PATH.fullmatch("/places/" + "A" * 2049) is None
     assert REQUEST_PATH.fullmatch("/places/a/b") is None
+
+  def test_pending_empty_cache_skips_sqlite_and_invalidates_on_write(self):
+    # Create an empty DB via database(), simulating post-request steady state.
+    with self.proxy.database():
+      pass
+    assert self.proxy.pending() == []
+    with patch.object(sqlite3, "connect", side_effect=AssertionError("should not open sqlite when unchanged")):
+      assert self.proxy.pending() == []
+
+    # An external writer inserting a request increments the SQLite change counter and invalidates the cache immediately.
+    writer = ProxyRequests(params=self.proxy.params, root=self.proxy.path.parent)
+    with writer.database() as db:
+      db.execute(
+        "INSERT INTO requests VALUES (?, 'GET', 'https://api.asius.ai/v1/nav/search', NULL, NULL, 0, NULL, ?, NULL, NULL, 0, 0, 0, '', ?, 0)",
+        (REQ_ID, time.monotonic() + 30, b""),
+      )
+    assert self.proxy.pending() == [REQ_ID]
+
+    # Active lease must not cache empty so expiry wakes pending() without another DB write.
+    claimed = self.proxy.claim("peer-a", REQ_ID)
+    assert claimed["accepted"] is True
+    assert self.proxy.pending() == []
+    assert self.proxy._empty_token is None

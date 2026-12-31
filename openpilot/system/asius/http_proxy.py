@@ -82,9 +82,31 @@ class ProxyRequests:
     namespace = hashlib.sha256(self.params.get_param_path().encode()).hexdigest()[:16]
     base = Path(root) if root is not None else (Path(Paths.shm_path()) / f"asius-{os.getuid()}")
     self.path = base / f"asius-proxy-{namespace}.sqlite3"
+    self._empty_token: tuple[int, int, int, bytes] | None = None
+
+  def _db_token(self) -> tuple[int, int, int, bytes] | None:
+    try:
+      fd = os.open(self.path, os.O_RDONLY)
+    except FileNotFoundError:
+      self._empty_token = None
+      return None
+    except OSError:
+      return None
+    try:
+      st = os.fstat(fd)
+      header = os.pread(fd, 28, 0)
+    except OSError:
+      return None
+    finally:
+      os.close(fd)
+    # Only cache rollback-journal SQLite files (format version 1/1), where bytes 24..28 increment on every commit.
+    if len(header) < 28 or header[18] != 1 or header[19] != 1:
+      return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns, header[24:28])
 
   @contextmanager
   def database(self):
+    self._empty_token = None
     self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if self.path.parent.name == f"asius-{os.getuid()}":
       try:
@@ -118,7 +140,10 @@ class ProxyRequests:
     return row is not None and (row["destination"] is None or json.loads(row["destination"]) == self.params.get("NavDestination"))
 
   def pending(self) -> list[str]:
-    if not self.path.exists():
+    token = self._db_token()
+    if token is not None and token == self._empty_token:
+      return []
+    if token is None and not self.path.exists():
       return []
     now = time.monotonic()
     try:
@@ -126,14 +151,20 @@ class ProxyRequests:
       db.row_factory = sqlite3.Row
       try:
         rows = db.execute(
-          "SELECT id, destination FROM requests WHERE done = 0 AND expires > ? AND lease_until < ?",
-          (now, now),
+          "SELECT id, destination, lease_until FROM requests WHERE done = 0 AND expires > ?",
+          (now,),
         ).fetchall()
       finally:
         db.close()
     except sqlite3.OperationalError:
+      self._empty_token = None
       return []
-    return [row["id"] for row in rows if self.current(row)]
+    if not rows:
+      # Safe to skip future SQLite opens until the file changes only when zero unexpired undone rows exist.
+      self._empty_token = token
+      return []
+    self._empty_token = None
+    return [row["id"] for row in rows if row["lease_until"] < now and self.current(row)]
 
   def request(
     self,

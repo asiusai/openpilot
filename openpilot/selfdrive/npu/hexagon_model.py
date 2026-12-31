@@ -24,6 +24,8 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 DMA_BUF_SYNC = 0x40086200
 SYNC_READ, SYNC_END = 1, 4
+_DMA_SYNC_READ_START = struct.pack('Q', SYNC_READ)
+_DMA_SYNC_READ_END = struct.pack('Q', SYNC_READ | SYNC_END)
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
 
 
@@ -105,12 +107,12 @@ class ReadableFrame:
 
   def __enter__(self) -> np.ndarray:
     if self.fd >= 0:
-      fcntl.ioctl(self.fd, DMA_BUF_SYNC, struct.pack('Q', SYNC_READ))
+      fcntl.ioctl(self.fd, DMA_BUF_SYNC, _DMA_SYNC_READ_START)
     return np.frombuffer(self.data, np.uint8)
 
   def __exit__(self, *_) -> None:
     if self.fd >= 0:
-      fcntl.ioctl(self.fd, DMA_BUF_SYNC, struct.pack('Q', SYNC_READ | SYNC_END))
+      fcntl.ioctl(self.fd, DMA_BUF_SYNC, _DMA_SYNC_READ_END)
 
 
 class CameraSampler:
