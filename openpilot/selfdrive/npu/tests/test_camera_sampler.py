@@ -38,7 +38,7 @@ class TestCameraSampler(unittest.TestCase):
     ]
 
     with tempfile.TemporaryDirectory() as td:
-      native_fn = hexagon_model._GATHER_NV12_6CH or _compile_sampler(Path(td))
+      native_fn = _compile_sampler(Path(td)) or hexagon_model._GATHER_NV12_6CH
       self.assertIsNotNone(native_fn)
       for transform in transforms:
         out_fallback = np.empty((6, h // 2, w // 2), dtype=np.uint8)
@@ -50,6 +50,15 @@ class TestCameraSampler(unittest.TestCase):
           sampler.run(frame, transform, out_native)
 
         np.testing.assert_array_equal(out_native, out_fallback)
+
+      # Also verify tail-only path when plane_len <= PREFETCH_DIST (24).
+      small_len = 13
+      small_y = rng.integers(0, sampler.size, size=(small_len, 4), dtype=np.uint32)
+      small_uv = rng.integers(0, sampler.size - 1, size=(small_len,), dtype=np.uint32)
+      small_out = np.empty((6, small_len), dtype=np.uint8)
+      native_fn(frame.ctypes.data, small_y.ctypes.data, small_uv.ctypes.data, small_out.ctypes.data, small_len)
+      expected = np.vstack([frame[small_y.T], frame[small_uv][None, :], frame[small_uv + 1][None, :]])
+      np.testing.assert_array_equal(small_out, expected)
 
 
 if __name__ == "__main__":

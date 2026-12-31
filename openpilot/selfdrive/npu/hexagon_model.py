@@ -125,7 +125,7 @@ class CameraSampler:
     w, h = MEDMODEL_INPUT_SIZE
     self.plane_len = (h // 2) * (w // 2)
     self.columns, self.rows = np.arange(w // 2, dtype=np.float32), np.arange(h // 2, dtype=np.float32)
-    self.y_idx = np.empty((4, h // 2, w // 2), np.uint32)
+    self.y_idx = np.empty((h // 2, w // 2, 4), np.uint32)
     self.uv_idx = np.empty((h // 2, w // 2), np.uint32)
     self._fallback_addresses: np.ndarray | None = None
     assert self.size < 1 << 24
@@ -149,7 +149,7 @@ class CameraSampler:
       x, y = self.source(m, self.columns * 2 + dx, self.rows * 2 + dy, self.width, self.height)
       y *= self.stride
       y += x
-      self.y_idx[plane] = y
+      self.y_idx[:, :, plane] = y
     x, y = self.source(m * np.array([[1, 1, .5], [1, 1, .5], [2, 2, 1]], np.float32), self.columns, self.rows, self.width // 2, self.height // 2)
     y += self.y_height
     y *= self.stride
@@ -162,7 +162,7 @@ class CameraSampler:
   def _addresses(self) -> np.ndarray:
     if self._fallback_addresses is None:
       a = np.empty((6, *self.uv_idx.shape), np.intp)
-      a[:4] = self.y_idx
+      a[:4] = np.moveaxis(self.y_idx, -1, 0)
       a[4] = self.uv_idx
       np.add(a[4], 1, out=a[5])
       self._fallback_addresses = a

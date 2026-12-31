@@ -1,45 +1,48 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Gather 4 Y planes and 2 interleaved NV12 UV planes (U at uv_idx[i], V at uv_idx[i] + 1).
-// Caller guarantees all y_idx[i] < src_len and uv_idx[i] + 1 < src_len.
+// Gather 4 Y planes (interleaved y_idx[4*i + 0..3]) and 2 NV12 UV planes (U at uv_idx[i], V at uv_idx[i] + 1).
+// Single-pass 2x2 gather hits each source Y cache line once; non-temporal prefetch hides cold DRAM latency.
+// Caller guarantees all y_idx[k] < src_len and uv_idx[i] + 1 < src_len.
 void gather_nv12_6ch(const uint8_t * __restrict src,
                      const uint32_t * __restrict y_idx,
                      const uint32_t * __restrict uv_idx,
                      uint8_t * __restrict dst,
                      size_t plane_len) {
-  const size_t y_len = plane_len * 4;
+  enum { PREFETCH_DIST = 24 };
+  uint8_t * __restrict p0 = dst;
+  uint8_t * __restrict p1 = dst + plane_len;
+  uint8_t * __restrict p2 = dst + plane_len * 2;
+  uint8_t * __restrict p3 = dst + plane_len * 3;
+
+  const size_t pf_end = plane_len > PREFETCH_DIST ? plane_len - PREFETCH_DIST : 0;
   size_t i = 0;
-  for (; i + 7 < y_len; i += 8) {
-    dst[i + 0] = src[y_idx[i + 0]];
-    dst[i + 1] = src[y_idx[i + 1]];
-    dst[i + 2] = src[y_idx[i + 2]];
-    dst[i + 3] = src[y_idx[i + 3]];
-    dst[i + 4] = src[y_idx[i + 4]];
-    dst[i + 5] = src[y_idx[i + 5]];
-    dst[i + 6] = src[y_idx[i + 6]];
-    dst[i + 7] = src[y_idx[i + 7]];
+  for (; i < pf_end; ++i) {
+    const uint32_t * __restrict pf = y_idx + (i + PREFETCH_DIST) * 4;
+    __builtin_prefetch(src + pf[0], 0, 0);
+    __builtin_prefetch(src + pf[1], 0, 0);
+    const uint32_t * __restrict yi = y_idx + i * 4;
+    p0[i] = src[yi[0]];
+    p1[i] = src[yi[1]];
+    p2[i] = src[yi[2]];
+    p3[i] = src[yi[3]];
   }
-  for (; i < y_len; ++i) {
-    dst[i] = src[y_idx[i]];
+  for (; i < plane_len; ++i) {
+    const uint32_t * __restrict yi = y_idx + i * 4;
+    p0[i] = src[yi[0]];
+    p1[i] = src[yi[1]];
+    p2[i] = src[yi[2]];
+    p3[i] = src[yi[3]];
   }
 
-  uint8_t * __restrict u_dst = dst + y_len;
+  uint8_t * __restrict u_dst = dst + plane_len * 4;
   uint8_t * __restrict v_dst = u_dst + plane_len;
   i = 0;
-  for (; i + 3 < plane_len; i += 4) {
-    const uint32_t o0 = uv_idx[i + 0];
-    const uint32_t o1 = uv_idx[i + 1];
-    const uint32_t o2 = uv_idx[i + 2];
-    const uint32_t o3 = uv_idx[i + 3];
-    u_dst[i + 0] = src[o0];
-    v_dst[i + 0] = src[o0 + 1];
-    u_dst[i + 1] = src[o1];
-    v_dst[i + 1] = src[o1 + 1];
-    u_dst[i + 2] = src[o2];
-    v_dst[i + 2] = src[o2 + 1];
-    u_dst[i + 3] = src[o3];
-    v_dst[i + 3] = src[o3 + 1];
+  for (; i < pf_end; ++i) {
+    __builtin_prefetch(src + uv_idx[i + PREFETCH_DIST], 0, 0);
+    const uint32_t o = uv_idx[i];
+    u_dst[i] = src[o];
+    v_dst[i] = src[o + 1];
   }
   for (; i < plane_len; ++i) {
     const uint32_t o = uv_idx[i];
