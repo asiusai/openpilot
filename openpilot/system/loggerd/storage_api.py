@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
@@ -8,6 +9,7 @@ from urllib.parse import urlsplit
 import requests
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import mldsa
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -135,6 +137,43 @@ def encrypt_object_parts(owner: str, path: str, plaintext: bytes, state: dict[st
   encoded_header = json.dumps(header, separators=(",", ":")).encode()
   prefix = ENCRYPTION_MAGIC + len(encoded_header).to_bytes(4, "big") + encoded_header
   return prefix, ciphertext
+
+
+def encrypt_object_stream(owner: str, path: str, source: BinaryIO, plaintext_length: int, state: dict[str, Any],
+                          destination: BinaryIO) -> tuple[str, str, int]:
+  """Encrypt to a bounded spool using the existing single AES-GCM object format."""
+  active = next(entry for entry in state["keys"] if entry["id"] == state["activeKey"])
+  folder_key = unb64(active["key"])
+  iv = os.urandom(12)
+  header = {"v": PROTOCOL_VERSION, "alg": "HKDF-SHA256-A256GCM", "owner": owner, "path": path,
+            "keyId": active["id"], "iv": b64url(iv), "plaintextLength": plaintext_length}
+  aad = canonical(header)
+  object_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=f"asius-data-object-v1:{owner}:{active['id']}".encode(),
+                    info=path.encode()).derive(folder_key)
+  encoded_header = json.dumps(header, separators=(",", ":")).encode()
+  prefix = ENCRYPTION_MAGIC + len(encoded_header).to_bytes(4, "big") + encoded_header
+  source_hash = hashlib.sha256()
+  object_hash = hashlib.sha256()
+  destination.write(prefix)
+  object_hash.update(prefix)
+  encryptor = Cipher(algorithms.AES(object_key), modes.GCM(iv)).encryptor()
+  encryptor.authenticate_additional_data(aad)
+  remaining = plaintext_length
+  while remaining:
+    chunk = source.read(min(1 << 20, remaining))
+    if not chunk:
+      raise ValueError("source ended before its declared length")
+    remaining -= len(chunk)
+    source_hash.update(chunk)
+    encrypted = encryptor.update(chunk)
+    destination.write(encrypted)
+    object_hash.update(encrypted)
+  if source.read(1):
+    raise ValueError("source exceeds its declared length")
+  tail = encryptor.finalize() + encryptor.tag
+  destination.write(tail)
+  object_hash.update(tail)
+  return b64url(source_hash.digest()), b64url(object_hash.digest()), len(prefix) + plaintext_length + len(tail)
 
 
 def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any]) -> bytes:

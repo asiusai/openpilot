@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import struct
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,9 +149,19 @@ def sample_entries(data: bytes | bytearray, stsd: Box) -> list[Box]:
   if stsd.size < stsd.header_size + 8:
     raise InvalidRecordingError("invalid stsd box")
   entries = read_boxes(data, stsd.payload_start + 8, stsd.end)
-  if len(entries) != struct.unpack_from(">I", data, stsd.payload_start + 4)[0]:
+  if len(entries) != _unpack_from(data, ">I", stsd.payload_start + 4, stsd.end)[0]:
     raise InvalidRecordingError("invalid stsd entry count")
   return entries
+
+
+def _unpack_from(data: bytes | bytearray, fmt: str, offset: int, end: int) -> tuple:
+  size = struct.calcsize(fmt)
+  if offset < 0 or offset + size > end or end > len(data):
+    raise InvalidRecordingError("truncated MP4 metadata")
+  try:
+    return struct.unpack_from(fmt, data, offset)
+  except (struct.error, IndexError, ValueError) as error:
+    raise InvalidRecordingError("invalid MP4 metadata") from error
 
 
 def sample_entry_children(data: bytes | bytearray, entry: Box) -> list[Box]:
@@ -186,12 +197,16 @@ def hevc_codec(config: bytes, sample_type: bytes) -> str:
 
 def parse_track(data: bytes | bytearray, trak: Box) -> Track | None:
   tkhd = child(data, trak, b"tkhd")
+  if tkhd.payload_start >= tkhd.end:
+    raise InvalidRecordingError("invalid tkhd box")
   version = data[tkhd.payload_start]
   track_id_offset = tkhd.payload_start + (20 if version == 1 else 12)
-  track_id = struct.unpack_from(">I", data, track_id_offset)[0]
+  track_id = _unpack_from(data, ">I", track_id_offset, tkhd.end)[0]
   mdhd = descendant(data, trak, b"mdia", b"mdhd")
+  if mdhd.payload_start >= mdhd.end:
+    raise InvalidRecordingError("invalid mdhd box")
   timescale_offset = mdhd.payload_start + (20 if data[mdhd.payload_start] == 1 else 12)
-  timescale = struct.unpack_from(">I", data, timescale_offset)[0]
+  timescale = _unpack_from(data, ">I", timescale_offset, mdhd.end)[0]
   if timescale <= 0:
     raise InvalidRecordingError("invalid media timescale")
   stsd = descendant(data, trak, b"mdia", b"minf", b"stbl", b"stsd")
@@ -502,7 +517,7 @@ def recording_start_offset(data, moov):
   return 0
 
 
-def _build_mp4_parts(
+def _build_mp4_parts_unchecked(
   clear: bytearray, clear_mv: memoryview, cenc: tuple[bytes, bytes] | None
 ) -> tuple[list[list[bytes | memoryview]], int, dict[str, Any], str]:
   top_level = recording_boxes(clear)
@@ -619,6 +634,17 @@ def _build_mp4_parts(
     "fragments": fragments,
   }
   return fragment_parts, offset, media, source_checksum
+
+
+def _build_mp4_parts(
+  clear: bytearray, clear_mv: memoryview, cenc: tuple[bytes, bytes] | None
+) -> tuple[list[list[bytes | memoryview]], int, dict[str, Any], str]:
+  try:
+    return _build_mp4_parts_unchecked(clear, clear_mv, cenc)
+  except InvalidRecordingError:
+    raise
+  except (struct.error, IndexError, ValueError) as error:
+    raise InvalidRecordingError("invalid MP4 metadata") from error
 
 
 # A bounded MP4 UUID box stores the signed seek index before the media payload.
@@ -746,8 +772,23 @@ def open_packaged_mp4(source: str | Path, cenc: tuple[bytes, bytes] | None,
 def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None,
                         owner: str, path: str, key_id: str | None, keys) -> tuple[dict[str, Any], str, str, int]:
   """Package, sign, hash, and write an indexed MP4 in one pass without duplicating the payload in memory."""
+  destination = Path(destination)
+  temporary_path = None
   with open_packaged_mp4(source, cenc, owner, path, key_id, keys) as (reader, indexed, checksum, source_checksum, total_size):
-    with open(destination, "wb") as dest:
-      while chunk := reader.read(1 << 20):
-        dest.write(chunk)
-    return indexed, checksum, source_checksum, total_size
+    try:
+      with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, prefix=f".{destination.name}.",
+                                       suffix=".tmp", delete=False) as dest:
+        temporary_path = Path(dest.name)
+        while chunk := reader.read(1 << 20):
+          dest.write(chunk)
+        dest.flush()
+        os.fsync(dest.fileno())
+      os.replace(temporary_path, destination)
+      temporary_path = None
+      return indexed, checksum, source_checksum, total_size
+    finally:
+      if temporary_path is not None:
+        try:
+          temporary_path.unlink()
+        except FileNotFoundError:
+          pass

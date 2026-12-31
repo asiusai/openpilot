@@ -71,6 +71,7 @@ ORBITS_PATH = '/v1/gnss/ubx-mga-gps-eph'  # UBX-MGA-GPS-EPH messages, 76 bytes e
 ORBITS_INTERVAL = 3600.  # s, while there is no fix
 ORBITS_RETRY = (10., 600.)  # s, first and longest wait after a failure
 ORBITS_MAX_BYTES = 16384
+ORBITS_FETCH_DEADLINE = 30.  # s, total wall-clock budget including slow trickle responses
 
 
 class _GpioHandleRequest(ctypes.Structure):
@@ -236,8 +237,12 @@ def download_orbits() -> list[bytes]:
   with requests.get(api_origin() + ORBITS_PATH, timeout=(5, 20), allow_redirects=False, stream=True) as response:
     if response.status_code != 200:
       raise ValueError(f'Orbit service returned {response.status_code}')
+    deadline = time.monotonic() + ORBITS_FETCH_DEADLINE
     data = bytearray()
-    for chunk in response.iter_content(4096):
+    # Yield often enough to enforce the total deadline against trickle responses.
+    for chunk in response.iter_content(1):
+      if time.monotonic() >= deadline:
+        raise TimeoutError('Orbit response exceeded its total deadline')
       data.extend(chunk)
       if len(data) > ORBITS_MAX_BYTES:
         raise ValueError('Oversized orbit response')

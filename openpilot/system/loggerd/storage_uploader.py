@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-import io
 import json
 import hashlib
 import os
 from pathlib import Path
 import random
+import tempfile
 from urllib.parse import quote
 import threading
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 import requests
 
@@ -32,12 +32,12 @@ from openpilot.system.loggerd.storage_api import (
   b64url,
   can_wrap_for,
   encrypt_object,
-  encrypt_object_parts,
+  encrypt_object_stream,
   initial_state,
   recover_state,
   update_state,
 )
-from openpilot.system.loggerd.storage_media import InvalidRecordingError, _PartsReader, derive_cenc_key, open_packaged_mp4
+from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, open_packaged_mp4
 from openpilot.system.loggerd.storage_upload_queue import (
   AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, REQUEST_STAMP_PATH, ROUTE_FILES, ROUTE_SEGMENT_RE, attribute_set,
   clear_failure, publish_error, record_failure, upload_failure,
@@ -393,26 +393,25 @@ class StorageUploader(Uploader):
       cloudlog.event("storage_upload_cenc" if active else "storage_upload_plain", key=key, path=path, fragments=len(media["fragments"]))
       return response
 
-    stream, _ = get_upload_stream(fn, key.endswith(".zst") and not fn.endswith(".zst"))
+    stream, plaintext_length = get_upload_stream(fn, key.endswith(".zst") and not fn.endswith(".zst"))
     try:
-      plaintext = stream.read()
+      if active:
+        with tempfile.SpooledTemporaryFile(max_size=1 << 20, mode="w+b") as source_stream:
+          source_checksum, checksum, total_size = encrypt_object_stream(
+            self.owner, path, cast(BinaryIO, stream), plaintext_length, state, cast(BinaryIO, source_stream),
+          )
+          source_stream.seek(0)
+          response = self.client.upload(path, cast(BinaryIO, source_stream), total_size, checksum, plaintext_length=plaintext_length,
+                                        source_checksum=source_checksum, encryption=True)
+      else:
+        source_checksum = b64url(hashlib.file_digest(stream, "sha256").digest())
+        stream.seek(0)
+        response = self.client.upload(path, cast(BinaryIO, stream), plaintext_length, source_checksum, plaintext_length=plaintext_length,
+                                      source_checksum=source_checksum, encryption=False)
     finally:
       stream.close()
-    source_checksum = b64url(hashlib.sha256(plaintext).digest())
-    if active:
-      prefix, ciphertext = encrypt_object_parts(self.owner, path, plaintext, state)
-      total_size = len(prefix) + len(ciphertext)
-      digest = hashlib.sha256(prefix)
-      digest.update(ciphertext)
-      checksum = b64url(digest.digest())
-      source_stream: Any = _PartsReader([prefix, ciphertext], total_size)
-    else:
-      total_size = len(plaintext)
-      checksum = source_checksum
-      source_stream = io.BytesIO(plaintext)
-    response = self.client.upload(path, source_stream, total_size, checksum, plaintext_length=len(plaintext),
-                                  source_checksum=source_checksum, encryption=active is not None)
-    cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=path, size=total_size)
+    cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=path,
+                   size=total_size if active else plaintext_length)
     return response
 
 

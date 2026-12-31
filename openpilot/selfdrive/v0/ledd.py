@@ -16,6 +16,7 @@ RUNTIME_HZ = 20.
 STARTED_AT = time.monotonic()
 LED_FULL_SCALE_MA = 18.52
 AGENT_RECONNECT_SECONDS = 2.
+AGENT_MAX_LINE_BYTES = 16 * 1024
 ORANGE_RGB = (255, 32, 0)
 CYAN_RGB = (0, 180, 180)  # Calibration: distinct from the orange attention warning.
 BOOT_BRIGHTNESS = 5  # Default before camera exposure is available.
@@ -400,7 +401,7 @@ class AgentLeds:
     if self.sock is None:
       return
     try:
-      self.sock.setblocking(True)
+      self.sock.settimeout(1.0)
       self.sock.sendall(json.dumps(message, separators=(",", ":")).encode() + b"\n")
       self.sock.setblocking(False)
     except OSError:
@@ -418,17 +419,24 @@ class AgentLeds:
           self.close()
           break
         self.buffer += chunk
+        while b"\n" in self.buffer:
+          line, self.buffer = self.buffer.split(b"\n", 1)
+          if len(line) > AGENT_MAX_LINE_BYTES:
+            self.close()
+            return pressed
+          try:
+            message = json.loads(line)
+          except ValueError:
+            continue
+          if isinstance(message, dict):
+            pressed |= message.get("type") == "button" and message.get("action") == "press"
+        if len(self.buffer) > AGENT_MAX_LINE_BYTES:
+          self.close()
+          return pressed
     except BlockingIOError:
       pass
     except OSError:
       self.close()
-    while b"\n" in self.buffer:
-      line, self.buffer = self.buffer.split(b"\n", 1)
-      try:
-        message = json.loads(line)
-      except ValueError:
-        continue
-      pressed |= message.get("type") == "button" and message.get("action") == "press"
     return pressed
 
   def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
