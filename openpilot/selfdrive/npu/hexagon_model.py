@@ -117,13 +117,16 @@ class CameraSampler:
     for row, size, out in ((m[0], width, xs), (m[1], height, ys)):
       np.add.outer(np.multiply(y, row[1]), np.multiply(x, row[0]), out=out)
       out += row[2]
-      out /= scale
+      if np.any(scale == 0):
+        np.divide(out, scale, out=out, where=scale != 0)
+      else:
+        out /= scale
       np.rint(out, out=out)
       np.clip(out, np.float32(0), np.float32(size - 1), out=out)
     return xs, ys
 
   def calibrate(self, transform):
-    m = transform.astype(np.float32)
+    m = transform.astype(np.float32, copy=False)
     for plane, (dx, dy) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
       x, y = self.source(m, self.columns * 2 + dx, self.rows * 2 + dy, self.width, self.height)
       y *= self.stride
@@ -174,6 +177,8 @@ class HexagonModelState:
     self.output_slices = self.model.output_slices
     self.samplers = [CameraSampler(cam_w, cam_h) for _ in self.vision_input_names]
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
+    self.desire = np.empty(ModelConstants.DESIRE_LEN, dtype=np.float32)
+    self.desire_mask = np.empty(ModelConstants.DESIRE_LEN, dtype=np.bool_)
     self.parser = Parser()
 
     self._prep_go = threading.Event()
@@ -208,9 +213,12 @@ class HexagonModelState:
       sampler.run(bufs[name], transforms[name], pixels)
 
     inputs['desire_pulse'][0] = 0
-    desire = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0).astype(np.float32)
+    np.subtract(inputs['desire_pulse'], self.prev_desire, out=self.desire)
+    np.greater(self.desire, .99, out=self.desire_mask)
+    self.desire.fill(0)
+    np.copyto(self.desire, inputs['desire_pulse'], where=self.desire_mask)
     self.prev_desire[:] = inputs['desire_pulse']
-    self.controls[:8] = desire
+    self.controls[:8] = self.desire
     self.controls[8:10] = inputs['traffic_convention']
     self.controls[10:12] = inputs['action_t']
 
@@ -283,7 +291,7 @@ class HexagonMonitoringState:
       image = data[:self.height * self.stride].reshape(self.height, self.stride)[self.lines, :self.width]
       np.copyto(self.pixels[:len(image), :self.width], image)
     self.calib[:] = calib
-    output = self.model.run().copy()
+    output = self.model.run()
     if not np.all(np.isfinite(output)):
       raise RuntimeError('model output not finite')
     return output, time.perf_counter() - start

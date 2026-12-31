@@ -467,10 +467,6 @@ function op_stop() {
   fi
 }
 
-function op_restart() {
-  op_start "$@"
-}
-
 function op_default() {
   echo "An openpilot helper"
   echo ""
@@ -561,7 +557,7 @@ function _op() {
     switch )        shift 1; op_switch "$@" ;;
     start )         shift 1; op_start "$@" ;;
     stop )          shift 1; op_stop "$@" ;;
-    restart )       shift 1; op_restart "$@" ;;
+    restart )       shift 1; op_start "$@" ;;
     post-commit )   shift 1; op_install_post_commit "$@" ;;
     adb )           shift 1; op_adb "$@" ;;
     ssh )           shift 1; op_ssh "$@" ;;
