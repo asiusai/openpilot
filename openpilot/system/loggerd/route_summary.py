@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import capnp
+import fastcapnp as capnp
 import zstandard as zstd
 
 from openpilot.cereal import log as capnp_log

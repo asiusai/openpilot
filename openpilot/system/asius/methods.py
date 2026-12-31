@@ -10,8 +10,8 @@ import subprocess
 import time
 from typing import Any, cast
 
-import capnp
-from capnp import KjException
+import fastcapnp as capnp
+from fastcapnp import KjException
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, opendbc_import_path
