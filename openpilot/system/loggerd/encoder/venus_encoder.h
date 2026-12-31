@@ -28,6 +28,9 @@ private:
   };
 
   struct InputSlot {
+    InputSlot() { staging.fd = -1; }
+    bool has_staging() const { return staging.addr != nullptr && staging.fd >= 0; }
+
     bool in_use = false;
     int bound_fd = -1;
     uint64_t last_released = 0;

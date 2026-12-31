@@ -112,6 +112,53 @@ class TestWebrtcV0(OpenpilotTestCase):
     finally:
       track.stop()
 
+  def test_livestream_camera_switch_and_stop_close_sockets_and_join_reader(self, mocker):
+    class FakeSocket:
+      def __init__(self):
+        self.closed = threading.Event()
+
+      def receive(self):
+        self.closed.wait(0.01)
+        return None
+
+      def close(self):
+        self.closed.set()
+
+    sockets: list[FakeSocket] = []
+    first_socket_created = threading.Event()
+    second_socket_created = threading.Event()
+
+    def make_socket(*_args, **_kwargs):
+      if sockets:
+        assert sockets[0].closed.is_set()
+      sock = FakeSocket()
+      sockets.append(sock)
+      if len(sockets) == 1:
+        first_socket_created.set()
+      else:
+        second_socket_created.set()
+      return sock
+
+    mocker.patch("openpilot.system.asius.webrtcd.messaging.sub_sock", side_effect=make_socket)
+    track = LiveStreamVideoStreamTrack("road")
+    reader = threading.Thread(target=track._read_frames, args=(self.loop,), daemon=True)
+    track._reader = reader
+    reader.start()
+
+    try:
+      assert first_socket_created.wait(1)
+      track.switch_camera("wideRoad")
+      assert second_socket_created.wait(1)
+      assert sockets[0].closed.is_set()
+      assert track._sock is sockets[1]
+
+      active_socket = sockets[1]
+      track.stop()
+      assert active_socket.closed.is_set()
+      assert not reader.is_alive()
+    finally:
+      track.stop()
+
   def test_in_car_extract_service_matches_to_dict(self):
     samples = [
       ("narrowRoadCameraState", lambda m: setattr(m, "sensor", "os04c10")),

@@ -36,6 +36,14 @@ READ_TIMEOUT_MS = 100  # the reader thread checks for stop, disable, and camera 
 KEYFRAME_REQUEST_PERIOD = 0.25  # s
 
 
+def _close_subscription_socket(sock: messaging.SubSocket | None) -> None:
+  if sock is not None:
+    # Native msgq SubSockets close on destruction. Some test or alternate sockets expose close().
+    close = getattr(sock, "close", None)
+    if close is not None:
+      close()
+
+
 @dataclass
 class StreamRequestBody(UpstreamStreamRequestBody):
   in_car: bool = False
@@ -76,6 +84,7 @@ class LiveStreamVideoStreamTrack(UpstreamLiveStreamVideoStreamTrack):
   def __init__(self, camera_type: str, video_enabled: bool = True):
     TiciVideoStreamTrack.__init__(self, camera_type, DT_MDL)  # the stock __init__ makes a socket on this thread
     self._sock = None
+    self._sock_lock = threading.Lock()
     self._pts = 0
     self._t0_ns = time.monotonic_ns()
     self.timing_sei_enabled = False
@@ -95,10 +104,16 @@ class LiveStreamVideoStreamTrack(UpstreamLiveStreamVideoStreamTrack):
     self._frame_ready: asyncio.Event | None = None
 
   def stop(self) -> None:
-    super().stop()
     self._generation += 1
     self._stopped.set()
     self._enabled.set()  # wake a disabled reader so that it exits
+    with self._sock_lock:
+      sock, self._sock = self._sock, None
+    _close_subscription_socket(sock)
+    super().stop()
+    reader = self._reader
+    if reader is not None and reader is not threading.current_thread():
+      reader.join(timeout=1.0)
 
   def switch_camera(self, camera_type: str) -> None:
     self._camera = camera_type
@@ -137,7 +152,22 @@ class LiveStreamVideoStreamTrack(UpstreamLiveStreamVideoStreamTrack):
       generation, want = self._generation, self._camera
       try:
         if want != camera:
-          sock, camera = messaging.sub_sock(self.camera_to_sock_mapping[want], conflate=True, timeout=READ_TIMEOUT_MS), want
+          old_sock, sock = sock, None
+          with self._sock_lock:
+            if self._sock is old_sock:
+              self._sock = None
+          _close_subscription_socket(old_sock)
+          old_sock = None
+          camera = None
+          new_sock = messaging.sub_sock(self.camera_to_sock_mapping[want], conflate=True, timeout=READ_TIMEOUT_MS)
+          with self._sock_lock:
+            stopped = self._stopped.is_set()
+            if not stopped:
+              self._sock = new_sock
+          if stopped:
+            _close_subscription_socket(new_sock)
+            return
+          sock, camera = new_sock, want
         assert sock is not None
         dat = sock.receive()
         if dat is None:

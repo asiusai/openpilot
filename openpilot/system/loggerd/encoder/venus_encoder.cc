@@ -446,10 +446,10 @@ bool VenusEncoder::acquire_input_slot(int preferred_fd, bool prefer_staging,
       if (slot.in_use) continue;
       if (preferred_fd >= 0 && slot.bound_fd == preferred_fd)
         return static_cast<int>(i);
-      if (prefer_staging && slot.staging.fd >= 0) {
+      if (prefer_staging && slot.has_staging()) {
         if (slot.bound_fd == slot.staging.fd) return static_cast<int>(i);
         if (free_unmatched < 0) free_unmatched = static_cast<int>(i);
-      } else if (!prefer_staging && slot.bound_fd < 0 && slot.staging.fd < 0) {
+      } else if (!prefer_staging && slot.bound_fd < 0 && !slot.has_staging()) {
         if (free_unmatched < 0) free_unmatched = static_cast<int>(i);
       } else if (prefer_staging && slot.bound_fd < 0 && free_unmatched < 0) {
         free_unmatched = static_cast<int>(i);
@@ -544,9 +544,10 @@ int VenusEncoder::encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) {
     input_len = buf->len;
   } else {
     VisionBuf &staging = input_slots[index].staging;
-    if (staging.fd < 0) {
+    if (!input_slots[index].has_staging()) {
       staging.allocate(input_size);
-      if (staging.fd < 0) {
+      if (staging.addr == nullptr || staging.fd < 0) {
+        staging.fd = -1;
         LOGE("failed to allocate Venus DMA staging buffer %u", index);
         release_input_slot(index);
         return -1;
