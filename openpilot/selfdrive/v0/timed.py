@@ -2,6 +2,7 @@
 """timed on Asius v0: publishes clocks and syncs GPS time through vamos-clock."""
 import datetime
 import json
+import math
 import subprocess
 import time
 from pathlib import Path
@@ -15,6 +16,24 @@ from openpilot.common.time_helpers import MAX_DATE, min_date, system_time_valid
 
 SYNCED_PATH = Path("/run/vamos-time-synced")
 CLOCK_STATE_PATH = Path("/run/vamos-clock.json")
+
+
+def valid_gps_time(sm, service: str) -> datetime.datetime | None:
+  if not sm.updated[service] or (time.monotonic() - sm.logMonoTime[service] / 1e9) > 2.0:
+    return None
+  gps = sm[service]
+  if not gps.hasFix:
+    return None
+  try:
+    timestamp = float(gps.unixTimestampMillis)
+    if not math.isfinite(timestamp) or timestamp <= 0:
+      return None
+    gps_time = datetime.datetime.fromtimestamp(timestamp / 1000., datetime.UTC).replace(tzinfo=None)
+  except (OverflowError, ValueError, OSError):
+    return None
+  if gps_time < min_date() or gps_time > MAX_DATE:
+    return None
+  return gps_time
 
 
 def set_time(new_time: datetime.datetime, sample_mono: float) -> None:
@@ -41,13 +60,8 @@ def main() -> NoReturn:
     msg.clocks.wallTimeNanos = time.time_ns()
     pm.send('clocks', msg)
 
-    gps = sm[gps_location_service]
-    gps_time = datetime.datetime.fromtimestamp(gps.unixTimestampMillis / 1000., datetime.UTC).replace(tzinfo=None)
-    if not sm.updated[gps_location_service] or (time.monotonic() - sm.logMonoTime[gps_location_service] / 1e9) > 2.0:
-      continue
-    if not gps.hasFix:
-      continue
-    if gps_time < min_date() or gps_time > MAX_DATE:
+    gps_time = valid_gps_time(sm, gps_location_service)
+    if gps_time is None:
       continue
 
     now = time.monotonic()

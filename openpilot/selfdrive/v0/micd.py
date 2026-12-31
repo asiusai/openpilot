@@ -13,6 +13,7 @@ RATE = 10
 SAMPLE_RATE = 48000
 FFT_SAMPLES = 4800
 SAMPLE_BUFFER = 2400
+RING_SAMPLES = FFT_SAMPLES * 4
 REFERENCE_SPL = 2e-5
 _HANNING = np.hanning(FFT_SAMPLES)
 
@@ -52,17 +53,72 @@ def weighted_spl(measurements: np.ndarray) -> tuple[float, float]:
   return pressure, float(level)
 
 
+class AudioRingBuffer:
+  def __init__(self, capacity: int = RING_SAMPLES):
+    if capacity <= 0:
+      raise ValueError("Audio ring capacity must be positive")
+    self.samples = np.empty(capacity, dtype=np.float64)
+    self.read_index = 0
+    self.write_index = 0
+    self.count = 0
+    self.lock = threading.Lock()
+
+  def write(self, samples: np.ndarray) -> None:
+    samples = np.asarray(samples).reshape(-1)
+    capacity = self.samples.size
+    if samples.size == 0:
+      return
+    with self.lock:
+      if samples.size >= capacity:
+        samples = samples[-capacity:]
+        self.read_index = self.write_index
+        self.count = 0
+      overflow = max(0, self.count + samples.size - capacity)
+      self.read_index = (self.read_index + overflow) % capacity
+      self.count -= overflow
+      first = min(samples.size, capacity - self.write_index)
+      np.copyto(self.samples[self.write_index:self.write_index + first], samples[:first], casting="unsafe")
+      remaining = samples.size - first
+      if remaining:
+        np.copyto(self.samples[:remaining], samples[first:], casting="unsafe")
+      self.write_index = (self.write_index + samples.size) % capacity
+      self.count += samples.size
+
+  def read_window(self, output: np.ndarray) -> bool:
+    if output.size > self.samples.size:
+      raise ValueError("Audio window is larger than the ring")
+    with self.lock:
+      if self.count < output.size:
+        return False
+      first = min(output.size, self.samples.size - self.read_index)
+      np.copyto(output[:first], self.samples[self.read_index:self.read_index + first])
+      remaining = output.size - first
+      if remaining:
+        np.copyto(output[first:], self.samples[:remaining])
+      self.read_index = (self.read_index + output.size) % self.samples.size
+      self.count -= output.size
+      return True
+
+
 class Mic:
   def __init__(self):
     self.rk = Ratekeeper(RATE)
     self.pm = messaging.PubMaster(["soundPressure", "rawAudioData"])
-    self.measurements = np.empty(0)
+    self.audio = AudioRingBuffer()
+    self.fft_window = np.empty(FFT_SAMPLES, dtype=np.float64)
     self.sound_pressure = 0.0
     self.sound_pressure_weighted = 0.0
     self.sound_pressure_level_weighted = 0.0
     self.lock = threading.Lock()
 
   def update(self):
+    if self.audio.read_window(self.fft_window):
+      sound_pressure, _ = calculate_spl(self.fft_window)
+      weighted, weighted_db = weighted_spl(self.fft_window)
+      with self.lock:
+        self.sound_pressure = sound_pressure
+        self.sound_pressure_weighted = weighted
+        self.sound_pressure_level_weighted = weighted_db
     with self.lock:
       sound_pressure = self.sound_pressure
       weighted = self.sound_pressure_weighted
@@ -79,13 +135,7 @@ class Mic:
     msg.rawAudioData.data = (indata[:, 0] * 32767).astype(np.int16).tobytes()
     msg.rawAudioData.sampleRate = SAMPLE_RATE
     self.pm.send("rawAudioData", msg)
-    with self.lock:
-      self.measurements = np.concatenate((self.measurements, indata[:, 0]))
-      while self.measurements.size >= FFT_SAMPLES:
-        measurements = self.measurements[:FFT_SAMPLES]
-        self.sound_pressure, _ = calculate_spl(measurements)
-        self.sound_pressure_weighted, self.sound_pressure_level_weighted = weighted_spl(measurements)
-        self.measurements = self.measurements[FFT_SAMPLES:]
+    self.audio.write(indata[:, 0])
 
   @retry(attempts=10, delay=3)
   def get_stream(self, sd):

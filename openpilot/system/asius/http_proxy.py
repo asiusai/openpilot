@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -193,11 +194,14 @@ class ProxyRequests:
   ) -> tuple[int, bytes]:
     if method not in ALLOWED_METHODS:
       raise ValueError(f"Unsupported HTTP method: {method}")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout):
+      raise ValueError("Invalid proxy timeout")
     if not isinstance(url, str) or not url.startswith("https://") or len(url) > 4096:
       raise ValueError("Proxy URL must be https:// and at most 4096 characters")
     encoded_headers = json.dumps(headers) if headers else None
     encoded_body = base64.b64encode(body).decode("ascii") if body is not None else None
     request_id = secrets.token_hex(16)
+    expires = time.monotonic() + timeout
     with self.database() as db:
       if db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] >= MAX_PENDING:
         raise ValueError("Too many proxy requests. Try again.")
@@ -206,14 +210,20 @@ class ProxyRequests:
         (
           request_id, method, url, encoded_headers, encoded_body, int(sign_api),
           json.dumps(destination) if destination is not None else None,
-          time.monotonic() + timeout, b"",
+          expires, b"",
         ),
       )
     try:
       while True:
+        if time.monotonic() >= expires:
+          with self.database() as db:
+            db.execute("DELETE FROM requests WHERE id = ?", (request_id,))
+          raise TimeoutError("Proxy request timed out")
         with self.database() as db:
           row = db.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
         if row is None:
+          if time.monotonic() >= expires:
+            raise TimeoutError("Proxy request timed out")
           raise ValueError("Cannot reach server. Connect an app with internet access.")
         if not self.current(row):
           raise ValueError("Navigation destination changed")

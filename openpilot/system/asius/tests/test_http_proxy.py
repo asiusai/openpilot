@@ -148,6 +148,12 @@ class TestHttpProxy(unittest.TestCase):
       thread.join(timeout=5)
     assert result["response"] == (200, b'{"ok":true}')
 
+  def test_unclaimed_request_expires_with_timeout_error(self):
+    with self.assertRaisesRegex(TimeoutError, "timed out"):
+      self.proxy.request("https://api.asius.ai/v1/nav/search", timeout=0)
+    with self.proxy.database() as db:
+      assert db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
   def test_request_path_allows_long_place_ids(self):
     # Mapbox address suggestion IDs are longer than 512 characters
     assert REQUEST_PATH.fullmatch("/places/" + "dXJuOm1ieGFkcjo".ljust(2048, "A"))

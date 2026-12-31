@@ -7,6 +7,7 @@ import json
 import math
 import os
 import secrets
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,6 +21,7 @@ RECENT_DESTINATIONS = "NavRecentDestinations"
 MAX_RECENT_DESTINATIONS = 20
 PREVIEW_SECONDS = 300
 MAX_PREVIEWS = 4
+_ROUTE_LOCK = threading.RLock()
 
 
 def _destination(latitude, longitude, name, address):
@@ -134,6 +136,14 @@ def write_bytes(path, data):
     f.write(data)
 
 
+@contextmanager
+def route_lock(root: Path):
+  root.mkdir(parents=True, exist_ok=True)
+  with _ROUTE_LOCK, (root / ".route.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    yield
+
+
 class RouteStore:
   def __init__(self, params=None):
     self.params = params if params is not None else Params()
@@ -169,38 +179,40 @@ class RouteStore:
 
   def publish(self, destination, *, route=None, status="ready", origin=None, last_known=False, error=None):
     # A slow HTTP reply must never replace a newer destination or cancellation.
-    if self.params.get("NavDestination") != destination:
-      return False
-    state = {"destination": destination, "status": status, "origin": origin, "lastKnown": last_known, "publishedAt": time.monotonic()}
-    if error:
-      state["error"] = error
-    old = self.read()
-    if route is None and {k: v for k, v in old.items() if k != "publishedAt"} == {k: v for k, v in state.items() if k != "publishedAt"}:
+    with route_lock(self.root):
+      if self.params.get("NavDestination") != destination:
+        return False
+      state = {"destination": destination, "status": status, "origin": origin, "lastKnown": last_known, "publishedAt": time.monotonic()}
+      if error:
+        state["error"] = error
+      old = self.read()
+      if route is None and {k: v for k, v in old.items() if k != "publishedAt"} == {k: v for k, v in state.items() if k != "publishedAt"}:
+        return True
+      if route is not None:
+        data = json.dumps(route, separators=(",", ":"), allow_nan=False).encode()
+        if len(data) > MAX_ROUTE_BYTES:
+          raise ValueError("Route is too large")
+        packed = gzip.compress(data, mtime=0)
+        if len(packed) > MAX_ROUTE_BYTES:
+          raise ValueError("Route is too large")
+        revision = hashlib.sha256(packed).hexdigest()
+        write_bytes(self.root / f"{revision}.gz", packed)
+        state.update(revision=revision, bytes=len(packed))
+      write_bytes(self.root / "state.json", json.dumps(state, separators=(",", ":")).encode())
+      # Readers request a revision on every chunk and retry after a route change.
+      for path in self.root.glob("*.gz"):
+        if path.stem != state.get("revision"):
+          path.unlink(missing_ok=True)
       return True
-    if route is not None:
-      data = json.dumps(route, separators=(",", ":"), allow_nan=False).encode()
-      if len(data) > MAX_ROUTE_BYTES:
-        raise ValueError("Route is too large")
-      packed = gzip.compress(data, mtime=0)
-      if len(packed) > MAX_ROUTE_BYTES:
-        raise ValueError("Route is too large")
-      revision = hashlib.sha256(packed).hexdigest()
-      write_bytes(self.root / f"{revision}.gz", packed)
-      state.update(revision=revision, bytes=len(packed))
-    write_bytes(self.root / "state.json", json.dumps(state, separators=(",", ":")).encode())
-    # Readers request a revision on every chunk and retry after a route change.
-    for path in self.root.glob("*.gz"):
-      if path.stem != state.get("revision"):
-        path.unlink(missing_ok=True)
-    return True
 
   def chunk(self, revision, offset=0):
     validate_chunk_request(revision, offset)
-    state = self.state()
-    if state.get("revision") != revision:
-      raise ValueError("Route changed")
-    data = (self.root / f"{revision}.gz").read_bytes()
-    return route_chunk(revision, offset, data)
+    with route_lock(self.root):
+      state = self.state()
+      if state.get("revision") != revision:
+        raise ValueError("Route changed")
+      data = (self.root / f"{revision}.gz").read_bytes()
+      return route_chunk(revision, offset, data)
 
   @staticmethod
   def _valid_position(position):

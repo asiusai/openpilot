@@ -22,6 +22,9 @@ STATE_INTERVAL_S = 0.2
 OFFROAD_STATE_INTERVAL_S = 1.0
 RECONNECT_S = 2.
 DEVICE_BUSY = -32001
+RPC_BUSY = -32002
+MAX_IN_FLIGHT_CALLS = 64
+_in_flight_calls = threading.BoundedSemaphore(MAX_IN_FLIGHT_CALLS)
 
 
 # Methods for apps with the read role (VamOS docs/vamosd.md, "Roles"): a car screen sees Live, recordings, and
@@ -129,9 +132,22 @@ class AgentConnection:
 
 def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor, get_busy=lambda: None) -> None:
   def run(message: dict) -> None:
-    result = dispatch_call(message, get_busy())
     try:
-      connection.send(result)
+      result = dispatch_call(message, get_busy())
+      try:
+        connection.send(result)
+      except OSError:
+        connection.close()
+    finally:
+      _in_flight_calls.release()
+
+  def send_busy(message: dict) -> None:
+    try:
+      connection.send({
+        "type": "result",
+        "id": message.get("id"),
+        "error": {"code": RPC_BUSY, "message": "Device is busy. Try again shortly."},
+      })
     except OSError:
       connection.close()
 
@@ -148,7 +164,18 @@ def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor, get_busy=
           continue
         message = json.loads(line)
         if message.get("type") == "call":
-          pool.submit(run, message)
+          if not _in_flight_calls.acquire(blocking=False):
+            send_busy(message)
+            continue
+          submitted = False
+          try:
+            pool.submit(run, message)
+            submitted = True
+          except RuntimeError:
+            send_busy(message)
+          finally:
+            if not submitted:
+              _in_flight_calls.release()
         elif message.get("type") == "error":
           cloudlog.error(f"appd: vamosd refused the connection: {message.get('error')}")
   except (OSError, ValueError):

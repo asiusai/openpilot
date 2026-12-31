@@ -4,6 +4,7 @@ import fcntl
 import glob
 import os
 import select
+import signal
 import threading
 import time
 
@@ -78,12 +79,12 @@ def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], stop: threading.Even
   services = [service for _, service, interrupt in sensors if interrupt]
   pm = messaging.PubMaster(services)
   fd = gpio_event_fd("sensord", 0)
-  for irq in get_irqs_for_action("sensord"):
-    sudo_write("2\n", f"/proc/irq/{irq}/smp_affinity_list")
-
-  poller = select.poll()
-  poller.register(fd, select.POLLIN | select.POLLPRI)
   try:
+    for irq in get_irqs_for_action("sensord"):
+      sudo_write("2\n", f"/proc/irq/{irq}/smp_affinity_list")
+
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLPRI)
     while not stop.is_set():
       events = poller.poll(100)
       if not events:
@@ -108,8 +109,6 @@ def interrupt_loop(sensors: list[tuple[Sensor, str, bool]], stop: threading.Even
             pm.send(service, msg)
         except Sensor.DataNotReady:
           pass
-        except Exception:
-          cloudlog.exception(f"Error processing {service}")
   finally:
     os.close(fd)
 
@@ -129,9 +128,18 @@ def polling_loop(sensor: Sensor, service: str, stop: threading.Event) -> None:
         msg = messaging.new_message(service, valid=True)
         setattr(msg, service, event)
         pm.send(service, msg)
-    except Exception:
-      cloudlog.exception(f"Error in {service} polling loop")
+    except Sensor.DataNotReady:
+      pass
     rk.keep_time()
+
+
+def _run_sensor_thread(target, args, stop: threading.Event, errors: list[BaseException]) -> None:
+  try:
+    target(*args)
+  except BaseException as error:
+    errors.append(error)
+    cloudlog.exception("sensord.thread_failed")
+    stop.set()
 
 
 def main() -> None:
@@ -148,22 +156,28 @@ def main() -> None:
       cloudlog.exception(f"Error initializing {sensor} sensor")
 
   stop = threading.Event()
-  threads = [threading.Thread(target=interrupt_loop, args=(sensors, stop), daemon=True)]
+  errors: list[BaseException] = []
+  threads = [threading.Thread(target=_run_sensor_thread, args=(interrupt_loop, (sensors, stop), stop, errors),
+                              daemon=True, name="sensord-interrupt")]
   for sensor, service, interrupt in sensors:
     try:
       sensor.init()
       if not interrupt:
-        threads.append(threading.Thread(target=polling_loop, args=(sensor, service, stop), daemon=True))
+        threads.append(threading.Thread(target=_run_sensor_thread,
+                                        args=(polling_loop, (sensor, service, stop), stop, errors),
+                                        daemon=True, name=f"sensord-{service}"))
     except Exception:
       cloudlog.exception(f"Error initializing {service} sensor")
 
+  old_sigint = signal.signal(signal.SIGINT, lambda _signum, _frame: stop.set())
+  old_sigterm = signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
   try:
     for thread in threads:
       thread.start()
     while any(thread.is_alive() for thread in threads):
       time.sleep(1)
   except KeyboardInterrupt:
-    pass
+    stop.set()
   finally:
     stop.set()
     for thread in threads:
@@ -174,6 +188,10 @@ def main() -> None:
         sensor.shutdown()
       except Exception:
         cloudlog.exception("Error shutting down sensor")
+    signal.signal(signal.SIGINT, old_sigint)
+    signal.signal(signal.SIGTERM, old_sigterm)
+  if errors:
+    raise RuntimeError("sensord sensor thread failed") from errors[0]
 
 
 if __name__ == "__main__":
