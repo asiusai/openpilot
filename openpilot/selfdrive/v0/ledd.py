@@ -29,6 +29,8 @@ SYSTEM_FAULT_EVENTS = {
   'paramsdTemporaryError', 'fanMalfunction', 'overheat', 'lowMemory', 'outOfSpace',
   'canError', 'canBusMissing', 'relayMalfunction',
 }
+SYSTEM_FAULT_EVENT_IDS = frozenset(getattr(log.OnroadEvent.EventName, name) for name in SYSTEM_FAULT_EVENTS)
+INITIALIZING_EVENT_ID = log.OnroadEvent.EventName.selfdriveInitializing
 # Steering indicator, like the mici torque bar: while engaged, the lit LEDs shrink toward the turn side as the
 # steering use grows, and the color moves from green to yellow to red. The steering limit alert is always red.
 STEER_FILTER_TAU = 0.1        # s, same as the mici torque bar
@@ -116,11 +118,41 @@ def manager_failed(sm) -> bool:
   return any(should_run and not running for name, (should_run, running) in manager_processes(sm).items() if name != "ledd")
 
 
+_panda_summary: dict = {"key": None, "count": 0, "any_unknown": False, "any_fault": False, "all_ignition_off": False}
+
+
+def _panda_flags(sm) -> tuple[int, bool, bool, bool]:
+  states = sm['pandaStates']
+  key = (id(states), sm.logMonoTime['pandaStates'])
+  if _panda_summary["key"] != key:
+    count = len(states)
+    any_unknown = False
+    any_fault = False
+    all_ignition_off = count > 0
+    for p in states:
+      is_unknown = p.pandaType == log.PandaState.PandaType.unknown
+      if is_unknown:
+        any_unknown = True
+        all_ignition_off = False
+      elif p.ignitionLine or p.ignitionCan:
+        all_ignition_off = False
+      if not any_fault and (p.faultStatus == log.PandaState.FaultStatus.faultPerm or p.heartbeatLost or any(panda_fault(f) for f in p.faults)):
+        any_fault = True
+    _panda_summary["key"] = key
+    _panda_summary["count"] = count
+    _panda_summary["any_unknown"] = any_unknown
+    _panda_summary["any_fault"] = any_fault
+    _panda_summary["all_ignition_off"] = all_ignition_off
+  return _panda_summary["count"], _panda_summary["any_unknown"], _panda_summary["any_fault"], _panda_summary["all_ignition_off"]
+
+
 def panda_disconnected(sm) -> bool:
   if sm.seen['managerState'] and not manager_processes(sm).get("pandad", (True, False))[0]:
     return False
-  return (not sm.seen['pandaStates'] or not sm.alive['pandaStates'] or len(sm['pandaStates']) == 0 or
-          any(p.pandaType == log.PandaState.PandaType.unknown for p in sm['pandaStates']))
+  if not sm.seen['pandaStates'] or not sm.alive['pandaStates']:
+    return True
+  count, any_unknown, _, _ = _panda_flags(sm)
+  return count == 0 or any_unknown
 
 
 def panda_fault(fault) -> bool:
@@ -129,8 +161,11 @@ def panda_fault(fault) -> bool:
 
 
 def panda_failed(sm) -> bool:
-  return panda_disconnected(sm) or any(p.faultStatus == log.PandaState.FaultStatus.faultPerm or any(panda_fault(f) for f in p.faults) or
-                                       p.heartbeatLost for p in sm['pandaStates'])
+  if panda_disconnected(sm):
+    return True
+  if not sm.seen['pandaStates'] or not sm.alive['pandaStates']:
+    return False
+  return _panda_flags(sm)[2]
 
 
 def awaiting_first_selfdrive_state(sm) -> bool:
@@ -139,9 +174,16 @@ def awaiting_first_selfdrive_state(sm) -> bool:
   return started_at > 0 and 0 <= time.monotonic() - started_at < STARTUP_GRACE and first_message_pending
 
 
+def _event_id(event) -> int | str:
+  name = event.name
+  return getattr(name, 'raw', name)
+
+
 def driving_initializing(sm) -> bool:
   started_at = getattr(sm['deviceState'], 'startedMonoTime', 0) / 1e9
-  initializing_event = fresh(sm, 'onroadEvents') and any(str(event.name) == 'selfdriveInitializing' for event in sm['onroadEvents'])
+  initializing_event = fresh(sm, 'onroadEvents') and any(
+    _event_id(event) == INITIALIZING_EVENT_ID or str(event.name) == 'selfdriveInitializing' for event in sm['onroadEvents']
+  )
   return started_at > 0 and 0 <= time.monotonic() - started_at < STARTUP_GRACE and (awaiting_first_selfdrive_state(sm) or initializing_event)
 
 
@@ -152,8 +194,11 @@ def persistent_error(sm) -> bool:
   if fresh(sm, 'deviceState'):
     if sm['deviceState'].thermalStatus >= log.DeviceState.ThermalStatus.overheated:
       return True
-    if sm['deviceState'].started and fresh(sm, 'onroadEvents') and any(str(event.name) in SYSTEM_FAULT_EVENTS for event in sm['onroadEvents']):
-      return True
+    if sm['deviceState'].started and fresh(sm, 'onroadEvents'):
+      for event in sm['onroadEvents']:
+        eid = _event_id(event)
+        if eid in SYSTEM_FAULT_EVENT_IDS or (isinstance(eid, str) and eid in SYSTEM_FAULT_EVENTS):
+          return True
   if time.monotonic() - STARTED_AT < STARTUP_GRACE:
     return False
   return manager_failed(sm) or panda_failed(sm)
@@ -208,8 +253,7 @@ class OffroadLedSleep:
 
   def update(self, sm, now: float, button_pressed: bool) -> bool:
     # Require fresh ignition data, including when openpilot cannot start.
-    ignition_off = (fresh(sm, 'pandaStates') and len(sm['pandaStates']) > 0 and
-                    all(p.pandaType != log.PandaState.PandaType.unknown and not p.ignitionLine and not p.ignitionCan for p in sm['pandaStates']))
+    ignition_off = fresh(sm, 'pandaStates') and _panda_flags(sm)[3]
     if not ignition_off:
       self.offroad_since = None
     elif self.offroad_since is None or button_pressed:

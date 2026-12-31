@@ -32,11 +32,12 @@ from openpilot.system.loggerd.storage_api import (
   b64url,
   can_wrap_for,
   encrypt_object,
+  encrypt_object_parts,
   initial_state,
   recover_state,
   update_state,
 )
-from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, open_packaged_mp4
+from openpilot.system.loggerd.storage_media import InvalidRecordingError, _PartsReader, derive_cenc_key, open_packaged_mp4
 from openpilot.system.loggerd.storage_upload_queue import (
   AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, REQUEST_STAMP_PATH, ROUTE_FILES, ROUTE_SEGMENT_RE, attribute_set,
   clear_failure, publish_error, record_failure, upload_failure,
@@ -251,6 +252,10 @@ class StorageUploader(Uploader):
         if not failure.get("permanent"):
           deferred = True
         continue
+      # Non-auto files are only yielded by list_upload_files when REQUEST_ATTR_NAME is set.
+      if item[0] not in AUTO_UPLOAD_FILES:
+        self._empty_queue_cache = None
+        return item
       try:
         if attribute_set(item[2], REQUEST_ATTR_NAME):
           self._empty_queue_cache = None
@@ -388,11 +393,20 @@ class StorageUploader(Uploader):
     finally:
       stream.close()
     source_checksum = b64url(hashlib.sha256(plaintext).digest())
-    data = encrypt_object(self.owner, path, plaintext, state) if active else plaintext
-    checksum = source_checksum if data is plaintext else b64url(hashlib.sha256(data).digest())
-    response = self.client.upload(path, io.BytesIO(data), len(data), checksum, plaintext_length=len(plaintext),
+    if active:
+      prefix, ciphertext = encrypt_object_parts(self.owner, path, plaintext, state)
+      total_size = len(prefix) + len(ciphertext)
+      digest = hashlib.sha256(prefix)
+      digest.update(ciphertext)
+      checksum = b64url(digest.digest())
+      source_stream: Any = _PartsReader([prefix, ciphertext], total_size)
+    else:
+      total_size = len(plaintext)
+      checksum = source_checksum
+      source_stream = io.BytesIO(plaintext)
+    response = self.client.upload(path, source_stream, total_size, checksum, plaintext_length=len(plaintext),
                                   source_checksum=source_checksum, encryption=active is not None)
-    cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=path, size=len(data))
+    cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=path, size=total_size)
     return response
 
 

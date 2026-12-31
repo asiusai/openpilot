@@ -361,10 +361,12 @@ def encrypt_sample(data: bytearray, mv: memoryview, offset: int, size: int, trac
 
 
 def fragment_auxiliary_info(
-  data: bytearray, moof: Box, tracks: dict[int, Track], aes: algorithms.AES, mv: memoryview | None = None
-) -> dict[int, AuxiliaryInfo]:
+  data: bytearray, moof: Box, tracks: dict[int, Track], aes: algorithms.AES, mv: memoryview | None = None,
+  primary_track: Track | None = None,
+) -> tuple[dict[int, AuxiliaryInfo], tuple[float, float] | None]:
   view = mv if mv is not None else memoryview(data)
   result: dict[int, AuxiliaryInfo] = {}
+  primary_timing: tuple[float, float] | None = None
   for traf in (box for box in read_boxes(data, moof.payload_start, moof.end) if box.type == b"traf"):
     tfhd = child(data, traf, b"tfhd")
     track_id, base_data_offset, default_sample_duration, default_sample_size = parse_tfhd(data, tfhd, moof.start)
@@ -374,11 +376,18 @@ def fragment_auxiliary_info(
     runs: list[Run] = []
     previous_end = None
     total_samples = 0
+    duration = 0
     for trun in (box for box in read_boxes(data, traf.payload_start, traf.end) if box.type == b"trun"):
       run = parse_trun(data, trun, default_sample_duration, default_sample_size, previous_end, base_data_offset)
       runs.append(run)
       total_samples += len(run.sample_sizes)
+      if primary_track is not None and track_id == primary_track.track_id:
+        duration += sum(run.sample_durations)
       previous_end = run.data_offset + sum(run.sample_sizes)
+    if primary_track is not None and track_id == primary_track.track_id and primary_timing is None:
+      tfdt = child(data, traf, b"tfdt")
+      decode_time = struct.unpack_from(">Q" if data[tfdt.payload_start] == 1 else ">I", data, tfdt.payload_start + 4)[0]
+      primary_timing = (decode_time / primary_track.timescale, duration / primary_track.timescale)
 
     ivs = os.urandom(16 * total_samples)
     iv_pos = 0
@@ -394,7 +403,7 @@ def fragment_auxiliary_info(
         entries.append(entry)
         sample_offset += sample_size
     result[traf.start] = AuxiliaryInfo(tuple(entries), track.nal_length_size is not None)
-  return result
+  return result, primary_timing
 
 
 def patch_trun_data_offset(data: bytes | bytearray, box: Box, delta: int) -> bytes:
@@ -508,15 +517,24 @@ def _build_mp4_parts(
     for trak in (box for box in read_boxes(clear, moov.payload_start, moov.end) if box.type == b"trak")
     if (track := parse_track(clear, trak)) is not None
   }
-  if not tracks or not any(track.sample_type in VIDEO_SAMPLE_TYPES for track in tracks.values()):
+  primary = next((track for track in tracks.values() if track.sample_type in VIDEO_SAMPLE_TYPES), None)
+  if primary is None:
     raise InvalidRecordingError("MP4 has no supported video track")
 
   aes = algorithms.AES(cenc[0]) if cenc is not None else None
-  auxiliary = {
-    box.start: fragment_auxiliary_info(clear, box, tracks, aes, clear_mv)
-    for box in top_level
-    if box.type == b"moof" and aes is not None
-  }
+  auxiliary: dict[int, dict[int, AuxiliaryInfo]] = {}
+  timings: list[tuple[float, float]] = []
+  for box in top_level:
+    if box.type != b"moof":
+      continue
+    if aes is not None:
+      aux, timing = fragment_auxiliary_info(clear, box, tracks, aes, clear_mv, primary)
+      if timing is None:
+        raise InvalidRecordingError("media fragment is missing the primary video track")
+      auxiliary[box.start] = aux
+      timings.append(timing)
+    else:
+      timings.append(fragment_timing(clear, box, primary))
   # Keep zero-copy memoryview slices into `clear` for mdat payloads so packaging a 75 MB
   # segment never allocates a second 75 MB bytearray in RAM.
   fragment_parts: list[list[bytes | memoryview]] = [[]]
@@ -554,8 +572,6 @@ def _build_mp4_parts(
     })
     offset += length
 
-  primary = next(track for track in tracks.values() if track.sample_type in VIDEO_SAMPLE_TYPES)
-  timings = [fragment_timing(clear, box, primary) for box in top_level if box.type == b"moof"]
   for fragment, (start_time, duration) in zip(fragments[1:], timings, strict=True):
     fragment["timeMs"] = round(start_time * 1000)
     fragment["durationMs"] = max(1, round(duration * 1000))

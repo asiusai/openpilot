@@ -3,36 +3,36 @@
   "minimum_updater_version": 3,
   "partitions": [
     {
-      "compressed_sha256": "23ce0b7f0d7ce2b46f83373fccd5734119daf2738c74525b710659222c70fa70",
-      "compressed_size": 14704260,
+      "compressed_sha256": "6a8d7b6133ef9f7267dab1bd583e6992620b4f7ffc37e45f325a39b13dd80fbb",
+      "compressed_size": 14704252,
       "compression": "xz",
       "name": "esp",
-      "sha256": "c6aaf4bbd124851667cc0d0c0517ce28c855f07e0996cf2a57026efaceab5309",
+      "sha256": "27aa4474cdacfc5533c023d1fa3e83bd2f9ef99611b7f2e675434e7902522132",
       "size": 268435456,
-      "url": "https://dist.asius.ai/vamos/objects/esp-c6aaf4bbd124851667cc0d0c0517ce28c855f07e0996cf2a57026efaceab5309.img.xz"
+      "url": "https://dist.asius.ai/vamos/objects/esp-27aa4474cdacfc5533c023d1fa3e83bd2f9ef99611b7f2e675434e7902522132.img.xz"
     },
     {
-      "compressed_sha256": "d7818c7195607b0e7205408a6fe44a78a3cbd3609db7e80ba855cc83ed37e699",
+      "compressed_sha256": "7c9747e2209cf69f5f36912d415407fbaa47867732881b3c775a44fade93dd9d",
       "compressed_size": 373403648,
       "compression": "none",
       "deltas": [
         {
-          "compressed_sha256": "eef73a10fe1f0534e9c9f3606c3005ade5d389afccfc2326028d68627ab56205",
-          "compressed_size": 574928,
+          "compressed_sha256": "f1800421c75e38f984c21353c270d16230156ab02f6bef8c084c5442f2800aca",
+          "compressed_size": 446012,
           "compression": "xz",
-          "from_sha256": "4187a10e077add49a0f1ccdd1a1022361ffbc7a977e4b7bb0a8d1e1fad2d6993",
-          "from_size": 374263808,
-          "sha256": "1eb3601940b8dfcfd57b4755c17d8e8b944de21858dbf7015ce006e973ab2e4d",
-          "size": 1958598,
-          "url": "https://dist.asius.ai/vamos/objects/system-delta-1eb3601940b8dfcfd57b4755c17d8e8b944de21858dbf7015ce006e973ab2e4d.hdiff.xz"
+          "from_sha256": "5157231777cd44e254e1f604157c20310d9d00077b919e015252184d555fa8cf",
+          "from_size": 373407744,
+          "sha256": "a8a886432b2f78d2f127143e1c57d2bbb83c381e72d7af7d9c9ec95ec3f01b9e",
+          "size": 1143381,
+          "url": "https://dist.asius.ai/vamos/objects/system-delta-a8a886432b2f78d2f127143e1c57d2bbb83c381e72d7af7d9c9ec95ec3f01b9e.hdiff.xz"
         }
       ],
       "name": "system",
-      "sha256": "d7818c7195607b0e7205408a6fe44a78a3cbd3609db7e80ba855cc83ed37e699",
+      "sha256": "7c9747e2209cf69f5f36912d415407fbaa47867732881b3c775a44fade93dd9d",
       "size": 373403648,
-      "url": "https://dist.asius.ai/vamos/objects/system-d7818c7195607b0e7205408a6fe44a78a3cbd3609db7e80ba855cc83ed37e699.img"
+      "url": "https://dist.asius.ai/vamos/objects/system-7c9747e2209cf69f5f36912d415407fbaa47867732881b3c775a44fade93dd9d.img"
     }
   ],
   "product": "asius-v0",
-  "version": "18.32"
+  "version": "18.34"
 }

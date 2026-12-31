@@ -113,9 +113,29 @@ class InCarTelemetry:
         'cpuTempC': list(msg.cpuTempC),
         'freeSpacePercent': msg.freeSpacePercent,
       }
+    if name == 'driverMonitoringState':
+      out = {
+        'activePolicy': str(msg.activePolicy),
+        'isRHD': msg.isRHD,
+        'alertLevel': str(msg.alertLevel),
+        'lockout': msg.lockout,
+        'lockoutMinutesRemaining': msg.lockoutMinutesRemaining,
+      }
+      if msg._has('visionPolicyState'):
+        out['visionPolicyState'] = msg.visionPolicyState.to_dict()
+      return out
+    if name == 'extrinsicsCalibration':
+      if not (msg._has('rpyCalib') and msg._has('wideFromDeviceEuler')):
+        return None
+      out = {
+        'rpyCalib': list(msg.rpyCalib),
+        'wideFromDeviceEuler': list(msg.wideFromDeviceEuler),
+        'calStatus': str(msg.calStatus),
+      }
+      if msg._has('height'):
+        out['height'] = list(msg.height)
+      return out
     values = msg.to_dict()
-    if name == 'extrinsicsCalibration' and not all(key in values for key in ('rpyCalib', 'wideFromDeviceEuler', 'calStatus')):
-      return None
     return {key: values[key] for key in fields if key in values}
 
   def snapshot(self) -> dict:

@@ -45,22 +45,22 @@ class AsiusRouteEngine(RouteEngine):
     self._params_dir = self.params.get_param_path()
     self._params_mtime: int | None = None
     self._cached_destination = None
-    self._step_proj_cache: tuple[int, tuple[float, float], int, np.ndarray, int, float, float] | None = None
+    self._step_proj_cache: dict[int, tuple[tuple[float, float], int, np.ndarray, int, float, float]] = {}
 
-  def _project_current_step(self) -> tuple[np.ndarray, int, float, float]:
-    assert self.route_geometry is not None and self.step_idx is not None and self.last_position is not None
+  def _project_step(self, step_idx: int) -> tuple[np.ndarray, int, float, float]:
+    assert self.route_geometry is not None and self.last_position is not None
     assert self.step_local is not None and self.step_cum is not None
-    path = self.route_geometry[self.step_idx]
-    cached = self._step_proj_cache
-    if cached is not None and cached[0] == self.step_idx and cached[1] == self.last_position and cached[2] == id(path):
-      return cached[3], cached[4], cached[5], cached[6]
-    local = self.step_local[self.step_idx]
+    path = self.route_geometry[step_idx]
+    cached = self._step_proj_cache.get(step_idx)
+    if cached is not None and cached[0] == self.last_position and cached[1] == id(path):
+      return cached[2], cached[3], cached[4], cached[5]
+    local = self.step_local[step_idx]
     p = local_meters(self.last_position, path[0])
     if len(path) < 2:
       idx, along, lateral = 0, 0.0, float(np.linalg.norm(p))
     else:
       idx, frac, lateral = nearest_segment(local[:-1], local[1:], p)
-      cum = self.step_cum[self.step_idx]
+      cum = self.step_cum[step_idx]
       along = float(cum[idx] + frac * (cum[idx + 1] - cum[idx]))
       for end, (a, b), sign in ((idx == len(path) - 2 and frac >= 1.0, (local[-2], local[-1]), 1.0),
                                 (idx == 0 and frac <= 0.0, (local[0], local[1]), -1.0)):
@@ -69,7 +69,9 @@ class AsiusRouteEngine(RouteEngine):
           beyond = float(np.dot(p - (b if sign > 0 else a), b - a) / norm)
           if beyond * sign > 0.0:
             along += beyond
-    self._step_proj_cache = (self.step_idx, self.last_position, id(path), local, idx, along, lateral)
+    if len(self._step_proj_cache) > 4:
+      self._step_proj_cache.clear()
+    self._step_proj_cache[step_idx] = (self.last_position, id(path), local, idx, along, lateral)
     return local, idx, along, lateral
 
   def _read_destination(self):
@@ -90,21 +92,21 @@ class AsiusRouteEngine(RouteEngine):
     self.step_lengths = [float(cum[-1]) if len(path) > 1 else float(step['distance'])
                          for step, path, cum in zip(steps, geometry, self.step_cum, strict=True)]
     self.step_idx = step_idx
-    self._step_proj_cache = None
+    self._step_proj_cache.clear()
 
   def clear_route(self):
     super().clear_route()
     self.step_lengths = None
     self.step_local = None
     self.step_cum = None
-    self._step_proj_cache = None
+    self._step_proj_cache.clear()
 
   def near_next_step(self, along: float) -> bool:
     """Near the end of the current step and on the next step's road: turning onto it, not off route."""
     assert self.route is not None and self.route_geometry is not None and self.step_lengths is not None and self.step_idx is not None
     if self.step_idx + 1 >= len(self.route) or self.step_lengths[self.step_idx] - along >= NEXT_STEP_NEAR:
       return False
-    return along_path(self.route_geometry[self.step_idx + 1], self.last_position)[1] <= REROUTE_DISTANCE
+    return self._project_step(self.step_idx + 1)[3] <= REROUTE_DISTANCE
 
   def update_position(self):
     self.started = bool(self.sm.valid["deviceState"] and self.sm.alive["deviceState"] and self.sm["deviceState"].started)
@@ -224,7 +226,7 @@ class AsiusRouteEngine(RouteEngine):
     msg = messaging.new_message('navInstruction', valid=True)
     step = self.route[self.step_idx]
     step_length = self.step_lengths[self.step_idx]
-    _, _, along_geometry, lateral = self._project_current_step()
+    _, _, along_geometry, lateral = self._project_step(self.step_idx)
     distance_to_maneuver_along_geometry = step_length - along_geometry
 
     banners = step.get('bannerInstructions') or []
@@ -243,7 +245,7 @@ class AsiusRouteEngine(RouteEngine):
 
     turned_onto_next = False
     if self.step_idx + 1 < len(self.route) and distance_to_maneuver_along_geometry < NEXT_STEP_NEAR:
-      along_next, lateral_next = along_path(self.route_geometry[self.step_idx + 1], self.last_position)
+      _, _, along_next, lateral_next = self._project_step(self.step_idx + 1)
       turned_onto_next = (along_next > NEXT_STEP_ADVANCE_ALONG and lateral_next < NEXT_STEP_ADVANCE_LATERAL and
                           lateral_next + NEXT_STEP_ADVANCE_MARGIN < lateral)
     if distance_to_maneuver_along_geometry < -MANEUVER_TRANSITION_THRESHOLD or turned_onto_next:
@@ -266,7 +268,7 @@ class AsiusRouteEngine(RouteEngine):
       return False
 
     path = self.route_geometry[self.step_idx]
-    local, index, along, lateral = self._project_current_step()
+    local, index, along, lateral = self._project_step(self.step_idx)
     if self.near_next_step(along):
       self.reroute_counter = 0
       return False

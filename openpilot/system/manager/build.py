@@ -8,10 +8,10 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.spinner import Spinner
 from openpilot.common.text_window import TextWindow
 from openpilot.common.hardware import HARDWARE, AGNOS, ASIUS_HARDWARE
-from openpilot.system.manager.build_stamp import prepare_build
+from openpilot.system.manager.build_stamp import NoOpSpinner, prepare_build
 
 def build() -> None:
-  spinner = Spinner()
+  spinner = NoOpSpinner() if ASIUS_HARDWARE else Spinner()
   spinner.update_progress(0, 100)
 
   if ASIUS_HARDWARE:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from functools import lru_cache
+import inspect
 import math
 import os
 import subprocess
@@ -16,7 +17,7 @@ from fastcapnp import KjException
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, opendbc_import_path
 from openpilot.common.params import Params, ParamKeyType
-from openpilot.common.hardware import HARDWARE
+from openpilot.common.hardware import ASIUS_HARDWARE, HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.version import get_build_metadata
 from openpilot.system.athena.rpc import Dispatcher, boolean, dict_of, either, integer, list_of, number, one_of, regex, struct
@@ -86,7 +87,27 @@ LIVE_STATE_PARAM_KEYS = [
 ]
 
 
-dispatcher = Dispatcher()
+class _AsiusDispatcher(Dispatcher):
+  """Dispatcher allowing RPC methods that take a `name` parameter (e.g. previewNavigation)."""
+  def add_method(self, f=None, **validators):  # type: ignore[override]
+    def decorator(fn):
+      method = getattr(fn, '__name__', repr(fn))
+      sig = inspect.signature(fn)
+      if set(sig.parameters) != set(validators):
+        raise TypeError(f"{method}: params {sorted(sig.parameters)} need exactly one validator each, got {sorted(validators)}")
+
+      def validated(*args, **kwargs):
+        for k, v in sig.bind(*args, **kwargs).arguments.items():
+          if not validators[k](v):
+            raise TypeError(f"invalid param: {k}")
+        return fn(*args, **kwargs)
+
+      dict.__setitem__(self, method, validated)
+      return fn
+    return decorator(f) if f is not None else decorator
+
+
+dispatcher = _AsiusDispatcher()
 _onboarding = Onboarding()
 LIVE_STATE_FIELDS = {
   "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC", "gpuTempC", "memoryTempC",
@@ -219,7 +240,8 @@ def _software_update_state(params: Params) -> dict[str, Any]:
 
 
 def _signal_updated(signal_name: str) -> None:
-  result = subprocess.run(["pkill", f"-{signal_name}", "-f", "openpilot.system.updated.updated"], check=False)
+  proc = "openpilot.system.updated.manual" if ASIUS_HARDWARE else "openpilot.system.updated.updated"
+  result = subprocess.run(["pkill", f"-{signal_name}", "-f", proc], check=False)
   if result.returncode != 0:
     raise RuntimeError("Updater is not running yet. Wait a moment and try again.")
 
@@ -344,17 +366,17 @@ _LIVE_STATE_EXTRACT_FIELDS = {
 def _extract_capnp_fields(data: Any, fields: tuple[str, ...]) -> dict[str, Any]:
   out: dict[str, Any] = {}
   for k in fields:
-    v = getattr(data, k, _MISSING)
+    v: Any = getattr(data, k, _MISSING)
     if v is _MISSING:
       continue
     if isinstance(v, (bool, int, float, str)) or v is None:
       out[k] = v
     elif isinstance(v, bytes):
       out[k] = base64.b64encode(v).decode("utf-8")
-    elif hasattr(v, "to_dict"):
+    elif callable(getattr(v, "to_dict", None)):
       out[k] = _json_safe(v.to_dict())
     elif hasattr(v, "__iter__"):
-      out[k] = [_json_safe(item) for item in v]
+      out[k] = [_json_safe(item) for item in cast(Any, v)]
     else:
       out[k] = str(v)
   return out

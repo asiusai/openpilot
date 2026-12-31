@@ -3,6 +3,11 @@ Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ASIUS_HARDWARE')
 libs = [common, messaging, visionipc]
 
 if arch != "Darwin":
-  platform_src = ['cameras/camera_v0.cc'] if ASIUS_HARDWARE else ['cameras/camera_qcom2.cc', 'cameras/spectra.cc', 'sensors/ox03c10.cc']
-  camera_obj = env.Object(platform_src + ['cameras/camera_common.cc', 'cameras/cdm.cc', 'sensors/os04c10.cc'])
-  env.Program('camerad', ['main.cc', camera_obj], LIBS=libs)
+  camerad_env = env.Clone()
+  if ASIUS_HARDWARE:
+    camerad_env.Append(CPPPATH=['#/openpilot/system/camerad/v0_compat'])
+    platform_src = ['cameras/camera_v0.cc']
+  else:
+    platform_src = ['cameras/camera_qcom2.cc', 'cameras/camera_common.cc', 'cameras/spectra.cc', 'sensors/ox03c10.cc']
+  camera_obj = camerad_env.Object(platform_src + ['cameras/cdm.cc', 'sensors/os04c10.cc'])
+  camerad_env.Program('camerad', ['main.cc', camera_obj], LIBS=libs)

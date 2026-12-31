@@ -248,3 +248,28 @@ def read_announcement(root: Path = PAIRING, now: float | None = None) -> dict | 
   except (OSError, ValueError, KeyError, TypeError):
     pass
   return None
+
+
+_pairing_empty_cache: tuple[Path, int, int] | None = None
+
+
+def pairing_sound_active(root: Path = PAIRING, now: float | None = None) -> bool:
+  """Check for active pairing confirmation or speech without opening missing files at 10 Hz."""
+  global _pairing_empty_cache
+  try:
+    st = os.stat(root)
+  except OSError:
+    _pairing_empty_cache = None
+    return False
+  key = (root, st.st_ino, st.st_mtime_ns)
+  if _pairing_empty_cache == key:
+    return False
+  if read_confirmation(root, now) is not None or read_announcement(root, now) is not None:
+    _pairing_empty_cache = None
+    return True
+  # Cache only when neither status.json nor speech.json exists; creating either updates root's mtime.
+  if not (root / 'status.json').exists() and not (root / 'speech.json').exists():
+    _pairing_empty_cache = key
+  else:
+    _pairing_empty_cache = None
+  return False

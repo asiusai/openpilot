@@ -9,18 +9,9 @@ from openpilot.common.time_helpers import min_date, MAX_DATE, system_time_valid
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.gps import get_gps_location_service
-from openpilot.common.hardware import ASIUS_HARDWARE
 
 
-def set_time(new_time, sample_mono=None):
-  if ASIUS_HARDWARE:
-    try:
-      subprocess.run(['sudo', '-n', '/usr/bin/vamos-clock', 'sync', '--source', 'gps',
-                      '--unix-ms', str(new_time.replace(tzinfo=datetime.UTC).timestamp() * 1000),
-                      '--sample-mono', str(sample_mono)], check=True, timeout=5, capture_output=True)
-    except (OSError, subprocess.SubprocessError):
-      cloudlog.exception('timed.failed_setting_time')
-    return
+def set_time(new_time):
   diff = datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - new_time
   if abs(diff) < datetime.timedelta(seconds=10):
     cloudlog.debug(f"Time diff too small: {diff}")
@@ -64,7 +55,7 @@ def main() -> NoReturn:
     if gps_time < min_date() or gps_time > MAX_DATE:
       continue
 
-    set_time(gps_time, sm.logMonoTime[gps_location_service] / 1e9)
+    set_time(gps_time)
     time.sleep(10)
 
 if __name__ == "__main__":

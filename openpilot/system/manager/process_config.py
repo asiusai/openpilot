@@ -20,9 +20,8 @@ def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started or (params.get_bool("IsDriverViewEnabled") and offroad_camera_ready())
 
 def sound(started: bool, params: Params, CP: car.CarParams) -> bool:
-  from openpilot.system.asius.vamos import read_announcement, read_confirmation
-  return (driverview(started, params, CP) or params.get_bool("VoiceAlertsEnabled") or
-          read_confirmation() is not None or read_announcement() is not None)
+  from openpilot.system.asius.vamos import pairing_sound_active
+  return driverview(started, params, CP) or params.get_bool("VoiceAlertsEnabled") or pairing_sound_active()
 
 def notcar(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and CP.notCar
@@ -105,7 +104,7 @@ procs = [
   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
   PythonProcess("journald", "openpilot.system.journald", only_onroad, platform.system() != "Darwin"),
   PythonProcess("micd", "openpilot.system.micd", iscar),
-  PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
+  PythonProcess("timed", "openpilot.selfdrive.v0.timed" if ASIUS_HARDWARE else "openpilot.system.timed", always_run, enabled=not PC),
 
   PythonProcess("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.v0.navd" if ASIUS_HARDWARE else "openpilot.selfdrive.navigation.navd", navd),
@@ -139,7 +138,7 @@ procs = [
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
-  PythonProcess("updated", "openpilot.system.updated.updated", always_run, enabled=not PC),
+  PythonProcess("updated", "openpilot.system.updated.manual" if ASIUS_HARDWARE else "openpilot.system.updated.updated", always_run, enabled=not PC),
   PythonProcess("uploader", "openpilot.system.loggerd.uploader", always_run, enabled=False),
   PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run),
   PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload),

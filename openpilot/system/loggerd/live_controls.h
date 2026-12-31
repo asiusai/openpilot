@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 
 #include "common/params.h"
 #include "common/swaglog.h"
@@ -19,8 +20,11 @@ struct LiveControlState {
 struct LiveControlPoller {
   std::mutex lock;
   Params params;
+  std::string params_dir = params.getParamPath();
   uint64_t bitrate_poll_ns = 0;
   uint64_t keyframe_poll_ns = 0;
+  int64_t last_dir_mtime_ns = -1;
+  bool initialized = false;
   int bitrate = 0;
   uint64_t keyframe_gen = 0;
 
@@ -30,7 +34,27 @@ struct LiveControlPoller {
     constexpr uint64_t kKeyframePollNs = 20ULL * 1000 * 1000;  // 20 ms
     constexpr uint64_t kBitratePollNs = 100ULL * 1000 * 1000;  // 100 ms
 
-    if (bitrate_poll_ns == 0 || now - bitrate_poll_ns >= kBitratePollNs) {
+    const bool due_keyframe = keyframe_poll_ns == 0 || now - keyframe_poll_ns >= kKeyframePollNs;
+    const bool due_bitrate = bitrate_poll_ns == 0 || now - bitrate_poll_ns >= kBitratePollNs;
+    if (!due_keyframe && !due_bitrate) {
+      return {bitrate, keyframe_gen};
+    }
+
+    struct stat st = {};
+    int64_t dir_mtime_ns = -1;
+    if (stat(params_dir.c_str(), &st) == 0) {
+      dir_mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL + st.st_mtim.tv_nsec;
+    }
+    if (initialized && dir_mtime_ns >= 0 && dir_mtime_ns == last_dir_mtime_ns) {
+      if (due_keyframe) keyframe_poll_ns = now;
+      if (due_bitrate) bitrate_poll_ns = now;
+      return {bitrate, keyframe_gen};
+    }
+
+    const bool dir_changed = !initialized || dir_mtime_ns < 0 || dir_mtime_ns != last_dir_mtime_ns;
+    bool cleared_keyframe = false;
+
+    if (dir_changed || due_bitrate) {
       bitrate_poll_ns = now;
       std::string val = params.get("LivestreamEncoderBitrate");
       if (!val.empty()) {
@@ -45,14 +69,19 @@ struct LiveControlPoller {
       }
     }
 
-    if (keyframe_poll_ns == 0 || now - keyframe_poll_ns >= kKeyframePollNs) {
+    if (dir_changed || due_keyframe) {
       keyframe_poll_ns = now;
       if (params.getBool("LivestreamRequestKeyframe")) {
         params.putBool("LivestreamRequestKeyframe", false);
         ++keyframe_gen;
+        cleared_keyframe = true;
       }
     }
 
+    initialized = true;
+    // If we just wrote LivestreamRequestKeyframe, force one follow-up check so a concurrent
+    // write within the same coarse filesystem mtime tick is never missed.
+    last_dir_mtime_ns = cleared_keyframe ? -1 : dir_mtime_ns;
     return {bitrate, keyframe_gen};
   }
 };

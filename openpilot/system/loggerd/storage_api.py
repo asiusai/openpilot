@@ -124,7 +124,7 @@ def update_state(state: dict[str, Any], readers: list[dict[str, str]], authorize
   return state
 
 
-def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any]) -> bytes:
+def encrypt_object_parts(owner: str, path: str, plaintext: bytes, state: dict[str, Any]) -> tuple[bytes, bytes]:
   active = next(entry for entry in state["keys"] if entry["id"] == state["activeKey"])
   folder_key = unb64(active["key"])
   iv = os.urandom(12)
@@ -133,7 +133,13 @@ def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any
   object_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=f"asius-data-object-v1:{owner}:{active['id']}".encode(), info=path.encode()).derive(folder_key)
   ciphertext = AESGCM(object_key).encrypt(iv, plaintext, canonical(header))
   encoded_header = json.dumps(header, separators=(",", ":")).encode()
-  return ENCRYPTION_MAGIC + len(encoded_header).to_bytes(4, "big") + encoded_header + ciphertext
+  prefix = ENCRYPTION_MAGIC + len(encoded_header).to_bytes(4, "big") + encoded_header
+  return prefix, ciphertext
+
+
+def encrypt_object(owner: str, path: str, plaintext: bytes, state: dict[str, Any]) -> bytes:
+  prefix, ciphertext = encrypt_object_parts(owner, path, plaintext, state)
+  return prefix + ciphertext
 
 
 class StorageError(requests.HTTPError):

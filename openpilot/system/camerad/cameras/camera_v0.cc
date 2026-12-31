@@ -157,30 +157,39 @@ static bool write_sensor_regs(int sensor_fd, const std::vector<i2c_random_wr_pay
                               const char *name, int cam_idx) {
   if (reg_array.empty()) return true;
 
-  std::vector<OneSensorRegWrite> regs;
-  regs.reserve(reg_array.size());
+  constexpr size_t kStackRegs = 32;
+  OneSensorRegWrite stack_regs[kStackRegs];
+  std::vector<OneSensorRegWrite> heap_regs;
+  const bool use_stack = reg_array.size() <= kStackRegs;
+  if (!use_stack) heap_regs.reserve(reg_array.size());
+  size_t stack_count = 0;
 
   auto flush_regs = [&]() {
-    if (regs.empty()) return true;
+    const OneSensorRegWrite *data = use_stack ? stack_regs : heap_regs.data();
+    const size_t count = use_stack ? stack_count : heap_regs.size();
+    if (count == 0) return true;
 
     OneSensorWriteRegsCmd cmd = {};
-    cmd.regs = (uint64_t)(uintptr_t)regs.data();
-    cmd.count = regs.size();
+    cmd.regs = (uint64_t)(uintptr_t)data;
+    cmd.count = count;
     cmd.data_width = 1;
 
     int ret = HANDLE_EINTR(ioctl(sensor_fd, ONE_SENSOR_WRITE_REGS, &cmd));
     if (ret != 0) {
       LOGE("cam %d: failed to write %s sensor regs (%zu): %d (%s)",
-           cam_idx, name, regs.size(), errno, strerror(errno));
+           cam_idx, name, count, errno, strerror(errno));
       return false;
     }
 
-    regs.clear();
+    if (use_stack) stack_count = 0;
+    else heap_regs.clear();
     return true;
   };
 
   for (const auto &r : reg_array) {
-    regs.push_back({(uint16_t)r.reg_addr, (uint16_t)r.reg_data});
+    OneSensorRegWrite item = {(uint16_t)r.reg_addr, (uint16_t)r.reg_data};
+    if (use_stack) stack_regs[stack_count++] = item;
+    else heap_regs.push_back(item);
     if (r.reg_addr == 0x0103) {
       if (!flush_regs()) return false;
       usleep(5000);
@@ -996,7 +1005,9 @@ public:
   ~CameraState() { camera.camera_close(); }
 
   void init(VisionIpcServer *v);
-  void process_pix_frame(int buf_idx, uint64_t timestamp, std::vector<i2c_random_wr_payload> &pending_regs);
+  bool publish_pix_frame(int buf_idx, uint64_t timestamp, uint64_t *out_sof, uint64_t *out_eof);
+  void finish_pix_frame(int buf_idx, uint64_t timestamp_sof, uint64_t timestamp_eof, bool was_published,
+                        std::vector<i2c_random_wr_payload> &pending_regs);
   void update_camera_exposure(float grey_frac, std::vector<i2c_random_wr_payload> &pending_regs);
 
 };
@@ -1088,34 +1099,42 @@ static float calculate_exposure_value_fast(const uint8_t * __restrict pix_ptr, i
   return lum_med / 256.0f;
 }
 
-void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector<i2c_random_wr_payload> &pending_regs) {
+bool CameraState::publish_pix_frame(int buf_idx, uint64_t timestamp, uint64_t *out_sof, uint64_t *out_eof) {
   if (buf_idx < 0 || buf_idx >= camera.n_bufs) {
     LOGE("cam %d: invalid V4L2 buffer index %d (n_bufs=%d)", camera.cc.camera_num, buf_idx, camera.n_bufs);
-    return;
+    return false;
   }
   frame_id++;
   // Mainline VFE timestamps DMA completion. Estimate SOF from the readout time.
   const uint64_t timestamp_eof = timestamp;
-  timestamp -= camera.sensor->readout_time_ns;
+  const uint64_t timestamp_sof = timestamp - camera.sensor->readout_time_ns;
+  *out_sof = timestamp_sof;
+  *out_eof = timestamp_eof;
 
   VisionBuf *capture = camera.zero_copy ? camera.vipc_buffers[buf_idx] : &camera.vfe_buffers[buf_idx];
   capture->sync(VISIONBUF_SYNC_FROM_DEVICE);
-  const uint8_t *nv12 = (const uint8_t *)capture->addr;
 
-  // On the zero-copy path, deliver the immutable frame to VisionIPC consumers (modeld, encoderd)
-  // before running exposure metering so histogram scanning adds zero latency to SOF->VIPC.
+  // On the zero-copy path, deliver every ready camera to VisionIPC consumers (modeld, encoderd)
+  // before running exposure metering on any camera so peer-camera AE never stalls synchronized pairs.
   if (publish && camera.zero_copy) {
-    VisionIpcBufExtra extra = {frame_id, timestamp, timestamp_eof};
+    VisionIpcBufExtra extra = {frame_id, timestamp_sof, timestamp_eof};
     capture->set_frame_id(frame_id);
     camera.vipc_server->send(capture, &extra, false);
   }
+  return true;
+}
+
+void CameraState::finish_pix_frame(int buf_idx, uint64_t timestamp_sof, uint64_t timestamp_eof, bool was_published,
+                                   std::vector<i2c_random_wr_payload> &pending_regs) {
+  VisionBuf *capture = camera.zero_copy ? camera.vipc_buffers[buf_idx] : &camera.vfe_buffers[buf_idx];
+  const uint8_t *nv12 = (const uint8_t *)capture->addr;
 
   float grey = 0.5f;
   if (ae_xywh.w > 0 && ae_xywh.h > 0) {
     grey = calculate_exposure_value_fast(nv12, camera.stride, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4);
   }
   update_camera_exposure(grey, pending_regs);
-  if (!publish) return;
+  if (!was_published) return;
 
   if (!camera.zero_copy) {
     VisionBuf *vb = camera.vipc_server->get_buffer(camera.stream_type);
@@ -1134,7 +1153,7 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector
       }
     }
     vb->sync(VISIONBUF_SYNC_TO_DEVICE);
-    VisionIpcBufExtra extra = {frame_id, timestamp, timestamp_eof};
+    VisionIpcBufExtra extra = {frame_id, timestamp_sof, timestamp_eof};
     vb->set_frame_id(frame_id);
     camera.vipc_server->send(vb, &extra, false);
   }
@@ -1144,7 +1163,7 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector
   framed.setFrameId(frame_id);
   framed.setRequestId(frame_id);
   framed.setTimestampEof(timestamp_eof);
-  framed.setTimestampSof(timestamp);
+  framed.setTimestampSof(timestamp_sof);
   framed.setIntegLines(exposure_time);
   framed.setGain(camera.sensor->sensor_analog_gains[gain_idx] * get_gain_factor());
   framed.setHighConversionGain(dc_gain_enabled);
@@ -1261,12 +1280,24 @@ void camerad_thread() {
     }
     const uint64_t poll_now = nanos_since_boot();
     bool has_deferred_writes = false;
-    // Drain all ready frames (including a synchronized peer arriving during
-    // processing) before issuing blocking CCI I2C exposure/VTS writes.
+    struct ReadyFrame {
+      size_t cam_idx;
+      int buf_idx;
+      uint64_t timestamp_sof;
+      uint64_t timestamp_eof;
+      bool published;
+      bool valid;
+    };
+    std::vector<ReadyFrame> ready_frames;
+    ready_frames.reserve(cams.size());
+    // Drain all ready frames in three phases so synchronized road/wide peers are both
+    // published to VisionIPC before running AE histograms, QBUF, or blocking CCI I2C writes.
     for (int pass = 0; pass < 2; pass++) {
       if (pass == 1 && (!has_deferred_writes || poll(poll_fds.data(), poll_fds.size(), 0) <= 0)) {
         break;
       }
+      ready_frames.clear();
+      // Phase 1: dequeue, update frame-sync state, sync cache, and publish zero-copy VisionIPC.
       for (size_t i = 0; i < cams.size(); i++) {
         auto &cam = cams[i];
         if (pass == 0 && poll_now - cam->last_frame_ns >= camera_reconnect_timeout_ns) {
@@ -1293,11 +1324,10 @@ void camerad_thread() {
         const int lock_idx = cam.get() == lock_cam[0] ? 0 : (cam.get() == lock_cam[1] ? 1 : -1);
         bool publish_after_frame = false;
         auto &pending = deferred_writes[i];
-        pending.regs.clear();
-        pending.vts_lock = nullptr;
+        const size_t regs_before = pending.regs.size();
         if (lock_idx >= 0 && sync.enabled) {
           sync.on_frame(lock_idx, sof_raw_ns, pending.regs);
-          if (!pending.regs.empty()) pending.vts_lock = &sync.cam[lock_idx];
+          if (pending.regs.size() > regs_before) pending.vts_lock = &sync.cam[lock_idx];
           // The driver lock can complete between road and wide frames, so test the state, not a change.
           if (!pair_started && !sync.acquiring()) {
             // Start publishing with a pair: two captures within half a period get the same frame ID.
@@ -1312,7 +1342,7 @@ void camerad_thread() {
               const int64_t since_driver = (int64_t)timestamp - (int64_t)driver_cam->last_capture_eof;
               pair_id = driver_cam->frame_id + (uint32_t)std::llround((double)(since_driver + lag) / FrameClock::PERIOD_NS);
             }
-            cam->frame_id = pair_id - 1;  // process_pix_frame increments it
+            cam->frame_id = pair_id - 1;  // publish_pix_frame increments it
             if (other_delivered) {
               // The other camera already delivered this pair unpublished: start with the next pair.
               other->frame_id = pair_id;
@@ -1328,7 +1358,7 @@ void camerad_thread() {
           }
         } else if (cam.get() == driver_cam && sync.enabled) {
           const int64_t phase = sync.on_driver_frame(sof_raw_ns, pending.regs);
-          if (!pending.regs.empty()) pending.vts_lock = &sync.driver;
+          if (pending.regs.size() > regs_before) pending.vts_lock = &sync.driver;
           if (!cam->publish) {
             // Publish once the driver lock holds and road and wide have started; all three then share frame IDs.
             const bool ready = sync.driver.locked && pair_started && cam->frame_id + 1 >= pair_first_id;
@@ -1347,9 +1377,20 @@ void camerad_thread() {
           }
         }
         cam->last_capture_eof = timestamp;
-        cam->process_pix_frame(buf_idx, timestamp, pending.regs);
+        const bool was_published = cam->publish;
+        uint64_t timestamp_sof = 0, timestamp_eof = 0;
+        const bool ok = cam->publish_pix_frame(buf_idx, timestamp, &timestamp_sof, &timestamp_eof);
         if (publish_after_frame) lock_cam[0]->publish = lock_cam[1]->publish = true;
-        cam->camera.queue_next_frame(buf_idx);
+        ready_frames.push_back({i, buf_idx, timestamp_sof, timestamp_eof, was_published, ok});
+      }
+      // Phase 2: AE histogram, cereal camera state, and buffer requeue.
+      for (const auto &ready : ready_frames) {
+        auto &cam = cams[ready.cam_idx];
+        auto &pending = deferred_writes[ready.cam_idx];
+        if (ready.valid) {
+          cam->finish_pix_frame(ready.buf_idx, ready.timestamp_sof, ready.timestamp_eof, ready.published, pending.regs);
+        }
+        cam->camera.queue_next_frame(ready.buf_idx);
         has_deferred_writes |= !pending.regs.empty();
       }
     }

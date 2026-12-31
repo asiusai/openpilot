@@ -121,6 +121,21 @@ class TestWebrtcV0(OpenpilotTestCase):
         setattr(m, "thermalStatus", "ok"), setattr(m, "gpuTempC", [42.0]),
         setattr(m, "cpuTempC", [48.5, 49.0]), setattr(m, "freeSpacePercent", 81.25),
       )),
+      ("driverMonitoringState", lambda m: (
+        setattr(m, "activePolicy", "vision"), setattr(m, "isRHD", True),
+        setattr(m, "alertLevel", "one"), setattr(m, "lockout", False),
+        setattr(m, "lockoutMinutesRemaining", 0),
+        m.init("visionPolicyState"),
+        setattr(m.visionPolicyState, "faceDetected", True),
+        setattr(m.visionPolicyState, "awarenessPercent", 85),
+      )),
+      ("driverMonitoringState", lambda m: setattr(m, "activePolicy", "wheeltouch")),
+      ("extrinsicsCalibration", lambda m: (
+        setattr(m, "rpyCalib", [0.01, 0.02, 0.03]),
+        setattr(m, "wideFromDeviceEuler", [0.0, 0.01, -0.01]),
+        setattr(m, "calStatus", "calibrated"),
+        setattr(m, "height", [1.2]),
+      )),
     ]
     for name, populate in samples:
       ev = log.Event.new_message()
@@ -129,6 +144,11 @@ class TestWebrtcV0(OpenpilotTestCase):
       reader = getattr(ev, name).as_reader()
       expected = {k: v for k, v in reader.to_dict().items() if k in FIELDS[name]}
       assert InCarTelemetry._extract_service(name, reader, FIELDS[name]) == expected
+
+    # Unpopulated extrinsicsCalibration returns None (matching required-keys filter).
+    ev = log.Event.new_message()
+    ev.init("extrinsicsCalibration")
+    assert InCarTelemetry._extract_service("extrinsicsCalibration", ev.extrinsicsCalibration.as_reader(), FIELDS["extrinsicsCalibration"]) is None
 
   def test_asius_outgoing_proxy_streams_can_and_car_params_fingerprint(self, mocker):
     can_ev = log.Event.new_message()

@@ -44,18 +44,22 @@ def _biquad_response(z1: np.ndarray, z2: np.ndarray, b: tuple[float, float, floa
   return (b[0] + b[1] * z1 + b[2] * z2) / (1.0 + a[1] * z1 + a[2] * z2)
 
 
-def _apply_biquads_fft(samples: np.ndarray, *filters: tuple[tuple[float, float, float], tuple[float, float, float]]) -> np.ndarray:
+def _apply_biquads_fft(samples: np.ndarray, *filters: tuple[tuple[float, float, float], tuple[float, float, float]],
+                       spectrum: np.ndarray | None = None, nfft: int | None = None) -> np.ndarray:
   n = len(samples)
   if n == 0:
     return samples.astype(np.float64)
-  nfft = 1 << int(math.ceil(math.log2(n + 2048)))
+  if nfft is None:
+    nfft = 1 << int(math.ceil(math.log2(n + 2048)))
+  if spectrum is None:
+    spectrum = np.fft.rfft(samples.astype(np.float64), n=nfft)
   w = 2.0 * np.pi * np.fft.rfftfreq(nfft)
   z1 = np.exp(-1j * w)
   z2 = z1 * z1
   h = np.ones_like(z1)
   for b, a in filters:
     h *= _biquad_response(z1, z2, b, a)
-  return np.fft.irfft(np.fft.rfft(samples.astype(np.float64), n=nfft) * h, n=nfft)[:n]
+  return np.fft.irfft(spectrum * h, n=nfft)[:n]
 
 
 _HPF_FILTER = _hpf_coeffs()
@@ -73,15 +77,20 @@ def shape_v0_speech(samples: np.ndarray) -> np.ndarray:
 
 def shape_v0_sound(samples: np.ndarray) -> np.ndarray:
   # Keep pure high-frequency sirens untouched (0% energy below 850 Hz) at full loudness.
+  n = len(samples)
+  if n == 0:
+    return samples.astype(np.float32)
   x = samples.astype(np.float64)
-  spec = np.abs(np.fft.rfft(x)) ** 2
-  freqs = np.fft.rfftfreq(len(x), d=1.0 / SAMPLE_RATE)
+  nfft = 1 << int(math.ceil(math.log2(n + 2048)))
+  rfft_x = np.fft.rfft(x, n=nfft)
+  spec = rfft_x.real * rfft_x.real + rfft_x.imag * rfft_x.imag
+  freqs = np.fft.rfftfreq(nfft, d=1.0 / SAMPLE_RATE)
   low_frac = float(np.sum(spec[freqs < V0_HPF_HZ])) / (float(np.sum(spec)) + 1e-12)
   if low_frac < 0.01:
     return np.clip(samples, -0.99, 0.99).astype(np.float32)
 
-  # Combine the 800 Hz HPF and 1450 Hz presence boost into a single FFT pass.
-  y = _apply_biquads_fft(x, _HPF_FILTER, _PRESENCE_FILTER)
+  # Combine the 800 Hz HPF and 1450 Hz presence boost into a single FFT pass, reusing rfft_x.
+  y = _apply_biquads_fft(x, _HPF_FILTER, _PRESENCE_FILTER, spectrum=rfft_x, nfft=nfft)
 
   # Smooth Hilbert analytic envelope leveling raises chime RMS cleanly without carrier ripple.
   y *= V0_CHIME_DRIVE

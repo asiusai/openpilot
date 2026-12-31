@@ -19,7 +19,6 @@ public:
   }
 
   static void set_ir_power(int percentage) {}
-  static int get_ir_power(int automatic) { return automatic; }
 
   static bool PC() { return false; }
 };

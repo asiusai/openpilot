@@ -69,6 +69,7 @@ private:
   std::deque<VisionIpcBufExtra> extras;
   std::mutex input_lock;
   std::condition_variable input_cv;
+  unsigned int input_waiters = 0;
   uint64_t release_seq = 0;
   std::vector<CaptureBuffer> capture_buffers;
   std::vector<InputSlot> input_slots;

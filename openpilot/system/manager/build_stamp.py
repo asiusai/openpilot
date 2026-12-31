@@ -225,6 +225,18 @@ def write_build_stamp(
   return out_path
 
 
+class NoOpSpinner:
+  """No-op build progress spinner for screenless Asius hardware."""
+  def update_progress(self, cur: float, total: float) -> None:
+    pass
+
+  def update(self, spinner_text: str) -> None:
+    pass
+
+  def close(self) -> None:
+    pass
+
+
 def prepare_build(hardware, basedir: str | Path) -> None:
   import atexit
   import subprocess
