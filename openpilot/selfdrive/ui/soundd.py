@@ -293,7 +293,7 @@ class Soundd:
 
         self.get_audible_alert(sm)
         now = time.monotonic()
-        onroad = sm['deviceState'].started if sm.seen['deviceState'] else self.params.get_bool("IsOnroad")
+        onroad = sm['deviceState'].started if sm.seen['deviceState'] else not self.params.get_bool("IsOffroad")
         self.offroad_speech = not onroad
         state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] and now - sm.recv_time['selfdriveState'] < 1. else None
         self.voice_critical = (self.current_alert in critical_max_sounds or

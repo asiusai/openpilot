@@ -102,4 +102,8 @@ class TestSoundd(OpenpilotTestCase):
       self.assertEqual(parsed["digits"], "123456")
       self.assertIsNone(read_confirmation(root=root, now=160.0))
 
+  def test_soundd_offroad_param_key_is_valid(self):
+    s = Soundd()
+    self.assertIsInstance(s.params.get_bool("IsOffroad"), bool)
+
   # TODO: add test with micd for checking that soundd actually outputs sounds
