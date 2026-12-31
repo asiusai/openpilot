@@ -730,6 +730,10 @@ bool OneCamera::apply_vfe_tuning() {
 
 void OneCamera::camera_open(VisionIpcServer *v) {
   if (!enabled) return;
+  const auto fail_open = [this]() {
+    enabled = false;
+    camera_close();
+  };
 
   vipc_server = v;
   stream_type = cc.stream_type;
@@ -743,7 +747,7 @@ void OneCamera::camera_open(VisionIpcServer *v) {
       "/sys/bus/i2c/devices/%d-0036/of_node/port/endpoint/data-lanes", bus));
   if (lane_config.size() != lanes * sizeof(uint32_t)) {
     LOGE("cam %d: requires %d CSI-2 lanes; update the device kernel and device tree", cam_idx, lanes);
-    enabled = false;
+    fail_open();
     return;
   }
   sensor = std::make_unique<OS04C10>();
@@ -776,25 +780,25 @@ void OneCamera::camera_open(VisionIpcServer *v) {
 
   if (!entities.count(route.csiphy) || !entities.count(route.csid) || !entities.count(route.vfe)) {
     LOGE("cam %d: required CAMSS route is unavailable", cam_idx);
-    enabled = false;
+    fail_open();
     return;
   }
   video_fd = open_entity(route.video, O_RDWR | O_NONBLOCK);
   if (video_fd < 0) {
     LOGE("cam %d: failed to open %s: %s", cam_idx, route.video, strerror(errno));
-    enabled = false;
+    fail_open();
     return;
   }
   sensor_fd = open_entity(route.sensor);
   if (sensor_fd < 0) {
     LOGE("cam %d: sensor subdev '%s' not found, disabling", cam_idx, route.sensor);
-    enabled = false;
+    fail_open();
     return;
   }
 
   if (!write_sensor_regs(sensor_fd, os04_default_init_regs(driver), "init file", cam_idx) ||
       !write_sensor_regs(sensor_fd, {{0x380e, vts >> 8}, {0x380f, vts & 0xff}}, "20fps timing", cam_idx)) {
-    enabled = false;
+    fail_open();
     return;
   }
 
@@ -802,18 +806,18 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   // absent camera's media links enabled can interfere with working cameras.
   if (!setup_media_links()) {
     LOGE("cam %d: failed to enable CAMSS media links", cam_idx);
-    enabled = false;
+    fail_open();
     return;
   }
   if (!set_formats()) {
     LOGE("cam %d: required RAW12 to NV12 media path is unavailable", cam_idx);
-    enabled = false;
+    fail_open();
     return;
   }
 
   if (access("/dev/dma_heap/system", R_OK | W_OK) != 0) {
     LOGE("cam %d: required DMA heap is unavailable: %d (%s)", cam_idx, errno, strerror(errno));
-    enabled = false;
+    fail_open();
     return;
   }
 
@@ -856,7 +860,7 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   int reqbufs_ret = ioctl(video_fd, VIDIOC_REQBUFS, &req);
   if (reqbufs_ret != 0) {
     LOGE("cam %d: REQBUFS DMABUF failed: %d (%s)", cam_idx, errno, strerror(errno));
-    enabled = false;
+    fail_open();
     return;
   }
   n_bufs = req.count;

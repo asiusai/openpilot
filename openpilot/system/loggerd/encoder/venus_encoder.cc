@@ -654,15 +654,17 @@ void VenusEncoder::dequeue_handler() {
                            capture_buffers[buffer.index].addr) +
                        plane.data_offset;
           const size_t data_size = plane.bytesused - plane.data_offset;
-          if (codec_header.empty())
-            codec_header = extract_codec_header(data, data_size, hevc);
-
           const unsigned int flags =
               (buffer.flags & V4L2_BUF_FLAG_KEYFRAME)
                   ? buffer.flags
                   : (buffer.flags | (bitstream_is_keyframe(data, data_size, hevc)
                                          ? V4L2_BUF_FLAG_KEYFRAME
                                          : 0));
+          // Some initial frames lack SPS/PPS (or VPS/SPS/PPS). Retry on each
+          // keyframe until the segment has a usable codec header.
+          if (codec_header.empty() && (flags & V4L2_BUF_FLAG_KEYFRAME))
+            codec_header = extract_codec_header(data, data_size, hevc);
+
           kj::ArrayPtr<capnp::byte> header = {};
           const bool data_has_header =
               !codec_header.empty() && data_size >= codec_header.size() &&

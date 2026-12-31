@@ -109,6 +109,8 @@ void VideoWriter::write(uint8_t *data, int len, long long timestamp, bool codecc
     if (codecconfig) {
       video_origin_us = timestamp;
       if (len > 0) {
+        av_freep(&codec_ctx->extradata);
+        codec_ctx->extradata_size = 0;
         codec_ctx->extradata = (uint8_t*)av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
         codec_ctx->extradata_size = len;
         memcpy(codec_ctx->extradata, data, len);
