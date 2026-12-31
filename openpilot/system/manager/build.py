@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import atexit
 import sys
 import os
 import subprocess
@@ -9,20 +8,14 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.spinner import Spinner
 from openpilot.common.text_window import TextWindow
 from openpilot.common.hardware import HARDWARE, AGNOS, ASIUS_HARDWARE
+from openpilot.system.manager.build_stamp import prepare_build
 
 def build() -> None:
   spinner = Spinner()
   spinner.update_progress(0, 100)
 
   if ASIUS_HARDWARE:
-    try:
-      os.unlink(os.path.join(BASEDIR, ".build_stamp"))
-    except FileNotFoundError:
-      pass
-    # Uncap all 8 cores to hardware max clocks during offroad builds (fall back on older VamOS).
-    if subprocess.run(["sudo", "-n", "/usr/bin/vamos-hardware", "power-save", "full"], check=False).returncode != 0:
-      HARDWARE.set_power_save(False)
-    atexit.register(HARDWARE.set_power_save, False)
+    prepare_build(HARDWARE, BASEDIR)
   else:
     HARDWARE.set_power_save(False)
   if AGNOS or ASIUS_HARDWARE:

@@ -49,7 +49,7 @@ class HardwareAsius(HardwareComma):
           return NetworkType.ethernet
     except Exception:
       pass
-    return super().get_network_type()
+    return NetworkType.none
 
   def get_serial(self):
     with open("/sys/devices/soc0/serial_number") as serial_file:

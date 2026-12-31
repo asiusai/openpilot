@@ -1,10 +1,12 @@
+import os
 import tempfile
 from pathlib import Path
 from unittest import mock
 
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.loggerd.route_summary import summary_path
-from openpilot.system.loggerd.storage_upload_queue import REQUEST_ATTR_NAME
+from openpilot.system.loggerd.storage_media import _PartsReader
+from openpilot.system.loggerd.storage_upload_queue import REQUEST_ATTR_NAME, request_uploads
 from openpilot.system.loggerd.storage_uploader import StorageUploader
 from openpilot.system.loggerd.uploader import UPLOAD_ATTR_NAME, UPLOAD_ATTR_VALUE
 from openpilot.system.loggerd.xattr_cache import setxattr
@@ -74,3 +76,61 @@ class TestStorageUploaderQueue(OpenpilotTestCase):
       setxattr(str(qlog), UPLOAD_ATTR_NAME, UPLOAD_ATTR_VALUE)
       setxattr(str(qcam), UPLOAD_ATTR_NAME, UPLOAD_ATTR_VALUE)
       assert list(uploader.list_upload_files(metered=True)) == []
+
+  def test_empty_queue_cache_skips_rescans_and_invalidates_on_request(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      root = Path(tmpdir) / "realdata"
+      (root / ".summaries").mkdir(parents=True)
+      (root / ".summaries" / "00000001--aaaaaaaaaa.json").write_text("{}")
+      seg = root / "00000001--aaaaaaaaaa--0"
+      seg.mkdir()
+      qlog = seg / "qlog.zst"
+      rlog = seg / "rlog.zst"
+      qlog.write_bytes(b"qlog")
+      rlog.write_bytes(b"rlog")
+      setxattr(str(qlog), UPLOAD_ATTR_NAME, UPLOAD_ATTR_VALUE)
+
+      uploader = self._make_uploader(root)
+      scans = 0
+      real_list = uploader.list_upload_files
+
+      def counted_list(metered: bool):
+        nonlocal scans
+        scans += 1
+        return real_list(metered)
+
+      with mock.patch.object(uploader, "list_upload_files", side_effect=counted_list):
+        assert uploader.next_file_to_upload(metered=True) is None
+        assert scans == 1
+        # Second poll with unchanged root, summaries, and request stamp uses empty-queue cache.
+        assert uploader.next_file_to_upload(metered=True) is None
+        assert scans == 1
+        # Queuing an upload touches the request stamp and immediately invalidates the cache.
+        res = request_uploads(root, ["00000001--aaaaaaaaaa--0/rlog.zst"])
+        assert res["queued"] == ["00000001--aaaaaaaaaa--0/rlog.zst"]
+        nxt = uploader.next_file_to_upload(metered=True)
+        assert nxt is not None and nxt[0] == "rlog.zst"
+        assert scans == 2
+
+  def test_parts_reader_read_and_seek_across_boundaries(self):
+    raw = bytearray(b"0123456789abcdef")
+    mv = memoryview(raw)
+    try:
+      parts = [b"HDR:", mv[0:6], b"-", mv[6:16]]
+      expected = b"HDR:012345-6789abcdef"
+      reader = _PartsReader(parts, len(expected))
+      assert reader.readable() and reader.seekable()
+      assert reader.tell() == 0
+      assert reader.read(5) == expected[:5]
+      assert reader.tell() == 5
+      assert reader.read(7) == expected[5:12]
+      assert reader.read() == expected[12:]
+      assert reader.read(4) == b""
+      assert reader.seek(0) == 0
+      assert reader.read() == expected
+      assert reader.seek(-6, os.SEEK_END) == len(expected) - 6
+      assert reader.read(4) == expected[-6:-2]
+      assert reader.seek(1, os.SEEK_CUR) == len(expected) - 1
+      assert reader.read(10) == expected[-1:]
+    finally:
+      mv.release()

@@ -1,6 +1,8 @@
 """Read-only driving UI snapshots for the live WebRTC data channel."""
 from __future__ import annotations
 
+import base64
+from collections import deque
 import json
 import os
 import time
@@ -8,6 +10,7 @@ import time
 from openpilot.cereal import messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
+from openpilot.system.webrtc.device.messaging import CerealOutgoingMessageProxy
 
 with open(os.path.join(BASEDIR, "openpilot/selfdrive/selfdrived/alerts_offroad.json")) as _f:
   OFFROAD_ALERTS = json.load(_f)
@@ -86,9 +89,31 @@ class InCarTelemetry:
         'leftBlinker': msg.leftBlinker,
         'rightBlinker': msg.rightBlinker,
       }
-    values = msg.to_dict()
+    if name in ('narrowRoadCameraState', 'wideRoadCameraState'):
+      return {'sensor': str(msg.sensor)}
+    if name == 'selfdriveState':
+      return {
+        'enabled': msg.enabled,
+        'state': str(msg.state),
+        'alertText1': msg.alertText1,
+        'alertText2': msg.alertText2,
+        'alertSize': str(msg.alertSize),
+        'alertStatus': str(msg.alertStatus),
+        'alertType': msg.alertType,
+        'alertHudVisual': str(msg.alertHudVisual),
+      }
     if name == 'deviceState':
-      values['usbState'] = {'connected': msg.usbState.connected}
+      return {
+        'deviceType': str(msg.deviceType),
+        'started': msg.started,
+        'usbState': {'connected': msg.usbState.connected},
+        'networkType': str(msg.networkType),
+        'thermalStatus': str(msg.thermalStatus),
+        'gpuTempC': list(msg.gpuTempC),
+        'cpuTempC': list(msg.cpuTempC),
+        'freeSpacePercent': msg.freeSpacePercent,
+      }
+    values = msg.to_dict()
     if name == 'extrinsicsCalibration' and not all(key in values for key in ('rpyCalib', 'wideFromDeviceEuler', 'calStatus')):
       return None
     return {key: values[key] for key in fields if key in values}
@@ -163,3 +188,67 @@ class InCarTelemetry:
     return {'services': services, 'confidence': confidence, 'torque': torque,
             'alert': alert, 'offroadAlerts': self.alerts if not started else [], 'camera': camera,
             'isMetric': self._is_metric, 'alwaysOnDM': self._always_on_dm}
+
+
+class AsiusOutgoingMessageProxy(CerealOutgoingMessageProxy):
+  """CerealOutgoingMessageProxy with loss-free CAN streaming and fingerprint-only carParams for Cabana Live."""
+  def __init__(self, services: list[str], enabled: bool = True, raw: bool = False):
+    self.can_sock = None
+    self.can_sequence = 0
+    self.can_pending: deque[tuple[int, int]] = deque()
+    self.can_pending_bytes = 0
+    if not raw and "can" in services:
+      self.can_sock = messaging.sub_sock("can", conflate=False, timeout=0)
+      super().__init__([s for s in services if s != "can"], enabled=enabled, raw=False)
+      self.services = list(services)
+    else:
+      super().__init__(services, enabled=enabled, raw=raw)
+
+  def acknowledge_can(self, sequence: int):
+    if type(sequence) is not int or not 0 < sequence <= self.can_sequence:
+      return
+    while self.can_pending and self.can_pending[0][0] <= sequence:
+      self.can_pending_bytes -= self.can_pending.popleft()[1]
+
+  def update(self):
+    if self.raw:
+      self.update_raw()
+      return
+
+    if self.can_sock is not None:
+      # Acknowledgments bound the queue even when the browser stops rendering.
+      # libdatachannel-py buffered_amount() crashes on the pinned native binding.
+      for _ in range(256):
+        if self.can_pending_bytes > 1024 * 1024:
+          for channel in self.channels:
+            if channel.is_open():
+              channel.close()
+          self._enabled = False
+          return
+        event = messaging.recv_one_or_none(self.can_sock)
+        if event is None:
+          break
+        self.can_sequence += 1
+        encoded = json.dumps({
+          "type": "can", "sequence": self.can_sequence, "logMonoTime": str(event.logMonoTime),
+          "valid": event.valid, "encoding": "base64",
+          "data": [{"address": m.address, "src": m.src, "dat": base64.b64encode(m.dat).decode("ascii")} for m in event.can],
+        }, separators=(",", ":")).encode()
+        self.can_pending.append((self.can_sequence, len(encoded)))
+        self.can_pending_bytes += len(encoded)
+        for channel in self.channels:
+          if channel.is_open():
+            channel.send(encoded)
+
+    self.sm.update(0)
+    for service, updated in self.sm.updated.items():
+      if not updated:
+        continue
+      # Cabana needs the fingerprint, not binary firmware records or vehicle identity.
+      msg_dict = {"carFingerprint": self.sm[service].carFingerprint} if service == "carParams" else self.to_json(self.sm[service])
+      mono_time, valid = self.sm.logMonoTime[service], self.sm.valid[service]
+      outgoing_msg = {"type": service, "logMonoTime": mono_time, "valid": valid, "data": msg_dict}
+      encoded_msg = json.dumps(outgoing_msg, separators=(",", ":")).encode()
+      for channel in self.channels:
+        if channel.is_open():
+          channel.send(encoded_msg)

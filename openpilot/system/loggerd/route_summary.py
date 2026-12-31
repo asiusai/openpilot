@@ -107,14 +107,6 @@ def _read_log_bytes(path: str | Path) -> bytes:
   return dat
 
 
-def _iter_log_events(path: str | Path):
-  """Read local rlog/qlog files directly without importing tools.lib.logreader (numpy/requests/tqdm)."""
-  try:
-    yield from capnp_log.Event.read_multiple_bytes(_read_log_bytes(path))
-  except capnp.KjException:
-    pass
-
-
 def segment_summary(path):
   first_ns = last_ns = None
   wall = origin = None

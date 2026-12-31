@@ -31,6 +31,17 @@ def _private_shm_dir() -> Path:
 
 
 STATUS_PATH = Path(Paths.shm_path()) / f"asius-{os.getuid()}" / "upload-progress.json"
+REQUEST_STAMP_PATH = Path(Paths.shm_path()) / f"asius-{os.getuid()}" / "upload-requests.stamp"
+
+
+def touch_request_stamp() -> None:
+  try:
+    _private_shm_dir()
+    with atomic_write(str(REQUEST_STAMP_PATH), mode="wb", overwrite=True) as stream:
+      stream.write(str(time.monotonic_ns()).encode())
+    os.chmod(REQUEST_STAMP_PATH, 0o600)
+  except OSError:
+    pass
 
 
 def clear_stale_locks(root: str | Path) -> bool:
@@ -108,6 +119,8 @@ def request_uploads(root: str | Path, paths: list[str]) -> dict[str, list[str]]:
       clear_failure(path)
       os.setxattr(path, REQUEST_ATTR_NAME, ATTR_VALUE, follow_symlinks=False)
       result["queued"].append(relative)
+  if result["queued"]:
+    touch_request_stamp()
   return result
 
 

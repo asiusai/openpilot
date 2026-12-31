@@ -7,7 +7,7 @@ import numpy as np
 
 from openpilot.cereal import log
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.ui.soundd import (
+from openpilot.selfdrive.v0.soundd import (
   AMBIENT_DB,
   DB_SCALE,
   MAX_VOLUME,

@@ -6,7 +6,6 @@ import hashlib
 import os
 from pathlib import Path
 import random
-import tempfile
 from urllib.parse import quote
 import threading
 import time
@@ -37,9 +36,9 @@ from openpilot.system.loggerd.storage_api import (
   recover_state,
   update_state,
 )
-from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, package_indexed_mp4
+from openpilot.system.loggerd.storage_media import InvalidRecordingError, derive_cenc_key, open_packaged_mp4
 from openpilot.system.loggerd.storage_upload_queue import (
-  AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, ROUTE_FILES, ROUTE_SEGMENT_RE, attribute_set,
+  AUTO_UPLOAD_FILES, REQUEST_ATTR_NAME, REQUEST_STAMP_PATH, ROUTE_FILES, ROUTE_SEGMENT_RE, attribute_set,
   clear_failure, publish_error, record_failure, upload_failure,
 )
 from openpilot.system.loggerd.route_summary import summary_path, storage_path, save_json
@@ -84,6 +83,8 @@ class StorageUploader(Uploader):
     self._synced_summaries: dict[str, tuple[int, int, int, int]] = {}
     self._summaries_dir_mtime: int | None = None
     self._access_cache: tuple[Any, dict] | None = None
+    self._empty_queue_cache: tuple[tuple[int | None, int | None, tuple[int, int] | None], float] | None = None
+    self._last_scan_had_locked = False
 
   def defer_storage_policy(self, error: Exception, path: str = "") -> None:
     if not isinstance(error, StorageError) or error.code not in PAUSE_ERRORS:
@@ -96,6 +97,7 @@ class StorageUploader(Uploader):
   def list_upload_files(self, metered: bool) -> Iterator[tuple[str, str, str]]:
     # Preview and qlog are automatic on network connections. Viewing a route
     # does not request any other files, even on an unmetered connection.
+    self._last_scan_had_locked = False
     deleted_routes: dict[str, bool] = {}
     for folder in listdir_by_creation(self.root):
       if not ROUTE_SEGMENT_RE.fullmatch(folder):
@@ -110,17 +112,23 @@ class StorageUploader(Uploader):
       if deleted:
         continue
       try:
-        names = os.listdir(path)
+        entries = list(os.scandir(path))
       except OSError:
         continue
-      if any(name.endswith(".lock") for name in names):
+      if any(entry.name.endswith(".lock") for entry in entries):
+        self._last_scan_had_locked = True
         continue
-      for name in sorted(names, key=lambda n: self.immediate_priority.get(n, 1000)):
+      entries.sort(key=lambda e: self.immediate_priority.get(e.name, 1000))
+      for entry in entries:
+        name = entry.name
         if name not in ROUTE_FILES:
           continue
-        filename = os.path.join(path, name)
-        if os.path.islink(filename):
+        try:
+          if entry.is_symlink():
+            continue
+        except OSError:
           continue
+        filename = entry.path
         key = os.path.join(folder, name)
         try:
           if getxattr(filename, UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE:
@@ -208,26 +216,55 @@ class StorageUploader(Uploader):
     except OSError:
       self._summaries_dir_mtime = None
 
+  def _queue_watch_sig(self) -> tuple[int | None, int | None, tuple[int, int] | None]:
+    def _mtime(p: str | Path) -> int | None:
+      try:
+        return os.stat(p).st_mtime_ns
+      except OSError:
+        return None
+    try:
+      st = os.stat(REQUEST_STAMP_PATH)
+      stamp = (st.st_ino, st.st_mtime_ns)
+    except OSError:
+      stamp = None
+    return (_mtime(self.root), _mtime(os.path.join(self.root, ".summaries")), stamp)
+
   def next_file_to_upload(self, metered: bool) -> tuple[str, str, str] | None:
+    now = time.monotonic()
+    sig = self._queue_watch_sig()
+    if self._empty_queue_cache is not None and self._empty_queue_cache[0] == sig and now < self._empty_queue_cache[1]:
+      return None
+
     automatic = None
     has_summary: dict[str, bool] = {}
+    deferred = False
     for item in self.list_upload_files(metered):
       route_id = item[1].split("/", 1)[0].rsplit("--", 1)[0]
       ready = has_summary.get(route_id)
       if ready is None:
         ready = has_summary[route_id] = summary_path(self.root, route_id).exists()
       if not ready:
+        deferred = True
         continue
       failure = upload_failure(item[2])
-      if failure and (failure.get("permanent") or self.retry_after.get(item[2], 0) > time.monotonic()):
+      if failure and (failure.get("permanent") or self.retry_after.get(item[2], 0) > now):
+        if not failure.get("permanent"):
+          deferred = True
         continue
       try:
         if attribute_set(item[2], REQUEST_ATTR_NAME):
+          self._empty_queue_cache = None
           return item
       except FileNotFoundError:
         continue
       if automatic is None:
         automatic = item
+    if automatic is not None:
+      self._empty_queue_cache = None
+    elif not self._last_scan_had_locked and not deferred:
+      self._empty_queue_cache = (sig, now + 30.0)
+    else:
+      self._empty_queue_cache = None
     return automatic
 
   def sync_access(self) -> dict:
@@ -338,14 +375,10 @@ class StorageUploader(Uploader):
     if os.path.basename(path) in CENC_FILES:
       cenc = derive_cenc_key(unb64(active["key"]), self.owner, active["id"], path) if active else None
       # Plain MP4s keep the signed seek index and fragment hashes. Samples stay unencrypted.
-      with tempfile.NamedTemporaryFile(prefix=".asius-mp4-", suffix=".mp4", dir=os.path.dirname(os.path.abspath(self.root))) as temporary:
-        media, checksum, source_checksum, total_size = package_indexed_mp4(
-          fn, temporary.name, cenc, self.owner, path, key_id, self.keys,
-        )
-        with open(temporary.name, "rb") as source:
-          response = self.client.upload(path, source, total_size, checksum, content_type="video/mp4",
-                                        plaintext_length=media["plaintextLength"], source_checksum=source_checksum,
-                                        encryption=active is not None)
+      with open_packaged_mp4(fn, cenc, self.owner, path, key_id, self.keys) as (source, media, checksum, source_checksum, total_size):
+        response = self.client.upload(path, source, total_size, checksum, content_type="video/mp4",
+                                      plaintext_length=media["plaintextLength"], source_checksum=source_checksum,
+                                      encryption=active is not None)
       cloudlog.event("storage_upload_cenc" if active else "storage_upload_plain", key=key, path=path, fragments=len(media["fragments"]))
       return response
 
@@ -354,9 +387,11 @@ class StorageUploader(Uploader):
       plaintext = stream.read()
     finally:
       stream.close()
+    source_checksum = b64url(hashlib.sha256(plaintext).digest())
     data = encrypt_object(self.owner, path, plaintext, state) if active else plaintext
-    response = self.client.upload(path, io.BytesIO(data), len(data), b64url(hashlib.sha256(data).digest()), plaintext_length=len(plaintext),
-                                  source_checksum=b64url(hashlib.sha256(plaintext).digest()), encryption=active is not None)
+    checksum = source_checksum if data is plaintext else b64url(hashlib.sha256(data).digest())
+    response = self.client.upload(path, io.BytesIO(data), len(data), checksum, plaintext_length=len(plaintext),
+                                  source_checksum=source_checksum, encryption=active is not None)
     cloudlog.event("storage_upload_encrypted" if active else "storage_upload_plain", key=key, path=path, size=len(data))
     return response
 

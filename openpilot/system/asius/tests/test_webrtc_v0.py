@@ -1,13 +1,15 @@
 import asyncio
+import base64
 import json
 from typing import cast
 
-from openpilot.cereal import messaging
+from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.asius.bitrate import LivestreamBitrateController
 from openpilot.system.webrtc.device.video import LiveStreamVideoStreamTrack, V4L2_BUF_FLAG_KEYFRAME
 from openpilot.system.webrtc.helpers import StreamRequestBody
+from openpilot.system.webrtc.in_car import AsiusOutgoingMessageProxy, FIELDS, InCarTelemetry
 from openpilot.system.webrtc.webrtcd import ServerState, StreamSession, handle_get_stream, on_shutdown
 from teleoprtc.decoder import RtcpReceiverReport
 
@@ -101,6 +103,65 @@ class TestWebrtcV0(OpenpilotTestCase):
     assert put.call_count == 1
     track.request_keyframe(force=True)
     assert put.call_count == 2
+
+  def test_in_car_extract_service_matches_to_dict(self):
+    samples = [
+      ("narrowRoadCameraState", lambda m: setattr(m, "sensor", "os04c10")),
+      ("wideRoadCameraState", lambda m: setattr(m, "sensor", "os04c10")),
+      ("carState", lambda m: (setattr(m, "vEgo", 12.5), setattr(m, "leftBlinker", True))),
+      ("selfdriveState", lambda m: (
+        setattr(m, "enabled", True), setattr(m, "state", "enabled"),
+        setattr(m, "alertText1", "Pay attention"), setattr(m, "alertText2", "Look ahead"),
+        setattr(m, "alertSize", "mid"), setattr(m, "alertStatus", "userPrompt"),
+        setattr(m, "alertType", "driverDistracted"), setattr(m, "alertHudVisual", "steerRequired"),
+      )),
+      ("deviceState", lambda m: (
+        setattr(m, "deviceType", "v0"), setattr(m, "started", True),
+        setattr(m.usbState, "connected", True), setattr(m, "networkType", "wifi"),
+        setattr(m, "thermalStatus", "ok"), setattr(m, "gpuTempC", [42.0]),
+        setattr(m, "cpuTempC", [48.5, 49.0]), setattr(m, "freeSpacePercent", 81.25),
+      )),
+    ]
+    for name, populate in samples:
+      ev = log.Event.new_message()
+      ev.init(name)
+      populate(getattr(ev, name))
+      reader = getattr(ev, name).as_reader()
+      expected = {k: v for k, v in reader.to_dict().items() if k in FIELDS[name]}
+      assert InCarTelemetry._extract_service(name, reader, FIELDS[name]) == expected
+
+  def test_asius_outgoing_proxy_streams_can_and_car_params_fingerprint(self, mocker):
+    can_ev = log.Event.new_message()
+    can_ev.logMonoTime = 456
+    can_ev.valid = True
+    can_list = can_ev.init("can", 1)
+    can_list[0].address = 0x123
+    can_list[0].src = 1
+    can_list[0].dat = b"\x01\x02\x03"
+
+    cp_ev = log.Event.new_message()
+    cp_ev.logMonoTime = 789
+    cp_ev.valid = True
+    cp_ev.init("carParams")
+    cp_ev.carParams.carFingerprint = "TOYOTA_COROLLA_TSS2"
+
+    mocker.patch("openpilot.system.webrtc.in_car.messaging.sub_sock", return_value=mocker.Mock())
+    mocker.patch("openpilot.system.webrtc.in_car.messaging.recv_one_or_none", side_effect=[can_ev.as_reader(), None])
+    channel = mocker.Mock()
+    channel.is_open.return_value = True
+    proxy = AsiusOutgoingMessageProxy(["can", "carParams"])
+    mocker.patch.object(messaging.SubMaster, "update", side_effect=lambda _t: proxy.sm.update_msgs(0, [cp_ev]))
+    proxy.add_channel(channel)
+
+    proxy.update()
+    sent = [json.loads(call.args[0]) for call in channel.send.call_args_list]
+    assert sent[0] == {
+      "type": "can", "sequence": 1, "logMonoTime": "456", "valid": True, "encoding": "base64",
+      "data": [{"address": 0x123, "src": 1, "dat": base64.b64encode(b"\x01\x02\x03").decode("ascii")}],
+    }
+    assert sent[1] == {"type": "carParams", "logMonoTime": 789, "valid": True, "data": {"carFingerprint": "TOYOTA_COROLLA_TSS2"}}
+    proxy.acknowledge_can(1)
+    assert proxy.can_pending_bytes == 0
 
 
 class TestLivestreamBitrateController:

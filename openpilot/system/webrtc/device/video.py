@@ -98,8 +98,7 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
       if not self.video_enabled:
         if self._enabled_event is None:
           self._enabled_event = asyncio.Event()
-        if not self.video_enabled:
-          await self._enabled_event.wait()
+        await self._enabled_event.wait()
         continue
 
       assert self._sock is not None

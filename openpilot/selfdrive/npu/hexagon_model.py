@@ -1,10 +1,8 @@
 """The driving and driver monitoring models on the Hexagon DSP: pre-compiled big model in LFS, monitoring compiled at build time (compile_dsp.py)."""
 import base64
 import ctypes
-import fcntl
 import os
 import pickle
-import struct
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -22,10 +20,6 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
-DMA_BUF_SYNC = 0x40086200
-SYNC_READ, SYNC_END = 1, 4
-_DMA_SYNC_READ_START = struct.pack('Q', SYNC_READ)
-_DMA_SYNC_READ_END = struct.pack('Q', SYNC_READ | SYNC_END)
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
 
 
@@ -100,21 +94,6 @@ class DSPModel:
     return self.output
 
 
-class ReadableFrame:
-  """The bytes of a camera frame. The CPU cache needs a message before and after the read."""
-  def __init__(self, frame: VisionBuf | np.ndarray):
-    self.data, self.fd = frame.data, getattr(frame, 'fd', -1)
-
-  def __enter__(self) -> np.ndarray:
-    if self.fd >= 0:
-      fcntl.ioctl(self.fd, DMA_BUF_SYNC, _DMA_SYNC_READ_START)
-    return np.frombuffer(self.data, np.uint8)
-
-  def __exit__(self, *_) -> None:
-    if self.fd >= 0:
-      fcntl.ioctl(self.fd, DMA_BUF_SYNC, _DMA_SYNC_READ_END)
-
-
 class CameraSampler:
   """Nearest-neighbor warp of an NV12 frame, as in tinygrad's compile_warp.py. The addresses change only with the calibration."""
   def __init__(self, width, height):
@@ -172,12 +151,13 @@ class CameraSampler:
     if self.transform != (key := transform.tobytes()):
       self.calibrate(transform)
       self.transform = key
-    with ReadableFrame(frame) as data:
-      if (_GATHER_NV12_6CH is not None and data.size >= self.size and
-          out.dtype == np.uint8 and out.flags.c_contiguous and out.size == 6 * self.plane_len):
-        _GATHER_NV12_6CH(data.ctypes.data, self.y_idx.ctypes.data, self.uv_idx.ctypes.data, out.ctypes.data, self.plane_len)
-      else:
-        np.take(data[:self.size], self._addresses(), out=out, mode='clip')
+    # camerad owns VISIONBUF_SYNC_FROM_DEVICE before vipc_server->send(), so frames are CPU-coherent here.
+    data = np.frombuffer(frame.data, np.uint8)
+    if (_GATHER_NV12_6CH is not None and data.size >= self.size and
+        out.dtype == np.uint8 and out.flags.c_contiguous and out.size == 6 * self.plane_len):
+      _GATHER_NV12_6CH(data.ctypes.data, self.y_idx.ctypes.data, self.uv_idx.ctypes.data, out.ctypes.data, self.plane_len)
+    else:
+      np.take(data[:self.size], self._addresses(), out=out, mode='clip')
 
 
 class HexagonModelState:
@@ -294,13 +274,14 @@ class HexagonMonitoringState:
     if self.transform != (key := transform.tobytes()):
       self.calibrate(transform)
       self.transform = key
-    with ReadableFrame(buf) as data:
-      if self.stride == self.pixels.shape[1]:
-        n_lines = self.lines.stop - self.lines.start
-        np.copyto(self.pixels[:n_lines].ravel(), data[self.lines.start * self.stride : self.lines.stop * self.stride])
-      else:
-        image = data[:self.height * self.stride].reshape(self.height, self.stride)[self.lines, :self.width]
-        np.copyto(self.pixels[:len(image), :self.width], image)
+    # camerad owns VISIONBUF_SYNC_FROM_DEVICE before vipc_server->send(), so frames are CPU-coherent here.
+    data = np.frombuffer(buf.data, np.uint8)
+    if self.stride == self.pixels.shape[1]:
+      n_lines = self.lines.stop - self.lines.start
+      np.copyto(self.pixels[:n_lines].ravel(), data[self.lines.start * self.stride : self.lines.stop * self.stride])
+    else:
+      image = data[:self.height * self.stride].reshape(self.height, self.stride)[self.lines, :self.width]
+      np.copyto(self.pixels[:len(image), :self.width], image)
     self.calib[:] = calib
     output = self.model.run().copy()
     if not np.all(np.isfinite(output)):

@@ -88,7 +88,11 @@ class StreamSession:
     if len(body.bridge_services_in) > 0:
       self.incoming_bridge = CerealIncomingMessageProxy(self.shared_pub_master)
     if len(body.bridge_services_out) > 0:
-      self.outgoing_bridge = CerealOutgoingMessageProxy(body.bridge_services_out, self.video_enabled, self.raw)
+      if not self.raw and ("can" in body.bridge_services_out or "carParams" in body.bridge_services_out):
+        from openpilot.system.webrtc.in_car import AsiusOutgoingMessageProxy
+        self.outgoing_bridge = AsiusOutgoingMessageProxy(body.bridge_services_out, self.video_enabled, self.raw)
+      else:
+        self.outgoing_bridge = CerealOutgoingMessageProxy(body.bridge_services_out, self.video_enabled, self.raw)
 
     # async tasks helpers
     self.run_task: asyncio.Task | None = None
@@ -131,7 +135,7 @@ class StreamSession:
 
         match msg_type:
           case "canAck":
-            if self.outgoing_bridge is not None:
+            if self.outgoing_bridge is not None and hasattr(self.outgoing_bridge, "acknowledge_can"):
               self.outgoing_bridge.acknowledge_can(payload.get("sequence"))
           case "inCarState":
             identifier = payload.get("id")
@@ -139,7 +143,8 @@ class StreamSession:
                 and time.monotonic() - self.in_car_request_at >= 0.05):
               self.in_car_request_id = identifier
               self.in_car_request_at = time.monotonic()
-              self.stream.get_messaging_channel().send(json.dumps({"type": "inCarState", "id": identifier, "state": self.in_car_state.snapshot()}))
+              self.stream.get_messaging_channel().send(
+                json.dumps({"type": "inCarState", "id": identifier, "state": self.in_car_state.snapshot()}, separators=(",", ":")))
           case "livestreamCameraSwitch":
             # only needed for 1 track stream
             if len(self.video_tracks) == 1:

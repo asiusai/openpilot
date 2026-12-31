@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import os
 import struct
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -519,6 +520,7 @@ def _build_mp4_parts(
   # Keep zero-copy memoryview slices into `clear` for mdat payloads so packaging a 75 MB
   # segment never allocates a second 75 MB bytearray in RAM.
   fragment_parts: list[list[bytes | memoryview]] = [[]]
+  dropped_mfra = False
   for box in top_level:
     if box.type == b"moov" and cenc is not None:
       fragment_parts[-1].append(transform_moov_box(clear, box, cenc[1]))
@@ -526,18 +528,22 @@ def _build_mp4_parts(
       fragment_parts.append([transform_moof(clear, box, auxiliary[box.start]) if cenc is not None else clear_mv[box.start:box.end]])
     elif box.type != b"mfra":
       fragment_parts[-1].append(clear_mv[box.start:box.end])
+    else:
+      dropped_mfra = True
 
   if len(fragment_parts) < 2:
     raise InvalidRecordingError("packaged MP4 has no media fragments")
 
-  whole_hash = hashlib.sha256()
+  same_as_source = cenc is None and not dropped_mfra and top_level[-1].end == len(clear)
+  whole_hash = None if same_as_source else hashlib.sha256()
   fragments: list[dict[str, Any]] = []
   offset = 0
   for index, parts in enumerate(fragment_parts):
     frag_hash = hashlib.sha256()
     length = 0
     for part in parts:
-      whole_hash.update(part)
+      if whole_hash is not None:
+        whole_hash.update(part)
       frag_hash.update(part)
       length += len(part)
     fragments.append({
@@ -562,7 +568,7 @@ def _build_mp4_parts(
     "plaintextLength": len(clear),
     **({"discardedBytes": len(clear) - top_level[-1].end} if top_level[-1].end < len(clear) else {}),
     "storedLength": offset,
-    "checksumSha256": b64url(whole_hash.digest()),
+    "checksumSha256": source_checksum if whole_hash is None else b64url(whole_hash.digest()),
     "fragments": fragments,
   }
   return fragment_parts, offset, media, source_checksum
@@ -590,9 +596,75 @@ def _make_index_box(payload_length: int, media: dict[str, Any], owner: str, path
   return box.ljust(INDEX_BYTES, b"\0"), indexed
 
 
-def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None,
-                        owner: str, path: str, key_id: str | None, keys) -> tuple[dict[str, Any], str, str, int]:
-  """Package, sign, hash, and write an indexed MP4 in one pass without duplicating the payload in memory."""
+class _PartsReader:
+  """Read-only BinaryIO view over packaged MP4 memory slices without bouncing through a temp file."""
+  def __init__(self, parts: list[bytes | memoryview], total: int):
+    self._parts = parts
+    self._total = total
+    self._idx = 0
+    self._off = 0
+    self._pos = 0
+
+  def readable(self) -> bool:
+    return True
+
+  def seekable(self) -> bool:
+    return True
+
+  def tell(self) -> int:
+    return self._pos
+
+  def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+    if whence == os.SEEK_SET:
+      target = offset
+    elif whence == os.SEEK_CUR:
+      target = self._pos + offset
+    elif whence == os.SEEK_END:
+      target = self._total + offset
+    else:
+      raise ValueError("invalid whence")
+    if target < 0:
+      raise ValueError("negative seek position")
+    target = min(target, self._total)
+    self._pos = target
+    rem = target
+    for idx, part in enumerate(self._parts):
+      plen = len(part)
+      if rem < plen:
+        self._idx = idx
+        self._off = rem
+        return self._pos
+      rem -= plen
+    self._idx = len(self._parts)
+    self._off = 0
+    return self._pos
+
+  def read(self, size: int = -1) -> bytes:
+    if self._pos >= self._total or size == 0:
+      return b""
+    remaining = (self._total - self._pos) if (size is None or size < 0) else min(size, self._total - self._pos)
+    chunks: list[bytes | memoryview] = []
+    while remaining > 0 and self._idx < len(self._parts):
+      part = self._parts[self._idx]
+      avail = len(part) - self._off
+      take = avail if avail <= remaining else remaining
+      chunk = part[self._off:self._off + take]
+      self._off += take
+      self._pos += take
+      remaining -= take
+      if self._off == len(part):
+        self._idx += 1
+        self._off = 0
+      if not chunks and remaining == 0:
+        return bytes(chunk)
+      chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@contextmanager
+def open_packaged_mp4(source: str | Path, cenc: tuple[bytes, bytes] | None,
+                      owner: str, path: str, key_id: str | None, keys):
+  """Package, sign, and hash an indexed MP4 in memory and yield a streaming reader (zero temp-file I/O)."""
   source_path = Path(source)
   with source_path.open("rb") as f:
     size = os.fstat(f.fileno()).st_size
@@ -606,18 +678,29 @@ def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple
   try:
     fragment_parts, stored_length, media, source_checksum = _build_mp4_parts(clear, clear_mv, cenc)
     header, indexed = _make_index_box(stored_length, media, owner, path, key_id, keys)
+    flat_parts: list[bytes | memoryview] = [header]
     digest = hashlib.sha256()
     digest.update(header)
-    with open(destination, "wb") as dest:
-      dest.write(header)
-      for parts in fragment_parts:
-        for part in parts:
-          digest.update(part)
-          dest.write(part)
-    return indexed, b64url(digest.digest()), source_checksum, len(header) + stored_length
+    for parts in fragment_parts:
+      for part in parts:
+        digest.update(part)
+        flat_parts.append(part)
+    total_size = len(header) + stored_length
+    reader = cast(BinaryIO, _PartsReader(flat_parts, total_size))
+    yield reader, indexed, b64url(digest.digest()), source_checksum, total_size
   finally:
     for parts in fragment_parts:
       for part in parts:
         if isinstance(part, memoryview):
           part.release()
     clear_mv.release()
+
+
+def package_indexed_mp4(source: str | Path, destination: str | Path, cenc: tuple[bytes, bytes] | None,
+                        owner: str, path: str, key_id: str | None, keys) -> tuple[dict[str, Any], str, str, int]:
+  """Package, sign, hash, and write an indexed MP4 in one pass without duplicating the payload in memory."""
+  with open_packaged_mp4(source, cenc, owner, path, key_id, keys) as (reader, indexed, checksum, source_checksum, total_size):
+    with open(destination, "wb") as dest:
+      while chunk := reader.read(1 << 20):
+        dest.write(chunk)
+    return indexed, checksum, source_checksum, total_size

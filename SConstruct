@@ -344,4 +344,4 @@ AddPostAction(BUILD_TARGETS or [Dir('.')], prune_cache_dir)
 
 if ASIUS_HARDWARE:
   from openpilot.system.manager.build_stamp import register_build_stamp
-  register_build_stamp(env, not (COMMA_HARDWARE or ASIUS_HARDWARE) and not release)
+  register_build_stamp(env, False)

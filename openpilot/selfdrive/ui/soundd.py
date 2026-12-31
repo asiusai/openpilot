@@ -13,19 +13,13 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
-from openpilot.common.params import Params
-from openpilot.selfdrive.ui.voice_alerts import VoiceAlerts
-from openpilot.selfdrive.ui.pairing_speech import PairingSpeech
-from openpilot.selfdrive.v0.sound_shaping import shape_v0_sound, shape_v0_speech
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
 MIN_VOLUME = 0.1
-OFFROAD_SPEECH_VOLUME = 0.8
 ALERT_RAMP_TIME = 4 # seconds to ramp critical alerts to max volume
 ALERT_MAX_TIME = 8 # seconds before critical alerts switch to the max sound
-SOUND_FEEDBACK_HOLD_TIME = 0.4 # seconds after playback before resuming micd SPL tracking
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
 FILTER_DT = 1. / (micd.SAMPLE_RATE / micd.FFT_SAMPLES)
 
@@ -36,11 +30,6 @@ VOLUME_BASE = 20
 if HARDWARE.get_device_type() == "tizi":
   AMBIENT_DB = 30
   VOLUME_BASE = 10
-elif HARDWARE.get_device_type() == "v0":
-  # Match comma four micd road loudness (v0 DFSDM FOSR=50 vs c4 FOSR=55, -3.3 dB)
-  # and keep quiet-cabin alerts audible on the open-back 16x9 mm speaker (~4-7 dB quieter than c4).
-  AMBIENT_DB = 19
-  VOLUME_BASE = 5
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
 # internal sound keys, not AudibleAlerts
@@ -87,16 +76,10 @@ def check_selfdrive_timeout_alert(sm):
 class Soundd:
   def __init__(self):
     self.load_sounds()
-    self.params = Params()
-    speech_transform = shape_v0_speech if HARDWARE.get_device_type() == "v0" else None
-    self.voice = VoiceAlerts(self.params, transform=speech_transform)
-    self.pairing_speech = PairingSpeech(transform=speech_transform)
-    self.voice_critical = False
 
     self.current_alert = AudibleAlert.none
     self.current_sound = AudibleAlert.none
     self.current_volume = MIN_VOLUME
-    self.offroad_speech = False
     self.current_sound_frame = 0
 
     self.ramp_start_volume = MIN_VOLUME
@@ -104,30 +87,23 @@ class Soundd:
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
-    self.last_sound_time = -math.inf
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
-    cache: dict[str, np.ndarray] = {}
-    is_v0 = HARDWARE.get_device_type() == "v0"
 
     # Load all sounds
     for sound in sound_list:
       filename, _, _ = sound_list[sound]
-      if filename not in cache:
-        with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
-          assert wavefile.getnchannels() == 1
-          assert wavefile.getsampwidth() == 2
-          assert wavefile.getframerate() == SAMPLE_RATE
 
-          length = wavefile.getnframes()
-          samples = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
-          if is_v0:
-            samples = shape_v0_sound(samples)
-          cache[filename] = samples
-      self.loaded_sounds[sound] = cache[filename]
+      with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
+        assert wavefile.getnchannels() == 1
+        assert wavefile.getsampwidth() == 2
+        assert wavefile.getframerate() == SAMPLE_RATE
+
+        length = wavefile.getnframes()
+        self.loaded_sounds[sound] = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
 
   def get_sound_data(self, frames): # get "frames" worth of data from the current alert sound, looping when required
 
@@ -154,10 +130,7 @@ class Soundd:
           self.pending_stop = False
           break
 
-    critical = self.voice_critical or self.current_alert in critical_max_sounds
-    voice_volume = OFFROAD_SPEECH_VOLUME if self.offroad_speech else self.current_volume
-    mixed = self.voice.mix(ret * self.current_volume, voice_volume, critical)
-    return self.pairing_speech.mix(mixed, voice_volume, critical)
+    return ret * self.current_volume
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
@@ -184,10 +157,6 @@ class Soundd:
       self.current_sound_frame = 0
 
   def get_audible_alert(self, sm):
-    if sm.seen['deviceState'] and not sm['deviceState'].started:
-      self.update_alert(AudibleAlert.none)
-      self.selfdrive_timeout_alert = False
-      return
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
       self.update_alert(new_alert)
@@ -202,16 +171,6 @@ class Soundd:
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
     return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
 
-  def update_volume(self, weighted_db: float, now: float) -> None:
-    playing = self.current_alert != AudibleAlert.none or self.voice.playing or self.pairing_speech.playing
-    if playing:
-      self.last_sound_time = now
-      return
-    if now - self.last_sound_time < SOUND_FEEDBACK_HOLD_TIME:
-      return
-    self.spl_filter_weighted.update(weighted_db)
-    self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
-
   @retry(attempts=10, delay=3)
   def get_stream(self, sd):
     # reload sounddevice to reinitialize portaudio
@@ -224,7 +183,7 @@ class Soundd:
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'deviceState'])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure'])
 
     with self.get_stream(sd) as stream:
       rk = Ratekeeper(20)
@@ -233,21 +192,13 @@ class Soundd:
       while True:
         sm.update(0)
 
-        now = time.monotonic()
-        # freeze SPL filter and volume during alerts and their acoustic/FFT tail to avoid mic feedback
-        if self.current_alert != AudibleAlert.none or self.voice.playing or self.pairing_speech.playing:
-          self.last_sound_time = now
+        # freeze volume during alerts to avoid mic feedback increasing volume
         if sm.updated['soundPressure']:
-          self.update_volume(float(sm["soundPressure"].soundPressureWeightedDb), now)
+          self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
+          if self.current_alert == AudibleAlert.none:
+            self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
         self.get_audible_alert(sm)
-        onroad = sm['deviceState'].started if sm.seen['deviceState'] else not self.params.get_bool("IsOffroad")
-        self.offroad_speech = not onroad
-        state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] and now - sm.recv_time['selfdriveState'] < 1. else None
-        self.voice_critical = (self.current_alert in critical_max_sounds or
-                               (onroad and state is not None and state.alertStatus == log.SelfdriveState.AlertStatus.critical))
-        self.voice.update(state, onroad, self.voice_critical, now)
-        self.pairing_speech.update(onroad, self.voice_critical, now)
 
         if self.current_alert in critical_max_sounds:
           elapsed = time.monotonic() - self.ramp_start_time

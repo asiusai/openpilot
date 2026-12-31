@@ -225,7 +225,20 @@ def write_build_stamp(
   return out_path
 
 
-def register_build_stamp(env, default_extras: bool) -> None:
+def prepare_build(hardware, basedir: str | Path) -> None:
+  import atexit
+  import subprocess
+  try:
+    os.unlink(os.path.join(basedir, STAMP_FILENAME))
+  except FileNotFoundError:
+    pass
+  # Uncap all 8 cores to hardware max clocks during offroad builds (fall back on older VamOS).
+  if subprocess.run(["sudo", "-n", "/usr/bin/vamos-hardware", "power-save", "full"], check=False).returncode != 0:
+    hardware.set_power_save(False)
+  atexit.register(hardware.set_power_save, False)
+
+
+def register_build_stamp(env, default_extras: bool = False) -> None:
   import atexit
   import SCons.Node.FS
   from SCons.Script import BUILD_TARGETS, GetBuildFailures, GetOption

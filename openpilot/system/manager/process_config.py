@@ -114,7 +114,7 @@ procs = [
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, enabled=not ASIUS_HARDWARE),
-  PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", sound),
+  PythonProcess("soundd", "openpilot.selfdrive.v0.soundd" if ASIUS_HARDWARE else "openpilot.selfdrive.ui.soundd", sound),
   PythonProcess("ledd", "openpilot.selfdrive.v0.ledd", always_run, enabled=ASIUS_HARDWARE),
   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
   NativeProcess("_pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run, enabled=False),
