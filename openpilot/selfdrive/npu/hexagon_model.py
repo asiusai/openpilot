@@ -1,5 +1,6 @@
 """The driving and driver monitoring models on the Hexagon DSP: pre-compiled big model in LFS, monitoring compiled at build time (compile_dsp.py)."""
 import base64
+import ctypes
 import fcntl
 import os
 import pickle
@@ -24,6 +25,23 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 DMA_BUF_SYNC = 0x40086200
 SYNC_READ, SYNC_END = 1, 4
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
+
+
+def _load_camera_sampler():
+  lib_path = Path(__file__).resolve().parent / 'libcamera_sampler.so'
+  if not lib_path.is_file():
+    return None
+  try:
+    lib = ctypes.CDLL(str(lib_path))
+    fn = lib.gather_nv12_6ch
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = None
+    return fn
+  except OSError:
+    return None
+
+
+_GATHER_NV12_6CH = _load_camera_sampler()
 
 
 def model_path(name: str) -> Path:
@@ -103,8 +121,11 @@ class CameraSampler:
     self.size = self.stride * (self.y_height + self.uv_height)
     self.transform: bytes | None = None
     w, h = MEDMODEL_INPUT_SIZE
+    self.plane_len = (h // 2) * (w // 2)
     self.columns, self.rows = np.arange(w // 2, dtype=np.float32), np.arange(h // 2, dtype=np.float32)
-    self.addresses = np.empty((6, h // 2, w // 2), np.intp)
+    self.y_idx = np.empty((4, h // 2, w // 2), np.uint32)
+    self.uv_idx = np.empty((h // 2, w // 2), np.uint32)
+    self._fallback_addresses: np.ndarray | None = None
     assert self.size < 1 << 24
     self.work = [np.empty((h // 2, w // 2), np.float32) for _ in range(3)]
 
@@ -121,26 +142,40 @@ class CameraSampler:
     return xs, ys
 
   def calibrate(self, transform):
-    m, a = transform.astype(np.float32), self.addresses
+    m = transform.astype(np.float32)
     for plane, (dx, dy) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
       x, y = self.source(m, self.columns * 2 + dx, self.rows * 2 + dy, self.width, self.height)
       y *= self.stride
       y += x
-      a[plane] = y
+      self.y_idx[plane] = y
     x, y = self.source(m * np.array([[1, 1, .5], [1, 1, .5], [2, 2, 1]], np.float32), self.columns, self.rows, self.width // 2, self.height // 2)
     y += self.y_height
     y *= self.stride
     y += x
     y += x
-    a[4] = y
-    np.add(a[4], 1, out=a[5])
+    self.uv_idx[:] = y
+    assert int(self.y_idx.max()) < self.size and int(self.uv_idx.max()) + 1 < self.size
+    self._fallback_addresses = None
+
+  def _addresses(self) -> np.ndarray:
+    if self._fallback_addresses is None:
+      a = np.empty((6, *self.uv_idx.shape), np.intp)
+      a[:4] = self.y_idx
+      a[4] = self.uv_idx
+      np.add(a[4], 1, out=a[5])
+      self._fallback_addresses = a
+    return self._fallback_addresses
 
   def run(self, frame: VisionBuf | np.ndarray, transform: np.ndarray, out: np.ndarray) -> None:
     if self.transform != (key := transform.tobytes()):
       self.calibrate(transform)
       self.transform = key
     with ReadableFrame(frame) as data:
-      np.take(data[:self.size], self.addresses, out=out, mode='clip')
+      if (_GATHER_NV12_6CH is not None and data.size >= self.size and
+          out.dtype == np.uint8 and out.flags.c_contiguous and out.size == 6 * self.plane_len):
+        _GATHER_NV12_6CH(data.ctypes.data, self.y_idx.ctypes.data, self.uv_idx.ctypes.data, out.ctypes.data, self.plane_len)
+      else:
+        np.take(data[:self.size], self._addresses(), out=out, mode='clip')
 
 
 class HexagonModelState:

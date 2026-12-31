@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -169,6 +170,11 @@ bool VenusEncoder::initialize() {
   fd = open_venus_encoder();
   if (fd < 0) {
     LOGE("Qualcomm Venus encoder device not found (Linux must boot at EL2)");
+    return false;
+  }
+  wakeup_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (wakeup_fd < 0) {
+    LOGE("Venus encoder eventfd failed: %d (%s)", errno, strerror(errno));
     return false;
   }
 
@@ -342,14 +348,31 @@ void VenusEncoder::cleanup() {
   }
   input_slots.clear();
   in_flight_inputs = 0;
+  if (wakeup_fd >= 0) {
+    close(wakeup_fd);
+    wakeup_fd = -1;
+  }
   close(fd);
   fd = -1;
   valid = false;
 }
 
+void VenusEncoder::wake_dequeue() {
+  if (wakeup_fd < 0)
+    return;
+  const uint64_t one = 1;
+  ssize_t ret = write(wakeup_fd, &one, sizeof(one));
+  (void)ret;
+}
+
 void VenusEncoder::encoder_open() {
   if (!valid || is_open)
     return;
+  if (wakeup_fd >= 0) {
+    uint64_t drained = 0;
+    while (read(wakeup_fd, &drained, sizeof(drained)) > 0) {
+    }
+  }
   stop_dequeue = false;
   counter = 0;
   ++segment_num;
@@ -562,8 +585,12 @@ void VenusEncoder::dequeue_handler() {
   uint32_t index = 0;
 
   while (!stop_dequeue || outstanding.load() > 0) {
-    struct pollfd poll_fd = {.fd = fd, .events = POLLIN | POLLOUT};
-    int ret = poll(&poll_fd, 1, 100);
+    struct pollfd poll_fds[2] = {
+        {.fd = fd, .events = POLLIN | POLLOUT},
+        {.fd = wakeup_fd, .events = POLLIN},
+    };
+    const nfds_t nfds = wakeup_fd >= 0 ? 2 : 1;
+    int ret = poll(poll_fds, nfds, 100);
     if (ret < 0) {
       if (errno != EINTR)
         LOGE("Venus encoder poll failed: %d (%s)", errno, strerror(errno));
@@ -572,7 +599,14 @@ void VenusEncoder::dequeue_handler() {
     if (ret == 0)
       continue;
 
-    if (poll_fd.revents & POLLIN) {
+    if (nfds == 2 && (poll_fds[1].revents & POLLIN)) {
+      uint64_t drained = 0;
+      while (read(wakeup_fd, &drained, sizeof(drained)) > 0) {
+      }
+    }
+
+    const short revents = poll_fds[0].revents;
+    if (revents & POLLIN) {
       while (true) {
         struct v4l2_plane plane = {};
         auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, plane);
@@ -581,7 +615,11 @@ void VenusEncoder::dequeue_handler() {
         VisionIpcBufExtra extra;
         if (buffer.index >= capture_buffers.size()) {
           LOGE("Venus encoder returned invalid capture index %u", buffer.index);
-          outstanding = 0;
+          {
+            std::scoped_lock lk(input_lock);
+            outstanding = 0;
+          }
+          input_cv.notify_all();
           stop_dequeue = true;
           break;
         }
@@ -636,23 +674,36 @@ void VenusEncoder::dequeue_handler() {
           }
           publisher_publish(segment_num, index++, extra, flags, header, kj::arrayPtr(payload, payload_size));
         }
-        if (outstanding.load() > 0)
-          outstanding.fetch_sub(1);
+        {
+          std::scoped_lock lk(input_lock);
+          if (outstanding.load() > 0)
+            outstanding.fetch_sub(1);
+        }
+        if (outstanding.load() == 0 && in_flight_inputs.load() == 0)
+          input_cv.notify_all();
         if (!queue_capture_buffer(buffer.index)) {
-          outstanding = 0;
+          {
+            std::scoped_lock lk(input_lock);
+            outstanding = 0;
+          }
+          input_cv.notify_all();
           stop_dequeue = true;
         }
       }
     }
 
-    if (poll_fd.revents & POLLOUT) {
+    if (revents & POLLOUT) {
       while (true) {
         struct v4l2_plane plane = {};
         auto buffer = venus_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, plane);
         if (!try_dequeue(fd, buffer)) break;
         if (buffer.index >= input_slots.size()) {
           LOGE("Venus encoder returned invalid input index %u", buffer.index);
-          outstanding = 0;
+          {
+            std::scoped_lock lk(input_lock);
+            outstanding = 0;
+          }
+          input_cv.notify_all();
           stop_dequeue = true;
           break;
         }
@@ -660,9 +711,9 @@ void VenusEncoder::dequeue_handler() {
       }
     }
 
-    if (poll_fd.revents & (POLLERR | POLLNVAL)) {
+    if (revents & (POLLERR | POLLNVAL)) {
       LOGE("Venus encoder %s poll error: 0x%x", encoder_info.publish_name,
-           poll_fd.revents);
+           revents);
       std::abort();
     }
   }
@@ -672,10 +723,12 @@ void VenusEncoder::encoder_close() {
   if (!is_open)
     return;
 
-  for (int i = 0;
-       i < 200 && (outstanding.load() > 0 || in_flight_inputs.load() > 0);
-       ++i)
-    util::sleep_for(10);
+  {
+    std::unique_lock lk(input_lock);
+    input_cv.wait_for(lk, std::chrono::milliseconds(2000), [this] {
+      return outstanding.load() == 0 && in_flight_inputs.load() == 0;
+    });
+  }
   bool timed_out = false;
   if (outstanding.load() > 0 || in_flight_inputs.load() > 0) {
     LOGE("Venus encoder %s close timed out with %u frames outstanding and "
@@ -686,6 +739,7 @@ void VenusEncoder::encoder_close() {
     timed_out = true;
   }
   stop_dequeue = true;
+  wake_dequeue();
   if (dequeue_thread.joinable())
     dequeue_thread.join();
   if (timed_out) {

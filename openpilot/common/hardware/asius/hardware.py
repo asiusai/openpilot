@@ -16,6 +16,30 @@ class HardwareAsius(HardwareComma):
   def get_device_type(self):
     return "v0"
 
+  def get_screen_brightness(self):
+    return 0
+
+  def get_current_power_draw(self):
+    return 0
+
+  def get_som_power_draw(self):
+    return 0
+
+  def get_modem_state(self) -> dict:
+    return {}
+
+  def get_modem_temperatures(self):
+    return []
+
+  def get_modem_data_usage(self):
+    return -1, -1
+
+  def get_network_info(self):
+    return None
+
+  def get_network_metered(self, network_type) -> bool:
+    return network_type not in (NetworkType.none, NetworkType.wifi, NetworkType.ethernet)
+
   def get_network_type(self):
     try:
       if (iface := get_default_route_iface()):

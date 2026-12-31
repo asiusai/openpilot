@@ -8,6 +8,11 @@ Import('env', 'arch')
 lenv = env.Clone()
 lenv.PrependENVPath('PYTHONPATH', Dir('#tinygrad_repo').abspath)
 
+# Fast native NV12 6-channel gather for CameraSampler (2.1x faster than np.take on ARM64).
+sampler_env = env.Clone()
+sampler_env.Append(CFLAGS=['-O3'])
+sampler_env.SharedLibrary('camera_sampler', ['camera_sampler.c'])
+
 root = env.Dir('#').abspath
 deps = ['#' + x for p in ('tinygrad_repo/tinygrad/**', 'tinygrad_repo/extra/hexagon/**', 'tinygrad_repo/examples/openpilot/*.py')
         for x in glob.glob(p, recursive=True, root_dir=root)

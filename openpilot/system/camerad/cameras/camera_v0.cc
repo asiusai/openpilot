@@ -89,6 +89,7 @@ struct VfeDmiCmd {
 #define VFE_WRITE_REGS _IOW(VFE_IOC_MAGIC, 1, struct VfeWriteRegsCmd)
 #define VFE_WRITE_DMI _IOW(VFE_IOC_MAGIC, 2, struct VfeDmiCmd)
 #define VFE_REG_UPDATE _IO(VFE_IOC_MAGIC, 6)
+#define VFE_SET_UV_OFFSET _IOW(VFE_IOC_MAGIC, 10, uint32_t)
 
 // The mainline CAMSS graph links VFE_LINE_PIX from CSID source pad 4.
 // The CSID-gen2 driver still programs that PIX/IPP path for sensor VC0.
@@ -483,7 +484,11 @@ public:
   bool streaming = false;
   uint64_t last_capture_timestamp = 0;
 
-  int n_bufs = 4;
+  static constexpr int kVfeQueueDepth = 4;
+  int n_bufs = kVfeQueueDepth;
+  bool zero_copy = false;
+  int next_queue_idx = 0;
+  std::vector<VisionBuf *> vipc_buffers;
   std::unique_ptr<VisionBuf[]> vfe_buffers;
 
   uint32_t output_width = 0, output_height = 0;
@@ -503,6 +508,7 @@ public:
   void stop_streaming();
   int dequeue_frame(uint64_t *timestamp);
   void queue_frame(int index);
+  void queue_next_frame(int dequeued_idx);
   void set_exposure(int exposure_time, int gain_idx, bool dc_gain_enabled);
 
   VisionIpcServer *vipc_server = nullptr;
@@ -802,9 +808,40 @@ void OneCamera::camera_open(VisionIpcServer *v) {
     return;
   }
 
-  // V4L2 buffers for normal VFE PIX NV12 frames.
+  v->create_buffers_with_sizes(stream_type, VIPC_BUFFER_COUNT,
+                               output_width, output_height,
+                               vipc_yuv_size, vipc_stride, vipc_uv_offset);
+
+  // Capture directly into the VisionIPC DMABUF ring when VFE supports Venus's
+  // stride and aligned UV offset (avoids the private VFE ring and per-frame copy).
+  if (stride == vipc_stride && ioctl(video_fd, VFE_SET_UV_OFFSET, &vipc_uv_offset) == 0) {
+    struct v4l2_requestbuffers req = {};
+    req.count = VIPC_BUFFER_COUNT;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    req.memory = V4L2_MEMORY_DMABUF;
+    if (ioctl(video_fd, VIDIOC_REQBUFS, &req) == 0 && (int)req.count == VIPC_BUFFER_COUNT) {
+      zero_copy = true;
+      n_bufs = req.count;
+      vipc_buffers.resize(n_bufs);
+      for (int i = 0; i < n_bufs; i++) {
+        vipc_buffers[i] = v->get_buffer(stream_type, i);
+      }
+      LOG("cam %d: VIPC buffers created (VFE PIX zero-copy DMABUF NV12, %ux%u, scale=%d, %u bytes, stride=%u, uv_offset=%u)",
+          cam_idx, output_width, output_height, output_scale, vipc_yuv_size, vipc_stride, vipc_uv_offset);
+      return;
+    }
+    struct v4l2_requestbuffers free_req = {};
+    free_req.count = 0;
+    free_req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    free_req.memory = V4L2_MEMORY_DMABUF;
+    ioctl(video_fd, VIDIOC_REQBUFS, &free_req);
+    uint32_t zero_uv = 0;
+    ioctl(video_fd, VFE_SET_UV_OFFSET, &zero_uv);
+  }
+
+  // Fallback for older kernels: capture into a private VFE ring and normalize into VisionIPC.
   struct v4l2_requestbuffers req = {};
-  req.count = n_bufs;
+  req.count = kVfeQueueDepth;
   req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   req.memory = V4L2_MEMORY_DMABUF;
   int reqbufs_ret = ioctl(video_fd, VIDIOC_REQBUFS, &req);
@@ -815,17 +852,10 @@ void OneCamera::camera_open(VisionIpcServer *v) {
   }
   n_bufs = req.count;
 
-  // The Dragon VFE requires a wider native capture stride than the standard
-  // Venus NV12 layout used by comma's VisionIPC consumers. Capture into a
-  // private VFE ring, then publish normalized buffers below.
   vfe_buffers = std::make_unique<VisionBuf[]>(n_bufs);
   for (int i = 0; i < n_bufs; i++) {
     vfe_buffers[i].allocate(yuv_size);
   }
-
-  v->create_buffers_with_sizes(stream_type, VIPC_BUFFER_COUNT,
-                               output_width, output_height,
-                               vipc_yuv_size, vipc_stride, vipc_uv_offset);
 
   LOG("cam %d: VIPC buffers created (VFE PIX V4L2 DMABUF NV12, %ux%u, scale=%d, %u bytes, stride=%u; VFE stride=%u)",
       cam_idx, output_width, output_height, output_scale, vipc_yuv_size, vipc_stride, stride);
@@ -834,9 +864,11 @@ void OneCamera::camera_open(VisionIpcServer *v) {
 void OneCamera::queue_all_buffers() {
   if (!enabled) return;
 
-  for (int i = 0; i < n_bufs; i++) {
+  const int count = zero_copy ? std::min(kVfeQueueDepth, n_bufs) : n_bufs;
+  for (int i = 0; i < count; i++) {
     queue_frame(i);
   }
+  next_queue_idx = count % n_bufs;
 }
 
 void OneCamera::stream_on() {
@@ -885,10 +917,19 @@ void OneCamera::queue_frame(int index) {
   vbuf.index = index;
   vbuf.length = 1;
   vbuf.m.planes = planes;
-  planes[0].m.fd = vfe_buffers[index].fd;
-  planes[0].length = yuv_size;
+  planes[0].m.fd = zero_copy ? vipc_buffers[index]->fd : vfe_buffers[index].fd;
+  planes[0].length = zero_copy ? vipc_yuv_size : yuv_size;
   int ret = ioctl(video_fd, VIDIOC_QBUF, &vbuf);
   if (ret != 0) LOGE("cam %d: QBUF idx=%d failed: %d (%s)", cc.camera_num, index, errno, strerror(errno));
+}
+
+void OneCamera::queue_next_frame(int dequeued_idx) {
+  if (zero_copy) {
+    queue_frame(next_queue_idx);
+    next_queue_idx = (next_queue_idx + 1) % n_bufs;
+  } else {
+    queue_frame(dequeued_idx);
+  }
 }
 
 int OneCamera::dequeue_frame(uint64_t *timestamp) {
@@ -936,6 +977,7 @@ void OneCamera::camera_close() {
     }
     vfe_buffers.reset();
   }
+  vipc_buffers.clear();
 }
 
 class CameraState : public AutoExposure {
@@ -1000,7 +1042,7 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector
   const uint64_t timestamp_eof = timestamp;
   timestamp -= camera.sensor->readout_time_ns;
 
-  VisionBuf *capture = &camera.vfe_buffers[buf_idx];
+  VisionBuf *capture = camera.zero_copy ? camera.vipc_buffers[buf_idx] : &camera.vfe_buffers[buf_idx];
   capture->sync(VISIONBUF_SYNC_FROM_DEVICE);
   const uint8_t *nv12 = (const uint8_t *)capture->addr;
   float grey = 0.5f;
@@ -1010,22 +1052,25 @@ void CameraState::process_pix_frame(int buf_idx, uint64_t timestamp, std::vector
   update_camera_exposure(grey, pending_regs);
   if (!publish) return;
 
-  VisionBuf *vb = camera.vipc_server->get_buffer(camera.stream_type);
-  uint8_t *published = (uint8_t *)vb->addr;
-  if (camera.stride == camera.vipc_stride) {
-    memcpy(published, nv12, (size_t)camera.stride * camera.output_height);
-    memcpy(published + camera.vipc_uv_offset, nv12 + camera.uv_offset,
-           (size_t)camera.stride * (camera.output_height / 2));
-  } else {
-    for (uint32_t y = 0; y < camera.output_height; y++) {
-      memcpy(published + y * camera.vipc_stride, nv12 + y * camera.stride, camera.output_width);
+  VisionBuf *vb = capture;
+  if (!camera.zero_copy) {
+    vb = camera.vipc_server->get_buffer(camera.stream_type);
+    uint8_t *published = (uint8_t *)vb->addr;
+    if (camera.stride == camera.vipc_stride) {
+      memcpy(published, nv12, (size_t)camera.stride * camera.output_height);
+      memcpy(published + camera.vipc_uv_offset, nv12 + camera.uv_offset,
+             (size_t)camera.stride * (camera.output_height / 2));
+    } else {
+      for (uint32_t y = 0; y < camera.output_height; y++) {
+        memcpy(published + y * camera.vipc_stride, nv12 + y * camera.stride, camera.output_width);
+      }
+      for (uint32_t y = 0; y < camera.output_height / 2; y++) {
+        memcpy(published + camera.vipc_uv_offset + y * camera.vipc_stride,
+               nv12 + camera.uv_offset + y * camera.stride, camera.output_width);
+      }
     }
-    for (uint32_t y = 0; y < camera.output_height / 2; y++) {
-      memcpy(published + camera.vipc_uv_offset + y * camera.vipc_stride,
-             nv12 + camera.uv_offset + y * camera.stride, camera.output_width);
-    }
+    vb->sync(VISIONBUF_SYNC_TO_DEVICE);
   }
-  vb->sync(VISIONBUF_SYNC_TO_DEVICE);
 
   VisionIpcBufExtra extra = {frame_id, timestamp, timestamp_eof};
   vb->set_frame_id(frame_id);
@@ -1132,8 +1177,17 @@ void camerad_thread() {
     poll_fds.push_back({cam->camera.enabled ? cam->camera.video_fd : -1, POLLIN, 0});
   }
 
-  std::vector<i2c_random_wr_payload> pending_regs;
-  pending_regs.reserve(16);
+  struct DeferredSensorWrite {
+    CameraState *cam;
+    FrameClockLock *vts_lock;
+    std::vector<i2c_random_wr_payload> regs;
+  };
+  std::vector<DeferredSensorWrite> deferred_writes;
+  deferred_writes.reserve(cams.size());
+  for (auto &cam : cams) {
+    deferred_writes.push_back({cam.get(), nullptr, {}});
+    deferred_writes.back().regs.reserve(16);
+  }
 
   while (!do_exit) {
     // Wait for whichever camera finishes first, without delaying ready frames
@@ -1143,93 +1197,110 @@ void camerad_thread() {
       continue;
     }
     const uint64_t poll_now = nanos_since_boot();
-    for (size_t i = 0; i < cams.size(); i++) {
-      auto &cam = cams[i];
-      if (poll_now - cam->last_frame_ns >= camera_reconnect_timeout_ns) {
-        LOGE("cam %d: no frames for 30 seconds; restarting camerad to re-probe hardware",
-             cam->camera.cc.camera_num);
-        return;
+    bool has_deferred_writes = false;
+    // Drain all ready frames (including a synchronized peer arriving during
+    // processing) before issuing blocking CCI I2C exposure/VTS writes.
+    for (int pass = 0; pass < 2; pass++) {
+      if (pass == 1 && (!has_deferred_writes || poll(poll_fds.data(), poll_fds.size(), 0) <= 0)) {
+        break;
       }
-      if (!cam->camera.enabled || !(poll_fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
+      for (size_t i = 0; i < cams.size(); i++) {
+        auto &cam = cams[i];
+        if (pass == 0 && poll_now - cam->last_frame_ns >= camera_reconnect_timeout_ns) {
+          LOGE("cam %d: no frames for 30 seconds; restarting camerad to re-probe hardware",
+               cam->camera.cc.camera_num);
+          return;
+        }
+        if (!cam->camera.enabled || !(poll_fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
 
-      uint64_t timestamp;
-      int buf_idx = (poll_fds[i].revents & POLLIN) ? cam->camera.dequeue_frame(&timestamp) : -EIO;
-      if (buf_idx < 0) {
-        if (buf_idx != -EAGAIN && buf_idx != -ETIMEDOUT) {
-          cloudlog_rl(2, 100, CLOUDLOG_WARNING, "cam %d: dequeue failed: %d (%s)", cam->camera.cc.camera_num, -buf_idx, strerror(-buf_idx));
-          usleep(1000);
+        uint64_t timestamp;
+        int buf_idx = (poll_fds[i].revents & POLLIN) ? cam->camera.dequeue_frame(&timestamp) : -EIO;
+        if (buf_idx < 0) {
+          if (buf_idx != -EAGAIN && buf_idx != -ETIMEDOUT) {
+            cloudlog_rl(2, 100, CLOUDLOG_WARNING, "cam %d: dequeue failed: %d (%s)", cam->camera.cc.camera_num, -buf_idx, strerror(-buf_idx));
+            usleep(1000);
+          }
+          continue;
         }
-        continue;
-      }
 
-      cam->last_frame_ns = nanos_since_boot();
-      // Frame timestamps are on the slewed clock. Move them to the raw clock of the frame clock.
-      const int64_t sof_raw_ns = raw_clock_ns() - ((int64_t)cam->last_frame_ns - (int64_t)timestamp) -
-                                 (int64_t)cam->camera.sensor->readout_time_ns;
-      const int lock_idx = cam.get() == lock_cam[0] ? 0 : (cam.get() == lock_cam[1] ? 1 : -1);
-      bool publish_after_frame = false;
-      pending_regs.clear();
-      FrameClockLock *vts_lock = nullptr;
-      if (lock_idx >= 0 && sync.enabled) {
-        sync.on_frame(lock_idx, sof_raw_ns, pending_regs);
-        if (!pending_regs.empty()) vts_lock = &sync.cam[lock_idx];
-        // The driver lock can complete between road and wide frames, so test the state, not a change.
-        if (!pair_started && !sync.acquiring()) {
-          // Start publishing with a pair: two captures within half a period get the same frame ID.
-          CameraState *other = lock_cam[1 - lock_idx];
-          const bool other_delivered = std::llabs((int64_t)timestamp - (int64_t)other->last_capture_eof) < FrameClock::PERIOD_NS / 2;
-          // Frame ID of this frame's pair. With a driver camera it is the ID of the driver frame of the same tick,
-          // as on comma devices. That frame ends later: half a period, less the shorter driver readout.
-          uint32_t pair_id = other_delivered ? other->frame_id : cam->frame_id + 1;
-          if (driver_cam != nullptr && driver_cam->last_capture_eof != 0) {
-            const int64_t lag = FrameClock::PERIOD_NS / 2 + (int64_t)driver_cam->camera.sensor->readout_time_ns -
-                                (int64_t)cam->camera.sensor->readout_time_ns;
-            const int64_t since_driver = (int64_t)timestamp - (int64_t)driver_cam->last_capture_eof;
-            pair_id = driver_cam->frame_id + (uint32_t)std::llround((double)(since_driver + lag) / FrameClock::PERIOD_NS);
+        cam->last_frame_ns = nanos_since_boot();
+        // Frame timestamps are on the slewed clock. Move them to the raw clock of the frame clock.
+        const int64_t sof_raw_ns = raw_clock_ns() - ((int64_t)cam->last_frame_ns - (int64_t)timestamp) -
+                                   (int64_t)cam->camera.sensor->readout_time_ns;
+        const int lock_idx = cam.get() == lock_cam[0] ? 0 : (cam.get() == lock_cam[1] ? 1 : -1);
+        bool publish_after_frame = false;
+        auto &pending = deferred_writes[i];
+        pending.regs.clear();
+        pending.vts_lock = nullptr;
+        if (lock_idx >= 0 && sync.enabled) {
+          sync.on_frame(lock_idx, sof_raw_ns, pending.regs);
+          if (!pending.regs.empty()) pending.vts_lock = &sync.cam[lock_idx];
+          // The driver lock can complete between road and wide frames, so test the state, not a change.
+          if (!pair_started && !sync.acquiring()) {
+            // Start publishing with a pair: two captures within half a period get the same frame ID.
+            CameraState *other = lock_cam[1 - lock_idx];
+            const bool other_delivered = std::llabs((int64_t)timestamp - (int64_t)other->last_capture_eof) < FrameClock::PERIOD_NS / 2;
+            // Frame ID of this frame's pair. With a driver camera it is the ID of the driver frame of the same tick,
+            // as on comma devices. That frame ends later: half a period, less the shorter driver readout.
+            uint32_t pair_id = other_delivered ? other->frame_id : cam->frame_id + 1;
+            if (driver_cam != nullptr && driver_cam->last_capture_eof != 0) {
+              const int64_t lag = FrameClock::PERIOD_NS / 2 + (int64_t)driver_cam->camera.sensor->readout_time_ns -
+                                  (int64_t)cam->camera.sensor->readout_time_ns;
+              const int64_t since_driver = (int64_t)timestamp - (int64_t)driver_cam->last_capture_eof;
+              pair_id = driver_cam->frame_id + (uint32_t)std::llround((double)(since_driver + lag) / FrameClock::PERIOD_NS);
+            }
+            cam->frame_id = pair_id - 1;  // process_pix_frame increments it
+            if (other_delivered) {
+              // The other camera already delivered this pair unpublished: start with the next pair.
+              other->frame_id = pair_id;
+              publish_after_frame = true;
+            } else {
+              // The other camera's next frame is this frame's pair.
+              other->frame_id = pair_id - 1;
+              lock_cam[0]->publish = lock_cam[1]->publish = true;
+            }
+            pair_started = true;
+            pair_first_id = pair_id + publish_after_frame;
+            LOG("frame clock: publishing road and wide from frame %u", pair_first_id);
           }
-          cam->frame_id = pair_id - 1;  // process_pix_frame increments it
-          if (other_delivered) {
-            // The other camera already delivered this pair unpublished: start with the next pair.
-            other->frame_id = pair_id;
-            publish_after_frame = true;
-          } else {
-            // The other camera's next frame is this frame's pair.
-            other->frame_id = pair_id - 1;
-            lock_cam[0]->publish = lock_cam[1]->publish = true;
+        } else if (cam.get() == driver_cam && sync.enabled) {
+          const int64_t phase = sync.on_driver_frame(sof_raw_ns, pending.regs);
+          if (!pending.regs.empty()) pending.vts_lock = &sync.driver;
+          if (!cam->publish) {
+            // Publish once the driver lock holds and road and wide have started; all three then share frame IDs.
+            const bool ready = sync.driver.locked && pair_started && cam->frame_id + 1 >= pair_first_id;
+            if (ready || sync.driver.failed || ++driver_held >= 2 * FrameSync::ACQUIRE_TIMEOUT_FRAMES) {
+              cam->publish = true;
+              if (ready) LOG("frame clock: driver camera locked; publishing from frame %u", cam->frame_id + 1);
+              else LOGE("frame clock: driver camera not locked, phase %.3f ms; publishing", phase / 1e6);
+            }
           }
-          pair_started = true;
-          pair_first_id = pair_id + publish_after_frame;
-          LOG("frame clock: publishing road and wide from frame %u", pair_first_id);
         }
-      } else if (cam.get() == driver_cam && sync.enabled) {
-        const int64_t phase = sync.on_driver_frame(sof_raw_ns, pending_regs);
-        if (!pending_regs.empty()) vts_lock = &sync.driver;
-        if (!cam->publish) {
-          // Publish once the driver lock holds and road and wide have started; all three then share frame IDs.
-          const bool ready = sync.driver.locked && pair_started && cam->frame_id + 1 >= pair_first_id;
-          if (ready || sync.driver.failed || ++driver_held >= 2 * FrameSync::ACQUIRE_TIMEOUT_FRAMES) {
-            cam->publish = true;
-            if (ready) LOG("frame clock: driver camera locked; publishing from frame %u", cam->frame_id + 1);
-            else LOGE("frame clock: driver camera not locked, phase %.3f ms; publishing", phase / 1e6);
+        if (sync.enabled && cam->publish && cam->last_capture_eof != 0) {
+          const int64_t periods = std::llround((double)((int64_t)timestamp - (int64_t)cam->last_capture_eof) / FrameClock::PERIOD_NS);
+          if (periods > 1 && periods < 100) {
+            cam->frame_id += (uint32_t)(periods - 1);
+            cloudlog_rl(4, 10000, CLOUDLOG_WARNING, "cam %d: %d frame(s) lost", cam->camera.cc.camera_num, (int)(periods - 1));
           }
         }
+        cam->last_capture_eof = timestamp;
+        cam->process_pix_frame(buf_idx, timestamp, pending.regs);
+        if (publish_after_frame) lock_cam[0]->publish = lock_cam[1]->publish = true;
+        cam->camera.queue_next_frame(buf_idx);
+        has_deferred_writes |= !pending.regs.empty();
       }
-      if (sync.enabled && cam->publish && cam->last_capture_eof != 0) {
-        const int64_t periods = std::llround((double)((int64_t)timestamp - (int64_t)cam->last_capture_eof) / FrameClock::PERIOD_NS);
-        if (periods > 1 && periods < 100) {
-          cam->frame_id += (uint32_t)(periods - 1);
-          cloudlog_rl(4, 10000, CLOUDLOG_WARNING, "cam %d: %d frame(s) lost", cam->camera.cc.camera_num, (int)(periods - 1));
+    }
+    if (has_deferred_writes) {
+      for (auto &pending : deferred_writes) {
+        if (pending.regs.empty() || pending.cam->camera.sensor_fd < 0) continue;
+        if (!write_sensor_regs(pending.cam->camera.sensor_fd, pending.regs,
+                               pending.vts_lock ? "VTS+exposure" : "exposure",
+                               pending.cam->camera.cc.camera_num) &&
+            pending.vts_lock != nullptr) {
+          pending.vts_lock->fail("VTS");
         }
-      }
-      cam->last_capture_eof = timestamp;
-      cam->process_pix_frame(buf_idx, timestamp, pending_regs);
-      if (publish_after_frame) lock_cam[0]->publish = lock_cam[1]->publish = true;
-      cam->camera.queue_frame(buf_idx);
-      if (!pending_regs.empty() && cam->camera.sensor_fd >= 0) {
-        if (!write_sensor_regs(cam->camera.sensor_fd, pending_regs, vts_lock ? "VTS+exposure" : "exposure", cam->camera.cc.camera_num) &&
-            vts_lock != nullptr) {
-          vts_lock->fail("VTS");
-        }
+        pending.regs.clear();
+        pending.vts_lock = nullptr;
       }
     }
   }

@@ -37,6 +37,7 @@ private:
   bool initialize();
   void cleanup();
   void dequeue_handler();
+  void wake_dequeue();
   bool queue_capture_buffer(unsigned int index);
   bool set_control(uint32_t id, int32_t value, bool required = true);
   bool can_direct_import(const VisionBuf *buf) const;
@@ -45,6 +46,7 @@ private:
   bool copy_input(VisionBuf *source, VisionBuf &destination) const;
 
   int fd = -1;
+  int wakeup_fd = -1;
   bool valid = false;
   bool is_open = false;
   bool capture_streaming = false;
