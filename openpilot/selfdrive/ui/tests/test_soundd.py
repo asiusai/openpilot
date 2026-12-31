@@ -80,4 +80,26 @@ class TestSoundd(OpenpilotTestCase):
     self.assertLessEqual(float(np.max(np.abs(shaped_siren))), 0.99)
     self.assertGreater(float(np.sqrt(np.mean(shaped_siren ** 2))), 0.75)
 
+  def test_pairing_confirmation_60s_expiry_accepted(self):
+    import json
+    import tempfile
+    from pathlib import Path
+    from openpilot.system.asius.vamos import CONFIRM_SECONDS, read_confirmation
+
+    self.assertEqual(CONFIRM_SECONDS, 60.)
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      (root / "status.json").write_text(json.dumps({
+        "phase": "confirm",
+        "id": "req-1",
+        "digits": "123456",
+        "created": 100.0,
+        "expires": 160.0,
+      }))
+      parsed = read_confirmation(root=root, now=105.0)
+      self.assertIsNotNone(parsed)
+      assert parsed is not None
+      self.assertEqual(parsed["digits"], "123456")
+      self.assertIsNone(read_confirmation(root=root, now=160.0))
+
   # TODO: add test with micd for checking that soundd actually outputs sounds

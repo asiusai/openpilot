@@ -154,7 +154,8 @@ def check_selfdrive_timeout_alert(sm):
 class Soundd:
   def __init__(self):
     self.load_sounds()
-    self.voice = VoiceAlerts(Params())
+    self.params = Params()
+    self.voice = VoiceAlerts(self.params)
     self.pairing_speech = PairingSpeech()
     self.voice_critical = False
 
@@ -292,7 +293,7 @@ class Soundd:
 
         self.get_audible_alert(sm)
         now = time.monotonic()
-        onroad = not sm.seen['deviceState'] or sm['deviceState'].started
+        onroad = sm['deviceState'].started if sm.seen['deviceState'] else self.params.get_bool("IsOnroad")
         self.offroad_speech = not onroad
         state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] and now - sm.recv_time['selfdriveState'] < 1. else None
         self.voice_critical = (self.current_alert in critical_max_sounds or

@@ -26,7 +26,7 @@ AGENT_SOCKET = os.environ.get("VAMOSD_SOCKET", "/run/vamos/vamosd/vamosd.sock")
 PROTOCOL = 1  # program socket protocol (VamOS docs/vamosd.md)
 CONNECT_TIMEOUT_S = 30.
 REQUEST_TIMEOUT_S = 10.
-CONFIRM_SECONDS = 30.
+CONFIRM_SECONDS = 60.
 ANNOUNCEMENTS = ('started', 'success', 'failed', 'busy')
 
 
