@@ -24,6 +24,7 @@ MIN_VOLUME = 0.1
 OFFROAD_SPEECH_VOLUME = 0.8
 ALERT_RAMP_TIME = 4 # seconds to ramp critical alerts to max volume
 ALERT_MAX_TIME = 8 # seconds before critical alerts switch to the max sound
+SOUND_FEEDBACK_HOLD_TIME = 0.4 # seconds after playback before resuming micd SPL tracking
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
 FILTER_DT = 1. / (micd.SAMPLE_RATE / micd.FFT_SAMPLES)
 
@@ -187,6 +188,7 @@ class Soundd:
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
+    self.last_sound_time = -math.inf
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
@@ -281,6 +283,16 @@ class Soundd:
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
     return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
 
+  def update_volume(self, weighted_db: float, now: float) -> None:
+    playing = self.current_alert != AudibleAlert.none or self.voice.playing or self.pairing_speech.playing
+    if playing:
+      self.last_sound_time = now
+      return
+    if now - self.last_sound_time < SOUND_FEEDBACK_HOLD_TIME:
+      return
+    self.spl_filter_weighted.update(weighted_db)
+    self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+
   @retry(attempts=10, delay=3)
   def get_stream(self, sd):
     # reload sounddevice to reinitialize portaudio
@@ -302,14 +314,14 @@ class Soundd:
       while True:
         sm.update(0)
 
-        # freeze volume during alerts to avoid mic feedback increasing volume
+        now = time.monotonic()
+        # freeze SPL filter and volume during alerts and their acoustic/FFT tail to avoid mic feedback
+        if self.current_alert != AudibleAlert.none or self.voice.playing or self.pairing_speech.playing:
+          self.last_sound_time = now
         if sm.updated['soundPressure']:
-          self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
-          if self.current_alert == AudibleAlert.none and not self.voice.playing and not self.pairing_speech.playing:
-            self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+          self.update_volume(float(sm["soundPressure"].soundPressureWeightedDb), now)
 
         self.get_audible_alert(sm)
-        now = time.monotonic()
         onroad = sm['deviceState'].started if sm.seen['deviceState'] else not self.params.get_bool("IsOffroad")
         self.offroad_speech = not onroad
         state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] and now - sm.recv_time['selfdriveState'] < 1. else None

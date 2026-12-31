@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.soundd import (
   MIN_VOLUME,
   OFFROAD_SPEECH_VOLUME,
   SELFDRIVE_STATE_TIMEOUT,
+  SOUND_FEEDBACK_HOLD_TIME,
   VOLUME_BASE,
   Soundd,
   check_selfdrive_timeout_alert,
@@ -117,5 +118,25 @@ class TestSoundd(OpenpilotTestCase):
     shaped_mid = shape_v0_speech(mid)
     self.assertGreater(float(np.sqrt(np.mean(shaped_mid ** 2))), 0.45)
     self.assertLessEqual(float(np.max(np.abs(shaped_mid))), 0.85)
+
+  def test_update_volume_ignores_alert_and_tail_feedback(self):
+    s = Soundd()
+    s.update_volume(AMBIENT_DB, 10.0)
+    quiet_vol = s.current_volume
+
+    s.current_alert = AudibleAlert.engage
+    for i in range(10):
+      s.update_volume(AMBIENT_DB + 45.0, 10.1 + i * 0.1)
+    self.assertAlmostEqual(s.current_volume, quiet_vol, places=6)
+    self.assertAlmostEqual(float(s.spl_filter_weighted.x), AMBIENT_DB, places=6)
+
+    # Acoustic/FFT tail right after playback stops must still be ignored.
+    s.current_alert = AudibleAlert.none
+    s.update_volume(AMBIENT_DB + 45.0, 11.0 + SOUND_FEEDBACK_HOLD_TIME - 0.05)
+    self.assertAlmostEqual(s.current_volume, quiet_vol, places=6)
+
+    # Real cabin noise after hold window resumes tracking.
+    s.update_volume(AMBIENT_DB + 30.0, 11.0 + SOUND_FEEDBACK_HOLD_TIME + 0.05)
+    self.assertGreater(s.current_volume, quiet_vol)
 
   # TODO: add test with micd for checking that soundd actually outputs sounds
