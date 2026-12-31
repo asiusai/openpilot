@@ -73,7 +73,10 @@ class AuxiliaryInfo:
 
   @property
   def added_size(self) -> int:
-    return sum(map(len, self.boxes(0)))
+    # saiz: 8 hdr + 4 fullbox + 1 default_info_size + 4 count + N sizes
+    # saio: 8 hdr + 4 fullbox + 4 count + 4 offset = 20
+    # senc: 8 hdr + 4 fullbox + 4 count + sum(entry lengths)
+    return 17 + len(self.entries) + 20 + 16 + sum(len(entry) for entry in self.entries)
 
 
 def read_boxes(data: bytes | bytearray, start: int, end: int, *, allow_truncated: bool = False) -> list[Box]:
@@ -314,12 +317,15 @@ def parse_trun(data: bytes | bytearray, box: Box, default_sample_duration: int |
   return Run(data_offset, tuple(sample_sizes), tuple(sample_durations))
 
 
-def encrypt_sample(data: bytearray, offset: int, size: int, track: Track, key: bytes, iv: bytes) -> bytes:
+def encrypt_sample(data: bytearray, mv: memoryview, offset: int, size: int, track: Track, aes: algorithms.AES, iv: bytes) -> bytes:
   if offset < 0 or offset + size > len(data):
     raise InvalidRecordingError("sample is outside the MP4 file")
-  encryptor = Cipher(algorithms.AES(key), modes.CTR(iv)).encryptor()
+  encryptor = Cipher(aes, modes.CTR(iv)).encryptor()
   if track.nal_length_size is None or track.nal_header_size is None:
-    data[offset:offset + size] = encryptor.update(bytes(data[offset:offset + size])) + encryptor.finalize()
+    if size > 0:
+      seg = mv[offset:offset + size]
+      encryptor.update_into(seg, seg)
+    encryptor.finalize()
     return iv
 
   cursor = offset
@@ -329,25 +335,34 @@ def encrypt_sample(data: bytearray, offset: int, size: int, track: Track, key: b
     length_end = cursor + track.nal_length_size
     if length_end > end:
       raise InvalidRecordingError("truncated NAL length")
-    nal_size = int.from_bytes(data[cursor:length_end], "big")
+    nal_size = int.from_bytes(mv[cursor:length_end], "big")
     if nal_size < track.nal_header_size or length_end + nal_size > end:
       raise InvalidRecordingError("invalid NAL size")
     clear_size = track.nal_length_size + track.nal_header_size
     encrypted_size = nal_size - track.nal_header_size
     encrypted_start = cursor + clear_size
-    data[encrypted_start:encrypted_start + encrypted_size] = encryptor.update(bytes(data[encrypted_start:encrypted_start + encrypted_size]))
+    if encrypted_size > 0:
+      seg = mv[encrypted_start:encrypted_start + encrypted_size]
+      encryptor.update_into(seg, seg)
     subsamples.append((clear_size, encrypted_size))
     cursor = length_end + nal_size
   encryptor.finalize()
   if len(subsamples) > 0xffff:
     raise InvalidRecordingError("too many CENC subsamples")
-  entry = bytearray(iv + struct.pack(">H", len(subsamples)))
+  entry = bytearray(18 + 6 * len(subsamples))
+  entry[:16] = iv
+  struct.pack_into(">H", entry, 16, len(subsamples))
+  pos = 18
   for clear_size, encrypted_size in subsamples:
-    entry += struct.pack(">HI", clear_size, encrypted_size)
+    struct.pack_into(">HI", entry, pos, clear_size, encrypted_size)
+    pos += 6
   return bytes(entry)
 
 
-def fragment_auxiliary_info(data: bytearray, moof: Box, tracks: dict[int, Track], key: bytes) -> dict[int, AuxiliaryInfo]:
+def fragment_auxiliary_info(
+  data: bytearray, moof: Box, tracks: dict[int, Track], aes: algorithms.AES, mv: memoryview | None = None
+) -> dict[int, AuxiliaryInfo]:
+  view = mv if mv is not None else memoryview(data)
   result: dict[int, AuxiliaryInfo] = {}
   for traf in (box for box in read_boxes(data, moof.payload_start, moof.end) if box.type == b"traf"):
     tfhd = child(data, traf, b"tfhd")
@@ -357,17 +372,22 @@ def fragment_auxiliary_info(data: bytearray, moof: Box, tracks: dict[int, Track]
       raise InvalidRecordingError(f"unsupported track {track_id}")
     runs: list[Run] = []
     previous_end = None
+    total_samples = 0
     for trun in (box for box in read_boxes(data, traf.payload_start, traf.end) if box.type == b"trun"):
       run = parse_trun(data, trun, default_sample_duration, default_sample_size, previous_end, base_data_offset)
       runs.append(run)
+      total_samples += len(run.sample_sizes)
       previous_end = run.data_offset + sum(run.sample_sizes)
 
+    ivs = os.urandom(16 * total_samples)
+    iv_pos = 0
     entries: list[bytes] = []
     for run in runs:
       sample_offset = run.data_offset
       for sample_size in run.sample_sizes:
-        iv = os.urandom(16)
-        entry = encrypt_sample(data, sample_offset, sample_size, track, key, iv)
+        iv = ivs[iv_pos:iv_pos + 16]
+        iv_pos += 16
+        entry = encrypt_sample(data, view, sample_offset, sample_size, track, aes, iv)
         if len(entry) > 255:
           raise InvalidRecordingError("CENC auxiliary sample information is too large")
         entries.append(entry)
@@ -401,8 +421,9 @@ def transform_moof(data: bytes | bytearray, moof: Box, auxiliary: dict[int, Auxi
         traf_payload += data[traf_child.start:traf_child.end]
 
     traf_start_in_moof = 8 + len(payload)
-    empty_saiz, empty_saio, senc = info.boxes(0)
-    senc_start_in_moof = traf_start_in_moof + 8 + len(traf_payload) + len(empty_saiz) + len(empty_saio)
+    saiz_len = 17 + len(info.entries)
+    saio_len = 20
+    senc_start_in_moof = traf_start_in_moof + 8 + len(traf_payload) + saiz_len + saio_len
     saiz, saio, senc = info.boxes(senc_start_in_moof + 16)
     payload += make_box(b"traf", bytes(traf_payload) + saiz + saio + senc)
   transformed = make_box(b"moof", bytes(payload))
@@ -473,70 +494,91 @@ def recording_start_offset(data, moov):
 
 def _build_mp4(source: str | Path, cenc: tuple[bytes, bytes] | None) -> tuple[bytearray, dict[str, Any], str]:
   source_path = Path(source)
-  raw_bytes = source_path.read_bytes()
-  source_checksum = b64url(hashlib.sha256(raw_bytes).digest())
-  clear = bytearray(raw_bytes)
-  del raw_bytes
-  top_level = recording_boxes(clear)
-  moov = next((box for box in top_level if box.type == b"moov"), None)
-  first_moof = next((box for box in top_level if box.type == b"moof"), None)
-  if moov is None or first_moof is None or moov.start > first_moof.start:
-    raise InvalidRecordingError("input must be a fast-start fragmented MP4")
+  with source_path.open("rb") as f:
+    size = os.fstat(f.fileno()).st_size
+    clear = bytearray(size)
+    if size:
+      read = f.readinto(clear)
+      if read != size:
+        del clear[read:]
+  clear_mv = memoryview(clear)
+  try:
+    source_checksum = b64url(hashlib.sha256(clear_mv).digest())
+    top_level = recording_boxes(clear)
+    moov = next((box for box in top_level if box.type == b"moov"), None)
+    first_moof = next((box for box in top_level if box.type == b"moof"), None)
+    if moov is None or first_moof is None or moov.start > first_moof.start:
+      raise InvalidRecordingError("input must be a fast-start fragmented MP4")
 
-  tracks = {
-    track.track_id: track
-    for trak in (box for box in read_boxes(clear, moov.payload_start, moov.end) if box.type == b"trak")
-    if (track := parse_track(clear, trak)) is not None
-  }
-  if not tracks or not any(track.sample_type in VIDEO_SAMPLE_TYPES for track in tracks.values()):
-    raise InvalidRecordingError("MP4 has no supported video track")
-
-  auxiliary = {
-    box.start: fragment_auxiliary_info(clear, box, tracks, cenc[0])
-    for box in top_level
-    if box.type == b"moof" and cenc is not None
-  }
-  output = bytearray()
-  for box in top_level:
-    if box.type == b"moov" and cenc is not None:
-      output += transform_moov_box(clear, box, cenc[1])
-    elif box.type == b"moof" and cenc is not None:
-      output += transform_moof(clear, box, auxiliary[box.start])
-    elif box.type != b"mfra":
-      output += clear[box.start:box.end]
-
-  output_boxes = read_boxes(output, 0, len(output))
-  moof_starts = [box.start for box in output_boxes if box.type == b"moof"]
-  if not moof_starts:
-    raise InvalidRecordingError("packaged MP4 has no media fragments")
-  ranges = [(0, moof_starts[0]), *[(start, moof_starts[index + 1] if index + 1 < len(moof_starts) else len(output)) for index, start in enumerate(moof_starts)]]
-  fragments = [
-    {
-      "kind": "init" if index == 0 else "media",
-      "offset": start,
-      "length": end - start,
-      "sha256": b64url(hashlib.sha256(output[start:end]).digest()),
+    tracks = {
+      track.track_id: track
+      for trak in (box for box in read_boxes(clear, moov.payload_start, moov.end) if box.type == b"trak")
+      if (track := parse_track(clear, trak)) is not None
     }
-    for index, (start, end) in enumerate(ranges)
-  ]
-  primary = next(track for track in tracks.values() if track.sample_type in VIDEO_SAMPLE_TYPES)
-  timings = [fragment_timing(clear, box, primary) for box in top_level if box.type == b"moof"]
-  for fragment, (start_time, duration) in zip(fragments[1:], timings, strict=True):
-    fragment["timeMs"] = round(start_time * 1000)
-    fragment["durationMs"] = max(1, round(duration * 1000))
-  media = {
-    "v": PROTOCOL_VERSION,
-    **({"alg": "CENC-A256CTR", "kid": b64url(cenc[1])} if cenc is not None else {"alg": "none"}),
-    "codec": primary.codec,
-    "startOffsetMs": recording_start_offset(clear, moov),
-    "contentType": f'video/mp4; codecs="{primary.codec}"',
-    "plaintextLength": len(clear),
-    **({"discardedBytes": len(clear) - top_level[-1].end} if top_level[-1].end < len(clear) else {}),
-    "storedLength": len(output),
-    "checksumSha256": b64url(hashlib.sha256(output).digest()),
-    "fragments": fragments,
-  }
-  return output, media, source_checksum
+    if not tracks or not any(track.sample_type in VIDEO_SAMPLE_TYPES for track in tracks.values()):
+      raise InvalidRecordingError("MP4 has no supported video track")
+
+    aes = algorithms.AES(cenc[0]) if cenc is not None else None
+    auxiliary = {
+      box.start: fragment_auxiliary_info(clear, box, tracks, aes, clear_mv)
+      for box in top_level
+      if box.type == b"moof" and aes is not None
+    }
+    output = bytearray()
+    moof_starts: list[int] = []
+    for box in top_level:
+      if box.type == b"moov" and cenc is not None:
+        output += transform_moov_box(clear, box, cenc[1])
+      elif box.type == b"moof":
+        moof_starts.append(len(output))
+        if cenc is not None:
+          output += transform_moof(clear, box, auxiliary[box.start])
+        else:
+          output += clear_mv[box.start:box.end]
+      elif box.type != b"mfra":
+        output += clear_mv[box.start:box.end]
+
+    if not moof_starts:
+      raise InvalidRecordingError("packaged MP4 has no media fragments")
+    ranges = [
+      (0, moof_starts[0]),
+      *[(start, moof_starts[index + 1] if index + 1 < len(moof_starts) else len(output)) for index, start in enumerate(moof_starts)],
+    ]
+    whole_hash = hashlib.sha256()
+    fragments: list[dict[str, Any]] = []
+    out_mv = memoryview(output)
+    try:
+      for index, (start, end) in enumerate(ranges):
+        chunk = out_mv[start:end]
+        whole_hash.update(chunk)
+        fragments.append({
+          "kind": "init" if index == 0 else "media",
+          "offset": start,
+          "length": end - start,
+          "sha256": b64url(hashlib.sha256(chunk).digest()),
+        })
+    finally:
+      out_mv.release()
+    primary = next(track for track in tracks.values() if track.sample_type in VIDEO_SAMPLE_TYPES)
+    timings = [fragment_timing(clear, box, primary) for box in top_level if box.type == b"moof"]
+    for fragment, (start_time, duration) in zip(fragments[1:], timings, strict=True):
+      fragment["timeMs"] = round(start_time * 1000)
+      fragment["durationMs"] = max(1, round(duration * 1000))
+    media = {
+      "v": PROTOCOL_VERSION,
+      **({"alg": "CENC-A256CTR", "kid": b64url(cenc[1])} if cenc is not None else {"alg": "none"}),
+      "codec": primary.codec,
+      "startOffsetMs": recording_start_offset(clear, moov),
+      "contentType": f'video/mp4; codecs="{primary.codec}"',
+      "plaintextLength": len(clear),
+      **({"discardedBytes": len(clear) - top_level[-1].end} if top_level[-1].end < len(clear) else {}),
+      "storedLength": len(output),
+      "checksumSha256": b64url(whole_hash.digest()),
+      "fragments": fragments,
+    }
+    return output, media, source_checksum
+  finally:
+    clear_mv.release()
 
 
 # A bounded MP4 UUID box stores the signed seek index before the media payload.

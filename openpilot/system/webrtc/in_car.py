@@ -46,26 +46,51 @@ class InCarTelemetry:
     self.wide = False
     self.alerts = []
     self.alerts_updated = 0.0
+    self._service_cache: dict[str, tuple[int, dict | None]] = {}
+    self._params_dir = self.params.get_param_path()
+    self._params_mtime: int | None = None
+    self._is_metric = False
+    self._always_on_dm = False
+
+  def _refresh_params(self) -> None:
+    try:
+      mtime = os.stat(self._params_dir).st_mtime_ns
+    except OSError:
+      mtime = None
+    if mtime is None or mtime != self._params_mtime:
+      self._is_metric = self.params.get_bool('IsMetric')
+      self._always_on_dm = self.params.get_bool('AlwaysOnDM')
+      self._params_mtime = mtime
 
   def snapshot(self) -> dict:
     self.sm.update(0)
     now = time.monotonic()
+    self._refresh_params()
     services = {}
     for name, fields in FIELDS.items():
       if not self.sm.seen[name]:
         continue
-      age = max(0, now - self.sm.logMonoTime[name] / 1e9)
+      mono_ns = self.sm.logMonoTime[name]
+      age = max(0, now - mono_ns / 1e9)
       max_age = 5 if name == 'deviceState' else 0.5 if name in ('carState', 'selfdriveState', 'driverMonitoringState', 'modelV2') else 2
       if age > max_age or not self.sm.valid[name]:
         continue
-      values = self.sm[name].to_dict()
-      if name == 'deviceState':
-        values['usbState'] = {'connected': self.sm[name].usbState.connected}
-      if name == 'modelV2' and not all(key in values for key in FIELDS[name]):
-        continue
-      if name == 'extrinsicsCalibration' and not all(key in values for key in ('rpyCalib', 'wideFromDeviceEuler', 'calStatus')):
-        continue
-      services[name] = {key: values[key] for key in fields if key in values}
+      cached = self._service_cache.get(name)
+      if cached is not None and cached[0] == mono_ns:
+        entry = cached[1]
+      else:
+        values = self.sm[name].to_dict()
+        if name == 'deviceState':
+          values['usbState'] = {'connected': self.sm[name].usbState.connected}
+        if name == 'modelV2' and not all(key in values for key in FIELDS[name]):
+          entry = None
+        elif name == 'extrinsicsCalibration' and not all(key in values for key in ('rpyCalib', 'wideFromDeviceEuler', 'calStatus')):
+          entry = None
+        else:
+          entry = {key: values[key] for key in fields if key in values}
+        self._service_cache[name] = (mono_ns, entry)
+      if entry is not None:
+        services[name] = entry
     ds = services.get('deviceState', {})
     started = ds.get('started', False)
     if started and not self.was_started:
@@ -106,4 +131,4 @@ class InCarTelemetry:
     camera = 'wideRoad' if self.wide else 'road'
     return {'services': services, 'confidence': confidence, 'torque': torque,
             'alert': alert, 'offroadAlerts': self.alerts if not started else [], 'camera': camera,
-            'isMetric': self.params.get_bool('IsMetric'), 'alwaysOnDM': self.params.get_bool('AlwaysOnDM')}
+            'isMetric': self._is_metric, 'alwaysOnDM': self._always_on_dm}

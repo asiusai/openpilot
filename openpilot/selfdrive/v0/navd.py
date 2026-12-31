@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """navd on Asius v0: the stock route engine at 5 Hz with the route store of the app, the Asius map proxy,
 route previews, the last known position, and a wrong-way check."""
+import os
 import time
 
 import numpy as np
@@ -10,12 +11,17 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
-from openpilot.selfdrive.navigation.navd import REROUTE_DISTANCE, RouteEngine
-from openpilot.selfdrive.navigation.route import along_path, local_meters, nearest_segment
+from openpilot.selfdrive.navigation.navd import MANEUVER_TRANSITION_THRESHOLD, REROUTE_DISTANCE, RouteEngine, set_banner
+from openpilot.selfdrive.navigation.route import along_path, cumulative_distance, local_meters, nearest_segment
 from openpilot.system.asius.navigation import PreviewStore, RouteStore
 from openpilot.system.asius.http_proxy import request_json
 
 NAVIGATION_HZ = 5
+# Turned onto the next step: this far along it, this close to it, and closer to it than to the current step
+NEXT_STEP_ADVANCE_ALONG = 8.0
+NEXT_STEP_ADVANCE_LATERAL = 12.0
+NEXT_STEP_ADVANCE_MARGIN = 3.0
+NEXT_STEP_NEAR = 25.0  # m before the maneuver where the next step counts as on route
 REROUTE_COUNTER_MIN = 3 * NAVIGATION_HZ
 ROUTE_RESEND_PERIOD = 10 * NAVIGATION_HZ  # updates; a restarted mapsd gets the route within this
 RECOMPUTE_HOLD = 10 * NAVIGATION_HZ  # ten seconds between route requests
@@ -33,6 +39,38 @@ class AsiusRouteEngine(RouteEngine):
     self.started = False
     self.last_speed = 0.
     self.did_calculate = False
+    self.step_lengths = None  # meters of each step's geometry (Mapbox step['distance'] differs from it)
+    self._params_dir = self.params.get_param_path()
+    self._params_mtime: int | None = None
+    self._cached_destination = None
+
+  def _read_destination(self):
+    try:
+      mtime = os.stat(self._params_dir).st_mtime_ns
+    except OSError:
+      mtime = None
+    if mtime is None or mtime != self._params_mtime:
+      self._cached_destination = self.params.get("NavDestination") if self.params.get_bool("NavigationEnabled") else None
+      self._params_mtime = mtime
+    return self._cached_destination
+
+  def set_route(self, steps: list[dict], geometry: list[np.ndarray], step_idx: int) -> None:
+    self.route = steps
+    self.route_geometry = geometry
+    self.step_lengths = [float(cumulative_distance(path)[-1]) if len(path) > 1 else float(step['distance'])
+                         for step, path in zip(steps, geometry, strict=True)]
+    self.step_idx = step_idx
+
+  def clear_route(self):
+    super().clear_route()
+    self.step_lengths = None
+
+  def near_next_step(self, along: float) -> bool:
+    """Near the end of the current step and on the next step's road: turning onto it, not off route."""
+    assert self.route is not None and self.route_geometry is not None and self.step_lengths is not None and self.step_idx is not None
+    if self.step_idx + 1 >= len(self.route) or self.step_lengths[self.step_idx] - along >= NEXT_STEP_NEAR:
+      return False
+    return along_path(self.route_geometry[self.step_idx + 1], self.last_position)[1] <= REROUTE_DISTANCE
 
   def update_position(self):
     self.started = bool(self.sm.valid["deviceState"] and self.sm.alive["deviceState"] and self.sm["deviceState"].started)
@@ -69,7 +107,7 @@ class AsiusRouteEngine(RouteEngine):
       self.send_route()
 
   def recompute_route(self, gps_ok: bool):
-    destination = self.params.get("NavDestination") if self.params.get_bool("NavigationEnabled") else None
+    destination = self._read_destination()
     if destination is None:
       self.clear_route()
       self.recompute_hold = 0
@@ -144,10 +182,45 @@ class AsiusRouteEngine(RouteEngine):
       self.set_route(steps, geometry, min(range(len(geometry)), key=lambda i: along_path(geometry[i], self.last_position)[1]) if resume else 0)
 
   def send_instruction(self):
-    if not self.started or self.last_known:
+    if not self.started or self.last_known or self.step_idx is None:
       self.pm.send('navInstruction', messaging.new_message('navInstruction', valid=False))
       return
-    super().send_instruction()
+
+    assert self.route is not None and self.route_geometry is not None and self.step_lengths is not None and self.last_position is not None
+    msg = messaging.new_message('navInstruction', valid=True)
+    step = self.route[self.step_idx]
+    step_length = self.step_lengths[self.step_idx]
+    along_geometry, lateral = along_path(self.route_geometry[self.step_idx], self.last_position)
+    distance_to_maneuver_along_geometry = step_length - along_geometry
+
+    banners = step.get('bannerInstructions') or []
+    if not banners and self.step_idx == len(self.route) - 1:
+      banners = self.route[max(self.step_idx - 1, 0)].get('bannerInstructions') or []
+
+    msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
+    set_banner(msg.navInstruction, banners, distance_to_maneuver_along_geometry)
+
+    remaining = max(0., min(1., 1.0 - along_geometry / max(step_length, 1.0)))
+    future = self.route[self.step_idx + 1:]
+    msg.navInstruction.distanceRemaining = step['distance'] * remaining + sum(s['distance'] for s in future)
+    msg.navInstruction.timeRemaining = step['duration'] * remaining + sum(s['duration'] for s in future)
+
+    self.pm.send('navInstruction', msg)
+
+    turned_onto_next = False
+    if self.step_idx + 1 < len(self.route) and distance_to_maneuver_along_geometry < NEXT_STEP_NEAR:
+      along_next, lateral_next = along_path(self.route_geometry[self.step_idx + 1], self.last_position)
+      turned_onto_next = (along_next > NEXT_STEP_ADVANCE_ALONG and lateral_next < NEXT_STEP_ADVANCE_LATERAL and
+                          lateral_next + NEXT_STEP_ADVANCE_MARGIN < lateral)
+    if distance_to_maneuver_along_geometry < -MANEUVER_TRANSITION_THRESHOLD or turned_onto_next:
+      if self.step_idx + 1 < len(self.route):
+        self.step_idx += 1
+        self.recompute_hold = 0
+      else:
+        cloudlog.warning("Destination reached")
+        if np.linalg.norm(local_meters(self.last_position, self.nav_destination)) > REROUTE_DISTANCE:
+          self.params.remove("NavDestination")
+          self.clear_route()
 
   def should_recompute(self):
     if self.step_idx is None:
@@ -182,13 +255,14 @@ def main():
   pm = messaging.PubMaster(['navInstruction', 'navRoute'])
   sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'deviceState'])
 
-  rk = Ratekeeper(NAVIGATION_HZ)
+  rk = Ratekeeper(NAVIGATION_HZ, print_delay_threshold=None)
   route_engine = AsiusRouteEngine(sm, pm)
   while True:
     route_engine.update()
     if not route_engine.started and route_engine.route is None and route_engine.destination_request is None:
       time.sleep(0.8)
-    rk.keep_time()
+    else:
+      rk.keep_time()
 
 
 if __name__ == "__main__":

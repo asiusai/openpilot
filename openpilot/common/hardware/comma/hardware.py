@@ -139,9 +139,9 @@ class HardwareComma(HardwareBase):
   def get_network_type(self):
     try:
       if (iface := get_default_route_iface()):
-        if iface.startswith(('wlan', 'wl')):
+        if iface.startswith('wlan'):
           return NetworkType.wifi
-        if iface.startswith(('eth', 'en')):
+        if iface.startswith('eth'):
           return NetworkType.ethernet
     except Exception:
       pass

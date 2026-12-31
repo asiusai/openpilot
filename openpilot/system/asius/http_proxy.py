@@ -26,7 +26,6 @@ from openpilot.common.params import Params
 from openpilot.system.asius.service_hosts import api_origin
 from openpilot.system.asius.vamos import device_keys
 
-PROXY_METHODS = {"claimHttpRequest", "sendHttpResponse"}
 ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "DELETE"})
 REQUEST_SECONDS = 90
 CHUNK_BYTES = 3072
@@ -121,9 +120,20 @@ class ProxyRequests:
   def pending(self) -> list[str]:
     if not self.path.exists():
       return []
-    with self.database() as db:
-      return [row["id"] for row in db.execute("SELECT * FROM requests WHERE done = 0 AND lease_until < ?", (time.monotonic(),))
-              if self.current(row)]
+    now = time.monotonic()
+    try:
+      db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2)
+      db.row_factory = sqlite3.Row
+      try:
+        rows = db.execute(
+          "SELECT id, destination FROM requests WHERE done = 0 AND expires > ? AND lease_until < ?",
+          (now, now),
+        ).fetchall()
+      finally:
+        db.close()
+    except sqlite3.OperationalError:
+      return []
+    return [row["id"] for row in rows if self.current(row)]
 
   def request(
     self,

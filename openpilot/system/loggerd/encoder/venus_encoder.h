@@ -71,4 +71,5 @@ private:
   std::vector<CaptureBuffer> capture_buffers;
   std::vector<InputSlot> input_slots;
   std::vector<capnp::byte> codec_header;
+  std::vector<capnp::byte> aligned_payload;
 };

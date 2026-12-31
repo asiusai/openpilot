@@ -16,6 +16,7 @@ from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.voice_alerts import VoiceAlerts
 from openpilot.selfdrive.ui.pairing_speech import PairingSpeech
+from openpilot.selfdrive.v0.sound_shaping import shape_v0_sound, shape_v0_speech
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
@@ -40,91 +41,6 @@ elif HARDWARE.get_device_type() == "v0":
   # and keep quiet-cabin alerts audible on the open-back 16x9 mm speaker (~4-7 dB quieter than c4).
   AMBIENT_DB = 19
   VOLUME_BASE = 5
-
-V0_HPF_HZ = 800.0
-V0_PRESENCE_HZ = 1450.0
-V0_PRESENCE_DB = 4.0
-V0_PRESENCE_Q = 0.9
-V0_CHIME_DRIVE = 2.5
-V0_CHIME_KNEE = 0.55
-V0_CHIME_PEAK = 0.95
-V0_SPEECH_PEAK = 0.85
-V0_ENV_SIGMA_S = 0.008
-
-
-def _biquad_fft(samples: np.ndarray, b: tuple[float, float, float], a: tuple[float, float, float]) -> np.ndarray:
-  n = len(samples)
-  nfft = 1 << int(math.ceil(math.log2(n + 2048)))
-  w = 2.0 * np.pi * np.fft.rfftfreq(nfft)
-  z1 = np.exp(-1j * w)
-  z2 = z1 * z1
-  h = (b[0] + b[1] * z1 + b[2] * z2) / (1.0 + a[1] * z1 + a[2] * z2)
-  return np.fft.irfft(np.fft.rfft(samples.astype(np.float64), n=nfft) * h, n=nfft)[:n]
-
-
-def _v0_highpass(samples: np.ndarray) -> np.ndarray:
-  # Protect the 16x9 mm v0 micro-speaker below its ~850 Hz resonance where >0.45 amplitude pops.
-  w0 = 2.0 * math.pi * V0_HPF_HZ / SAMPLE_RATE
-  cw, sw = math.cos(w0), math.sin(w0)
-  alpha = sw / math.sqrt(2.0)
-  a0 = 1.0 + alpha
-  return _biquad_fft(
-    samples,
-    ((1.0 + cw) / (2.0 * a0), -(1.0 + cw) / a0, (1.0 + cw) / (2.0 * a0)),
-    (1.0, -2.0 * cw / a0, (1.0 - alpha) / a0),
-  )
-
-
-def shape_v0_speech(samples: np.ndarray) -> np.ndarray:
-  y = _v0_highpass(samples)
-  peak = float(np.max(np.abs(y))) if len(y) else 0.0
-  if peak > V0_SPEECH_PEAK:
-    y *= V0_SPEECH_PEAK / peak
-  return np.clip(y, -V0_SPEECH_PEAK, V0_SPEECH_PEAK).astype(np.float32)
-
-
-def shape_v0_sound(samples: np.ndarray) -> np.ndarray:
-  # Keep pure high-frequency sirens untouched (0% energy below 850 Hz) at full loudness.
-  x = samples.astype(np.float64)
-  spec = np.abs(np.fft.rfft(x)) ** 2
-  freqs = np.fft.rfftfreq(len(x), d=1.0 / SAMPLE_RATE)
-  low_frac = float(np.sum(spec[freqs < V0_HPF_HZ])) / (float(np.sum(spec)) + 1e-12)
-  if low_frac < 0.01:
-    return np.clip(samples, -0.99, 0.99).astype(np.float32)
-
-  # Protect the 16x9 mm v0 micro-speaker below its ~850 Hz resonance and lift its clean 1-2 kHz band.
-  y = _v0_highpass(x)
-
-  amp = 10.0 ** (V0_PRESENCE_DB / 40.0)
-  wp = 2.0 * math.pi * V0_PRESENCE_HZ / SAMPLE_RATE
-  cwp, swp = math.cos(wp), math.sin(wp)
-  alphap = swp / (2.0 * V0_PRESENCE_Q)
-  ap0 = 1.0 + alphap / amp
-  y = _biquad_fft(
-    y,
-    ((1.0 + alphap * amp) / ap0, -2.0 * cwp / ap0, (1.0 - alphap * amp) / ap0),
-    (1.0, -2.0 * cwp / ap0, (1.0 - alphap / amp) / ap0),
-  )
-
-  # Smooth Hilbert analytic envelope leveling raises chime RMS cleanly without carrier ripple.
-  y *= V0_CHIME_DRIVE
-  n = len(y)
-  nfft = 1 << int(math.ceil(math.log2(n + 4096)))
-  h = np.zeros(nfft, dtype=np.float64)
-  h[0] = 1.0
-  h[nfft // 2] = 1.0
-  h[1:nfft // 2] = 2.0
-  env = np.abs(np.fft.ifft(np.fft.fft(y, n=nfft) * h))[:n]
-  w_env = 2.0 * np.pi * np.fft.rfftfreq(nfft, d=1.0 / SAMPLE_RATE)
-  env_s = np.fft.irfft(np.fft.rfft(env, n=nfft) * np.exp(-0.5 * (w_env * V0_ENV_SIGMA_S) ** 2), n=nfft)[:n]
-  over = np.maximum(env_s - V0_CHIME_KNEE, 0.0)
-  target = V0_CHIME_KNEE + (V0_CHIME_PEAK - V0_CHIME_KNEE) * np.tanh(over / (V0_CHIME_PEAK - V0_CHIME_KNEE))
-  y *= np.where(env_s > V0_CHIME_KNEE, target / np.maximum(env_s, 1e-6), 1.0)
-  peak = float(np.max(np.abs(y)))
-  if peak > V0_CHIME_PEAK:
-    y *= V0_CHIME_PEAK / peak
-
-  return np.clip(y, -0.99, 0.99).astype(np.float32)
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
 # internal sound keys, not AudibleAlerts
@@ -194,21 +110,24 @@ class Soundd:
 
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
+    cache: dict[str, np.ndarray] = {}
+    is_v0 = HARDWARE.get_device_type() == "v0"
 
     # Load all sounds
     for sound in sound_list:
       filename, _, _ = sound_list[sound]
+      if filename not in cache:
+        with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
+          assert wavefile.getnchannels() == 1
+          assert wavefile.getsampwidth() == 2
+          assert wavefile.getframerate() == SAMPLE_RATE
 
-      with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
-        assert wavefile.getnchannels() == 1
-        assert wavefile.getsampwidth() == 2
-        assert wavefile.getframerate() == SAMPLE_RATE
-
-        length = wavefile.getnframes()
-        samples = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
-        if HARDWARE.get_device_type() == "v0":
-          samples = shape_v0_sound(samples)
-        self.loaded_sounds[sound] = samples
+          length = wavefile.getnframes()
+          samples = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
+          if is_v0:
+            samples = shape_v0_sound(samples)
+          cache[filename] = samples
+      self.loaded_sounds[sound] = cache[filename]
 
   def get_sound_data(self, frames): # get "frames" worth of data from the current alert sound, looping when required
 

@@ -242,3 +242,34 @@ def sync_car_params(fingerprint: str, brand: str | None = None, not_car: bool = 
   params.put("CarParams", raw)
   params.put("CarParamsPersistent", raw)
   params.put("CarParamsCache", raw)
+
+
+def apply_fake_procs(procs: list) -> list:
+  """Rewrite process_config.procs for FAKE_HARDWARE without cluttering upstream rows."""
+  from openpilot.common.hardware import ASIUS_HARDWARE, PC
+  from openpilot.system.manager.process import PythonProcess
+  from openpilot.system.manager.process_config import always_run, driverview, livestream, only_onroad, or_
+
+  disabled = {
+    "webcamerad", "micd", "mapsd", "calibrationd", "torqued", "controlsd", "joystickd",
+    "selfdrived", "card", "qcomgpsd", "ubloxd", "pigeond", "plannerd", "maneuversd",
+    "lateral_maneuversd", "radard",
+  }
+  replacements = {
+    "camerad": PythonProcess("camerad", "openpilot.system.fake.fake_cameras", or_(driverview, livestream)),
+    "sensord": PythonProcess("sensord", "openpilot.system.fake.fake_sensors", only_onroad, enabled=not PC),
+    "soundd": PythonProcess("soundd", "openpilot.system.fake.fake_speakers", always_run),
+    "ledd": PythonProcess("ledd", "openpilot.system.fake.fake_leds", always_run, enabled=ASIUS_HARDWARE),
+    "pandad": PythonProcess("pandad", "openpilot.system.fake.fake_panda", always_run),
+    "m10d": PythonProcess("m10d", "openpilot.system.fake.fake_gps", only_onroad, enabled=ASIUS_HARDWARE),
+  }
+  out = []
+  for p in procs:
+    if p.name in replacements:
+      out.append(replacements[p.name])
+    else:
+      if p.name in disabled:
+        p.enabled = False
+      out.append(p)
+  out.append(PythonProcess("fake_car", "openpilot.system.fake.fake_car", or_(only_onroad, driverview), enabled=True))
+  return out

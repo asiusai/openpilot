@@ -192,10 +192,17 @@ class M10:
     for key, (size, value) in CONFIG.items():
       payload += struct.pack('<I', key) + value.to_bytes(size, 'little')
     self.request(0x06, 0x8a, payload)
-    for key, (size, value) in (*CONFIG.items(), (CFG_UART1_BAUDRATE, (4, BAUDRATE))):
-      reply = self.request(0x06, 0x8b, b'\x00\x00\x00\x00' + struct.pack('<I', key))
-      if len(reply) != 8 + size or reply[4:8] != struct.pack('<I', key) or int.from_bytes(reply[8:], 'little') != value:
+    items = (*CONFIG.items(), (CFG_UART1_BAUDRATE, (4, BAUDRATE)))
+    # Poll all RAM configuration keys in one UBX-CFG-VALGET round-trip.
+    reply = self.request(0x06, 0x8b, b'\x00\x00\x00\x00' + b''.join(struct.pack('<I', key) for key, _ in items))
+    pos = 4
+    expected_len = 4 + sum(4 + size for _, (size, _) in items)
+    if len(reply) != expected_len:
+      raise ValueError('M10 configuration readback failed')
+    for key, (size, value) in items:
+      if reply[pos:pos + 4] != struct.pack('<I', key) or int.from_bytes(reply[pos + 4:pos + 4 + size], 'little') != value:
         raise ValueError('M10 configuration readback failed')
+      pos += 4 + size
     self.tty.reset_input_buffer()
     self.framer.reset()
 

@@ -1,4 +1,5 @@
 """Speak the local Bluetooth Numeric Comparison value without network access."""
+import os
 import threading
 import wave
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from openpilot.common.swaglog import cloudlog
-from openpilot.system.asius.vamos import ANNOUNCEMENTS, read_confirmation, read_announcement
+from openpilot.system.asius.vamos import ANNOUNCEMENTS, PAIRING, read_confirmation, read_announcement
 
 SAMPLE_RATE = 48000
 
@@ -26,6 +27,9 @@ class PairingSpeech:
     self.clip = None
     self.offset = 0
     self.lock = threading.Lock()
+    self._pairing_mtime: tuple[int, int | None, int | None] | None = None
+    self._cached_status = None
+    self._cached_announcement = None
 
   def _ensure_loaded(self) -> None:
     if self._loaded:
@@ -51,9 +55,31 @@ class PairingSpeech:
   def playing(self) -> bool:
     return self.clip is not None
 
+  def _pairing_sig(self) -> tuple[int, int | None, int | None] | None:
+    try:
+      dir_m = os.stat(PAIRING).st_mtime_ns
+    except OSError:
+      return None
+    s_m = a_m = None
+    try:
+      s_m = os.stat(PAIRING / 'status.json').st_mtime_ns
+    except OSError:
+      pass
+    try:
+      a_m = os.stat(PAIRING / 'speech.json').st_mtime_ns
+    except OSError:
+      pass
+    return (dir_m, s_m, a_m)
+
   def update(self, onroad: bool, critical: bool, now: float) -> None:
-    status = None if onroad or critical else read_confirmation(now=now)
-    announcement = None if critical else read_announcement(now=now)
+    sig = self._pairing_sig()
+    # Skip repeated JSON reads at 20 Hz when pairing files have not changed and nothing is active.
+    if sig != self._pairing_mtime or self._cached_status is not None or self._cached_announcement is not None:
+      self._pairing_mtime = sig
+      self._cached_status = None if onroad or critical else read_confirmation(now=now)
+      self._cached_announcement = None if critical else read_announcement(now=now)
+    status = None if onroad or critical else self._cached_status
+    announcement = None if critical else self._cached_announcement
     # The refusal is useful with ignition on. All actual pairing speech stays offroad.
     if onroad and announcement and announcement['outcome'] != 'busy':
       announcement = None

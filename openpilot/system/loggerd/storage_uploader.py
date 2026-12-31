@@ -79,6 +79,7 @@ class StorageUploader(Uploader):
     self.retry_after: dict[str, float] = {}
     self.policy_retry_after = 0.0
     self._synced_summaries: dict[str, tuple[int, int, int, int]] = {}
+    self._summaries_dir_mtime: int | None = None
     self._access_cache: tuple[Any, dict] | None = None
 
   def defer_storage_policy(self, error: Exception, path: str = "") -> None:
@@ -167,10 +168,23 @@ class StorageUploader(Uploader):
     self._synced_summaries[route_id] = (p_stat.st_mtime_ns, p_stat.st_size, m_stat.st_mtime_ns, m_stat.st_size)
 
   def sync_summaries(self):
-    for path in sorted((Path(self.root)/'.summaries').glob('*.json')):
+    summaries_dir = Path(self.root) / '.summaries'
+    try:
+      mtime = summaries_dir.stat().st_mtime_ns
+    except OSError:
+      self._summaries_dir_mtime = None
+      return
+    if mtime == self._summaries_dir_mtime:
+      return
+    for path in sorted(summaries_dir.glob('*.json')):
       if path.with_suffix('.deleted').exists():
         continue
       self.sync_summary(path.stem)
+    # Record mtime only after all summaries succeed so transient errors retry on the next pass.
+    try:
+      self._summaries_dir_mtime = summaries_dir.stat().st_mtime_ns
+    except OSError:
+      self._summaries_dir_mtime = None
 
   def next_file_to_upload(self, metered: bool) -> tuple[str, str, str] | None:
     automatic = None

@@ -18,6 +18,7 @@ from openpilot.system.webrtc.device.bitrate import LivestreamBitrateController
 from openpilot.system.webrtc.device.messaging import CerealIncomingMessageProxy, CerealOutgoingMessageProxy, DynamicPubMaster
 from openpilot.system.webrtc.helpers import StreamRequestBody
 from openpilot.system.webrtc.schema import generate_field
+from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.cereal import messaging, log
@@ -73,7 +74,11 @@ class StreamSession:
     self.stream = builder.stream()
     self.bitrate_controller = None
     if body.cameras:
-      self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
+      if ASIUS_HARDWARE:
+        from openpilot.system.asius.bitrate import LivestreamBitrateController as AsiusBitrateController
+        self.bitrate_controller = AsiusBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
+      else:
+        self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
 
     # start proxies
     self.raw = body.raw
@@ -112,9 +117,6 @@ class StreamSession:
   async def get_answer(self):
     return await self.stream.start()
 
-  def send_event(self, message: str):
-    self.stream.get_messaging_channel().send(message)
-
   def message_handler(self, message: bytes | str):
     try:
       if self.raw and isinstance(message, bytes):
@@ -137,7 +139,7 @@ class StreamSession:
                 and time.monotonic() - self.in_car_request_at >= 0.05):
               self.in_car_request_id = identifier
               self.in_car_request_at = time.monotonic()
-              self.send_event(json.dumps({"type": "inCarState", "id": identifier, "state": self.in_car_state.snapshot()}))
+              self.stream.get_messaging_channel().send(json.dumps({"type": "inCarState", "id": identifier, "state": self.in_car_state.snapshot()}))
           case "livestreamCameraSwitch":
             # only needed for 1 track stream
             if len(self.video_tracks) == 1:
@@ -163,7 +165,7 @@ class StreamSession:
             pong = json.dumps({"type": "clockSync", "data": {
               "action": "pong", "browserSendTime": payload["data"]["browserSendTime"], "deviceTime": time.time() * 1000, # noqa: TID251
             }})
-            self.send_event(pong)
+            self.stream.get_messaging_channel().send(pong)
           case "enableTimingSei":
             for track in self.video_tracks:
               track.timing_sei_enabled = bool(payload["data"]["enabled"])
@@ -181,7 +183,7 @@ class StreamSession:
     except TimeoutError:
       self.logger.warning("Stream session (%s) timed out after %d s", self.identifier, self.session_timeout)
       try:
-        self.send_event(json.dumps({"type": "disconnect", "data": "Session timed out"}))
+        self.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "Session timed out"}))
       except Exception:
         pass
 
@@ -282,7 +284,7 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
     for sid, s in list(stream_dict.items()):
       if s.run_task and not s.run_task.done():
         try:
-          s.send_event(json.dumps({"type": "disconnect", "data": "Another device has connected, closing this session."}))
+          s.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "Another device has connected, closing this session."}))
         except Exception:
           pass
       await s.stop()
@@ -339,7 +341,7 @@ async def handle_get_schema(state: ServerState, services_param: str) -> tuple[in
 async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, bytes, str]:
   for session in list(state.streams.values()):
     try:
-      session.send_event(json.dumps(payload))
+      session.stream.get_messaging_channel().send(json.dumps(payload))
     except Exception:
       continue
 
@@ -349,7 +351,7 @@ async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, byt
 async def on_shutdown(state: ServerState):
   for session in list(state.streams.values()):
     try:
-      session.send_event(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
+      session.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
     except Exception:
       pass
     await session.stop()

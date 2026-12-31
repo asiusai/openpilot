@@ -354,7 +354,12 @@ def _live_services(sm: messaging.SubMaster,
       elif seen:
         data = sm[service]
         if service == "onroadEvents":
-          entry = [event.to_dict() for event in data]
+          entry = _json_safe([event.to_dict() for event in data])
+        elif service == "managerState":
+          entry = {"processes": [
+            {"name": str(p.name), "running": bool(p.running), "shouldBeRunning": bool(p.shouldBeRunning), "exitCode": int(p.exitCode)}
+            for p in data.processes if p.shouldBeRunning and not p.running
+          ]}
         else:
           d: dict[str, Any] = data.to_dict()
           if service == "deviceState":
@@ -377,12 +382,7 @@ def _live_services(sm: messaging.SubMaster,
           if service in LIVE_STATE_FIELDS:
             fields = LIVE_STATE_FIELDS[service]
             d = {k: d[k] for k in fields if k in d}
-          elif service == "managerState":
-            d = {"processes": [
-              {k: process.get(k) for k in ("name", "running", "shouldBeRunning", "exitCode")}
-              for process in d.get("processes", []) if process.get("shouldBeRunning") and not process.get("running")
-            ]}
-          entry = d
+          entry = _json_safe(d)
       if cache is not None:
         cache[service] = (key, entry)
       if entry is not None:
@@ -470,8 +470,11 @@ class LiveStateSampler:
     self.updated_at = 0.
     self._service_cache: dict[str, tuple[tuple[int, bool, bool, bool], Any]] = {}
     self._params_dir_key: tuple[int, int, bool] | None = None
+    self._route_store = RouteStore(params)
+    self._proxy_requests = ProxyRequests(params)
     self._navigation: dict[str, Any] | None = None
     self._http_requests: list[str] | None = None
+    self.is_live_streaming = False
 
   def _params_state_key(self) -> tuple[int, int, bool] | None:
     has_live_cal = bool(self.sm.alive["extrinsicsCalibration"] and self.sm.valid["extrinsicsCalibration"]
@@ -487,13 +490,14 @@ class LiveStateSampler:
     self.sm.update(0)
     dir_key = self._params_state_key()
     params_changed = dir_key is None or dir_key != self._params_dir_key
-    if self.snapshot is None or (params_changed and now - self.updated_at >= 1) or now - self.updated_at >= 5:
-      self.snapshot = _live_state_snapshot(self.sm, self.params)
+    if self.snapshot is None or (params_changed and now - self.updated_at >= 1) or now - self.updated_at >= 30:
+      self.snapshot = _json_safe(_live_state_snapshot(self.sm, self.params))
       self.updated_at = now
     if self._navigation is None or params_changed:
-      self._navigation = RouteStore(self.params).state()
-      self._http_requests = ProxyRequests(self.params).pending()
+      self._navigation = _json_safe(self._route_store.state())
+      self.is_live_streaming = bool(self.params.get_bool("IsLiveStreaming"))
       self._params_dir_key = dir_key
+    self._http_requests = self._proxy_requests.pending()
     navigation = self._navigation
     services = _live_services(self.sm, self._service_cache)
     if navigation.get("status") != "ready" or self.sm.logMonoTime["navInstruction"] / 1e9 < navigation.get("publishedAt", 0):

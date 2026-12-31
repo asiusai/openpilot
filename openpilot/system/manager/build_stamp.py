@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import stat
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -182,7 +183,7 @@ def write_build_stamp(
       continue
     except OSError:
       continue
-    if os.path.isdir(path_str):
+    if stat.S_ISDIR(st.st_mode):
       continue
     rec = f"FILE {st.st_mtime_ns // 1_000_000_000} {st.st_mtime_ns % 1_000_000_000} {st.st_size} {st.st_ino} {st.st_mode:x} {path_str}"
     file_records.append((st.st_dev, st.st_ino, rec))
@@ -222,3 +223,53 @@ def write_build_stamp(
     os.fsync(f.fileno())
   os.replace(tmp_path, out_path)
   return out_path
+
+
+def register_build_stamp(env, default_extras: bool) -> None:
+  import atexit
+  import SCons.Node.FS
+  from SCons.Script import BUILD_TARGETS, GetBuildFailures, GetOption
+
+  root_path = Path(env.Dir("#").abspath)
+  if GetOption("clean"):
+    try:
+      (root_path / STAMP_FILENAME).unlink()
+    except FileNotFoundError:
+      pass
+    return
+
+  is_full_default = (
+    not BUILD_TARGETS
+    and not GetOption("no_exec")
+    and not GetOption("help")
+    and not GetOption("ccflags")
+    and not GetOption("installers")
+    and GetOption("extras") == default_extras
+  )
+  if not is_full_default:
+    return
+
+  def _write_stamp_on_success() -> None:
+    if GetBuildFailures():
+      return
+    seen = set()
+    stack = [env.Dir(".")]
+    files = set()
+    while stack:
+      node = stack.pop().disambiguate()
+      if node in seen:
+        continue
+      seen.add(node)
+      if isinstance(node, SCons.Node.FS.File):
+        files.add(node.abspath)
+      # Include sources, explicit Depends, and scanner-discovered implicit headers.
+      stack += (node.prerequisites or []) + node.all_children(scan=True)
+    write_build_stamp(
+      root_path,
+      files,
+      cc=str(env.get("CC", "clang")),
+      cxx=str(env.get("CXX", "clang++")),
+      extras=bool(GetOption("extras")),
+    )
+
+  atexit.register(_write_stamp_on_success)

@@ -258,10 +258,25 @@ class HexagonMonitoringState:
       self.calibrate(transform)
       self.transform = key
     with ReadableFrame(buf) as data:
-      image = data[:self.height * self.stride].reshape(self.height, self.stride)[self.lines, :self.width]
-      np.copyto(self.pixels[:len(image), :self.width], image)
+      if self.stride == self.pixels.shape[1]:
+        n_lines = self.lines.stop - self.lines.start
+        np.copyto(self.pixels[:n_lines].ravel(), data[self.lines.start * self.stride : self.lines.stop * self.stride])
+      else:
+        image = data[:self.height * self.stride].reshape(self.height, self.stride)[self.lines, :self.width]
+        np.copyto(self.pixels[:len(image), :self.width], image)
     self.calib[:] = calib
     output = self.model.run().copy()
     if not np.all(np.isfinite(output)):
       raise RuntimeError('model output not finite')
     return output, time.perf_counter() - start
+
+
+def stop_on_signal(_signum, _frame):
+  raise KeyboardInterrupt
+
+
+def finalize_devices() -> None:
+  import contextlib
+  for dev in tuple(Device._opened_devices.values()):
+    with contextlib.suppress(Exception):
+      dev.finalize()

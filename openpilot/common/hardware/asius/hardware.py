@@ -1,8 +1,8 @@
 import subprocess
 from functools import cached_property
 
-from openpilot.common.hardware.base import ThermalConfig, ThermalZone
-from openpilot.common.hardware.comma.hardware import HardwareComma
+from openpilot.common.hardware.base import NetworkType, ThermalConfig, ThermalZone
+from openpilot.common.hardware.comma.hardware import HardwareComma, get_default_route_iface
 
 # openpilot invokes VamOS hardware helpers via sudo -n (VamOS docs/runtime.md, "VamOS helpers").
 VAMOS_HARDWARE = ["sudo", "-n", "/usr/bin/vamos-hardware"]
@@ -15,6 +15,17 @@ class HardwareAsius(HardwareComma):
 
   def get_device_type(self):
     return "v0"
+
+  def get_network_type(self):
+    try:
+      if (iface := get_default_route_iface()):
+        if iface.startswith(('wlan', 'wl')):
+          return NetworkType.wifi
+        if iface.startswith(('eth', 'en')):
+          return NetworkType.ethernet
+    except Exception:
+      pass
+    return super().get_network_type()
 
   def get_serial(self):
     with open("/sys/devices/soc0/serial_number") as serial_file:

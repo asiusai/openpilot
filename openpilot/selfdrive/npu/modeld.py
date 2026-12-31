@@ -4,25 +4,13 @@ import argparse
 import contextlib
 import signal
 
-from tinygrad import Device
-
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.modeld import modeld
-from openpilot.selfdrive.npu.hexagon_model import HexagonModelState
-
-
-def _stop_on_signal(_signum, _frame):
-  raise KeyboardInterrupt
-
-
-def _finalize_devices() -> None:
-  for dev in tuple(Device._opened_devices.values()):
-    with contextlib.suppress(Exception):
-      dev.finalize()
+from openpilot.selfdrive.npu.hexagon_model import HexagonModelState, finalize_devices, stop_on_signal
 
 
 def main(demo=False):
-  signal.signal(signal.SIGTERM, _stop_on_signal)
+  signal.signal(signal.SIGTERM, stop_on_signal)
   states: list[HexagonModelState] = []
 
   def make_state(cam_w, cam_h, _chestnut):
@@ -39,7 +27,7 @@ def main(demo=False):
     for state in states:
       with contextlib.suppress(Exception):
         state.close()
-    _finalize_devices()
+    finalize_devices()
 
 
 if __name__ == '__main__':

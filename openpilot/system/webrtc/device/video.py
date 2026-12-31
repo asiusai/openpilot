@@ -99,7 +99,6 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
         if not self._seen_keyframe:
           if not (getattr(msg, msg.which()).idx.flags & V4L2_BUF_FLAG_KEYFRAME):
             self.request_keyframe()
-            await asyncio.sleep(0.005)
             continue
           self._seen_keyframe = True
         break

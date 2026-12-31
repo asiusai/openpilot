@@ -1,8 +1,4 @@
 #include <cassert>
-#include <cerrno>
-#include <climits>
-#include <cstdlib>
-#include <mutex>
 #ifdef __COMMA_HARDWARE__
 #include <exception>
 #include <stdexcept>
@@ -12,6 +8,7 @@
 #include "system/loggerd/clip_encoder.h"
 #endif
 #include "system/loggerd/loggerd.h"
+#include "system/loggerd/live_controls.h"
 #include "system/loggerd/encoder/jpeg_encoder.h"
 
 #ifdef __COMMA_HARDWARE__
@@ -35,14 +32,7 @@ struct EncoderdState {
   std::atomic<uint32_t> start_frame_id = 0;
   bool camera_ready[VISION_STREAM_WIDE_ROAD + 1] = {};
   bool camera_synced[VISION_STREAM_WIDE_ROAD + 1] = {};
-
-  // Live stream parameter state shared across live camera threads
-  std::mutex live_params_lock;
-  Params live_params;
-  uint64_t live_bitrate_poll_ns = 0;
-  uint64_t live_keyframe_poll_ns = 0;
-  int live_bitrate = 0;
-  uint64_t live_keyframe_gen = 0;
+  LiveControlPoller live_controls;
 };
 
 // Handle initial encoder syncing by waiting for all encoders to reach the same frame id
@@ -64,43 +54,6 @@ bool sync_encoders(EncoderdState *s, VisionStreamType cam_type, uint32_t frame_i
     if (!synced) LOGD("camera %d waiting for frame %d, cur %d", cam_type, (int)s->start_frame_id, frame_id);
     return synced;
   }
-}
-
-struct LiveControlState {
-  int bitrate = 0;
-  uint64_t keyframe_gen = 0;
-};
-
-LiveControlState poll_live_controls(EncoderdState *s) {
-  std::scoped_lock lk(s->live_params_lock);
-  const uint64_t now = nanos_since_boot();
-  constexpr uint64_t kKeyframePollNs = 20ULL * 1000 * 1000;  // 20 ms
-  constexpr uint64_t kBitratePollNs = 100ULL * 1000 * 1000;  // 100 ms
-
-  if (s->live_bitrate_poll_ns == 0 || now - s->live_bitrate_poll_ns >= kBitratePollNs) {
-    s->live_bitrate_poll_ns = now;
-    std::string val = s->live_params.get("LivestreamEncoderBitrate");
-    if (!val.empty()) {
-      char *end = nullptr;
-      errno = 0;
-      long parsed = std::strtol(val.c_str(), &end, 10);
-      if (errno == 0 && end != val.c_str() && *end == '\0' && parsed > 0 && parsed <= INT_MAX) {
-        s->live_bitrate = static_cast<int>(parsed);
-      } else {
-        LOGE("invalid LivestreamEncoderBitrate value '%s'", val.c_str());
-      }
-    }
-  }
-
-  if (s->live_keyframe_poll_ns == 0 || now - s->live_keyframe_poll_ns >= kKeyframePollNs) {
-    s->live_keyframe_poll_ns = now;
-    if (s->live_params.getBool("LivestreamRequestKeyframe")) {
-      s->live_params.putBool("LivestreamRequestKeyframe", false);
-      ++s->live_keyframe_gen;
-    }
-  }
-
-  return {s->live_bitrate, s->live_keyframe_gen};
 }
 
 void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
@@ -197,7 +150,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
 
       LiveControlState live_ctrl;
       if (live) {
-        live_ctrl = poll_live_controls(s);
+        live_ctrl = s->live_controls.poll();
       }
 
       // encode a frame

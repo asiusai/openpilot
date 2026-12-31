@@ -1,12 +1,13 @@
 import json
 import math
+import os
 import select
 import signal
 import socket
 import time
 from dataclasses import dataclass
 
-from openpilot.cereal import log
+from openpilot.cereal import log, opendbc_import_path
 from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL as AGENT_PROTOCOL
 
 STARTUP_GRACE = 30.
@@ -396,16 +397,21 @@ class AgentLeds:
 
 
 _car_params: dict = {"raw": None, "value": DEFAULT_MAX_LAT_ACCEL}
+_car_capnp = None
 
 
 def car_max_lat_accel(params, current: float) -> float:
   """maxLateralAccel of the current CarParams (card writes them at each start), parsed only when they change."""
+  global _car_capnp
   raw = params.get("CarParams")
   if raw and raw != _car_params["raw"]:
-    from openpilot.cereal import messaging
-    from opendbc.car.structs import car
     try:
-      value = float(messaging.log_from_bytes(raw, car.CarParams).maxLateralAccel)
+      if _car_capnp is None:
+        import fastcapnp as capnp
+        # Load car.capnp directly without importing opendbc.car (which pulls in numpy).
+        _car_capnp = capnp.load(os.path.join(opendbc_import_path, "car.capnp"), imports=[opendbc_import_path])
+      with _car_capnp.CarParams.from_bytes(raw) as cp:
+        value = float(cp.maxLateralAccel)
       _car_params["value"] = value if math.isfinite(value) and value > 0 else DEFAULT_MAX_LAT_ACCEL
     except Exception:
       _car_params["value"] = DEFAULT_MAX_LAT_ACCEL
@@ -445,20 +451,29 @@ def main() -> None:
     'wideRoadCameraState',
   ], ignore_avg_freq=['managerState'])
   rk = Ratekeeper(RUNTIME_HZ)
-  # Settings change rarely; read them at 5 Hz.
+  # Settings change rarely; read them only when the params dir mtime changes.
   setup_complete = True
   next_state_read = 0.
+  last_params_mtime: int | None = None
+  params_dir = params.get_param_path()
   steer = SteerIndicator()
   sleep = OffroadLedSleep()
   taken_over = False
+  was_asleep = False
 
   while not done:
     sm.update(0)
     now = time.monotonic()
     offroad_asleep = sleep.update(sm, now, leds.button_pressed(now))
     if now >= next_state_read:
-      setup_complete = onboarding_status(params)["complete"]
-      steer.max_lat_accel = car_max_lat_accel(params, steer.max_lat_accel)
+      try:
+        mtime = os.stat(params_dir).st_mtime_ns
+      except OSError:
+        mtime = None
+      if mtime is None or mtime != last_params_mtime:
+        setup_complete = onboarding_status(params)["complete"]
+        steer.max_lat_accel = car_max_lat_accel(params, steer.max_lat_accel)
+        last_params_mtime = mtime
       next_state_read = now + (2.0 if offroad_asleep and setup_complete else 0.2)
     if not taken_over:
       taken_over = take_over_leds(sm, now)
@@ -477,8 +492,11 @@ def main() -> None:
           time.sleep(0.45)
       else:
         time.sleep(0.45)
-      rk = Ratekeeper(RUNTIME_HZ)
+      was_asleep = True
     else:
+      if was_asleep:
+        rk = Ratekeeper(RUNTIME_HZ)
+        was_asleep = False
       rk.keep_time()
 
   leds.set_colors(None, force=True)

@@ -57,21 +57,26 @@ bool sync_dma_buffer(int fd, uint64_t flags) {
 // Offset of the first Annex B NAL unit whose type matches, or size.
 template <typename F>
 size_t find_nal(const capnp::byte *data, size_t size, bool hevc, F match) {
-  for (size_t i = 0; i + 4 < size; ++i) {
+  for (size_t i = 0; i + 4 < size; ) {
     size_t start_code_size = 0;
-    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
-      start_code_size = 3;
-    } else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
-      start_code_size = 4;
+    if (data[i] == 0 && data[i + 1] == 0) {
+      if (data[i + 2] == 1) {
+        start_code_size = 3;
+      } else if (data[i + 2] == 0 && data[i + 3] == 1) {
+        start_code_size = 4;
+      }
     }
-    if (start_code_size == 0)
+    if (start_code_size == 0) {
+      ++i;
       continue;
+    }
 
     const uint8_t nal_type =
         hevc ? (data[i + start_code_size] >> 1) & 0x3f
              : data[i + start_code_size] & 0x1f;
     if (match(i, nal_type))
       return i;
+    i += start_code_size + 1;
   }
   return size;
 }
@@ -85,9 +90,16 @@ std::vector<capnp::byte> extract_codec_header(const capnp::byte *data,
 }
 
 bool bitstream_is_keyframe(const capnp::byte *data, size_t size, bool hevc) {
-  return find_nal(data, size, hevc, [&](size_t, uint8_t type) {
-    return hevc ? (type >= 19 && type <= 21) : type == 5;
-  }) < size;
+  bool is_key = false;
+  find_nal(data, size, hevc, [&](size_t, uint8_t type) {
+    if (hevc ? (type >= 19 && type <= 21) : type == 5) {
+      is_key = true;
+      return true;
+    }
+    // Stop at the first VCL slice NAL instead of scanning the full P-frame payload.
+    return hevc ? type <= 31 : (type >= 1 && type <= 5);
+  });
+  return is_key;
 }
 
 } // namespace
@@ -529,13 +541,16 @@ int VenusEncoder::encode_frame(VisionBuf *buf, VisionIpcBufExtra *extra) {
   {
     std::scoped_lock lk(extras_lock);
     extras.push_back(*extra);
-    outstanding.fetch_add(1);
-    if (!ioctl_ok(fd, VIDIOC_QBUF, &buffer, "VIDIOC_QBUF input")) {
-      extras.pop_back();
-      outstanding.fetch_sub(1);
-      release_input_slot(index);
-      return -1;
+  }
+  outstanding.fetch_add(1);
+  if (!ioctl_ok(fd, VIDIOC_QBUF, &buffer, "VIDIOC_QBUF input")) {
+    {
+      std::scoped_lock lk(extras_lock);
+      if (!extras.empty()) extras.pop_back();
     }
+    outstanding.fetch_sub(1);
+    release_input_slot(index);
+    return -1;
   }
   extras_cv.notify_one();
   return counter++;
@@ -594,22 +609,32 @@ void VenusEncoder::dequeue_handler() {
             codec_header = extract_codec_header(data, data_size, hevc);
 
           const unsigned int flags =
-              buffer.flags | (bitstream_is_keyframe(data, data_size, hevc)
-                                  ? V4L2_BUF_FLAG_KEYFRAME
-                                  : 0);
+              (buffer.flags & V4L2_BUF_FLAG_KEYFRAME)
+                  ? buffer.flags
+                  : (buffer.flags | (bitstream_is_keyframe(data, data_size, hevc)
+                                         ? V4L2_BUF_FLAG_KEYFRAME
+                                         : 0));
           kj::ArrayPtr<capnp::byte> header = {};
           const bool data_has_header =
               !codec_header.empty() && data_size >= codec_header.size() &&
               memcmp(data, codec_header.data(), codec_header.size()) == 0;
           if ((flags & V4L2_BUF_FLAG_KEYFRAME) && !codec_header.empty())
             header = kj::arrayPtr(codec_header.data(), codec_header.size());
+          capnp::byte *payload = data;
           size_t payload_size = data_size;
           if (data_has_header) {
             payload_size -= codec_header.size();
-            // Cap'n Proto references this buffer directly and requires a word-aligned start.
-            memmove(data, data + codec_header.size(), payload_size);
+            capnp::byte *shifted = data + codec_header.size();
+            if (reinterpret_cast<uintptr_t>(shifted) % 8 == 0) {
+              payload = shifted;
+            } else {
+              // Copy once into cached RAM instead of in-place memmove inside DMA mmap.
+              aligned_payload.resize(payload_size);
+              memcpy(aligned_payload.data(), shifted, payload_size);
+              payload = aligned_payload.data();
+            }
           }
-          publisher_publish(segment_num, index++, extra, flags, header, kj::arrayPtr(data, payload_size));
+          publisher_publish(segment_num, index++, extra, flags, header, kj::arrayPtr(payload, payload_size));
         }
         if (outstanding.load() > 0)
           outstanding.fetch_sub(1);

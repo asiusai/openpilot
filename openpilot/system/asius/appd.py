@@ -149,7 +149,7 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
   while not connection.closed.is_set():
     started = time.monotonic()
     try:
-      state = methods._json_safe(sampler.sample())
+      state = sampler.sample()
       connection.send({"type": "state", "state": state})
       now_busy = busy_reason(sm)
       if not sent_busy or now_busy != busy_state[0]:
@@ -161,7 +161,7 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
     except Exception:
       cloudlog.exception("appd.state_failed")
     active = ((sm.alive["deviceState"] and sm["deviceState"].started) or
-              sm.alive["driverMonitoringState"] or params.get_bool("IsLiveStreaming"))
+              sm.alive["driverMonitoringState"] or sampler.is_live_streaming)
     interval = STATE_INTERVAL_S if active else OFFROAD_STATE_INTERVAL_S
     connection.closed.wait(max(0., interval - (time.monotonic() - started)))
   connection.close()

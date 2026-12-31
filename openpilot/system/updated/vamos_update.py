@@ -18,6 +18,7 @@ def run_vamos_update(cmd: list[str]) -> str:
   params = Params()
   output: list[str] = []
   progress = 0
+  last_written_progress = -1
   process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8")
   assert process.stdout is not None
 
@@ -35,7 +36,9 @@ def run_vamos_update(cmd: list[str]) -> str:
       progress = max(progress, 90)
     elif "vamos-update: verifying esp from disk" in line:
       progress = max(progress, 95)
-    params.put("UpdaterProgress", progress, block=True)
+    if progress != last_written_progress:
+      params.put("UpdaterProgress", progress, block=True)
+      last_written_progress = progress
 
   returncode = process.wait()
   result = "".join(output)
