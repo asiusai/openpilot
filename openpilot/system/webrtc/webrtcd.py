@@ -125,7 +125,7 @@ class StreamSession:
           self.shared_pub_master.send(service, message)
         return
 
-      payload = json.loads(message)
+      payload = json.loads(message) if isinstance(message, (bytes, str)) else None
       if isinstance(payload, dict):
         msg_type = payload.get("type")
 
@@ -284,7 +284,8 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
     for sid, s in list(stream_dict.items()):
       if s.run_task and not s.run_task.done():
         try:
-          s.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "Another device has connected, closing this session."}))
+          ch = s.stream.get_messaging_channel()
+          ch.send(json.dumps({"type": "disconnect", "data": "Another device has connected, closing this session."}))
         except Exception:
           pass
       await s.stop()
@@ -341,7 +342,8 @@ async def handle_get_schema(state: ServerState, services_param: str) -> tuple[in
 async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, bytes, str]:
   for session in list(state.streams.values()):
     try:
-      session.stream.get_messaging_channel().send(json.dumps(payload))
+      ch = session.stream.get_messaging_channel()
+      ch.send(json.dumps(payload))
     except Exception:
       continue
 
@@ -351,7 +353,8 @@ async def handle_post_notify(state: ServerState, payload: Any) -> tuple[int, byt
 async def on_shutdown(state: ServerState):
   for session in list(state.streams.values()):
     try:
-      session.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
+      ch = session.stream.get_messaging_channel()
+      ch.send(json.dumps({"type": "disconnect", "data": "device streaming has been stopped."}))
     except Exception:
       pass
     await session.stop()

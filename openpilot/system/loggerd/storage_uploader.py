@@ -43,7 +43,10 @@ from openpilot.system.loggerd.storage_upload_queue import (
   clear_failure, publish_error, record_failure, upload_failure,
 )
 from openpilot.system.loggerd.route_summary import summary_path, storage_path, save_json
-from openpilot.system.loggerd.uploader import NetworkType, Uploader, allow_sleep, force_wifi
+from openpilot.system.loggerd.uploader import (
+  UPLOAD_ATTR_NAME, UPLOAD_ATTR_VALUE, NetworkType, Uploader, allow_sleep, force_wifi, listdir_by_creation,
+)
+from openpilot.system.loggerd.xattr_cache import getxattr
 
 STATE_PARAM = "StorageUploadState"
 ENCRYPTION_PARAM = "StorageEncryption"
@@ -93,20 +96,39 @@ class StorageUploader(Uploader):
   def list_upload_files(self, metered: bool) -> Iterator[tuple[str, str, str]]:
     # Preview and qlog are automatic on network connections. Viewing a route
     # does not request any other files, even on an unmetered connection.
-    for name, key, filename in super().list_upload_files(False):
-      folder = key.split("/", 1)[0]
+    deleted_routes: dict[str, bool] = {}
+    for folder in listdir_by_creation(self.root):
+      if not ROUTE_SEGMENT_RE.fullmatch(folder):
+        continue
+      path = os.path.join(self.root, folder)
+      if os.path.islink(path):
+        continue
       route_id = folder.rsplit("--", 1)[0]
-      if summary_path(self.root, route_id).with_suffix(".deleted").exists():
-        continue
-      if name not in ROUTE_FILES or not ROUTE_SEGMENT_RE.fullmatch(folder):
-        continue
-      if os.path.islink(filename) or os.path.islink(os.path.dirname(filename)):
+      deleted = deleted_routes.get(route_id)
+      if deleted is None:
+        deleted = deleted_routes[route_id] = summary_path(self.root, route_id).with_suffix(".deleted").exists()
+      if deleted:
         continue
       try:
-        if name in AUTO_UPLOAD_FILES or attribute_set(filename, REQUEST_ATTR_NAME):
-          yield name, key, filename
-      except FileNotFoundError:
+        names = os.listdir(path)
+      except OSError:
         continue
+      if any(name.endswith(".lock") for name in names):
+        continue
+      for name in sorted(names, key=lambda n: self.immediate_priority.get(n, 1000)):
+        if name not in ROUTE_FILES:
+          continue
+        filename = os.path.join(path, name)
+        if os.path.islink(filename):
+          continue
+        key = os.path.join(folder, name)
+        try:
+          if getxattr(filename, UPLOAD_ATTR_NAME) == UPLOAD_ATTR_VALUE:
+            continue
+          if name in AUTO_UPLOAD_FILES or attribute_set(filename, REQUEST_ATTR_NAME):
+            yield name, key, filename
+        except OSError:
+          continue
 
   def route_encrypted(self, route_id: str) -> bool:
     """Return the route encryption mode. The first summary upload fixes it with the local route state."""
@@ -188,9 +210,13 @@ class StorageUploader(Uploader):
 
   def next_file_to_upload(self, metered: bool) -> tuple[str, str, str] | None:
     automatic = None
+    has_summary: dict[str, bool] = {}
     for item in self.list_upload_files(metered):
       route_id = item[1].split("/", 1)[0].rsplit("--", 1)[0]
-      if not summary_path(self.root, route_id).exists():
+      ready = has_summary.get(route_id)
+      if ready is None:
+        ready = has_summary[route_id] = summary_path(self.root, route_id).exists()
+      if not ready:
         continue
       failure = upload_failure(item[2])
       if failure and (failure.get("permanent") or self.retry_after.get(item[2], 0) > time.monotonic()):

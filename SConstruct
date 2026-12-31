@@ -173,8 +173,8 @@ if arch == "comma_arm64":
   env.Append(LIBPATH=[
     "/usr/lib/aarch64-linux-gnu",
   ])
-  hardware_flag = "-D__ASIUS_HARDWARE__" if ASIUS_HARDWARE else "-D__COMMA_HARDWARE__"
-  arch_flags = [hardware_flag, "-mcpu=cortex-a57"]
+  arch_flags = (["-D__ASIUS_HARDWARE__", "-march=armv8.2-a+crc+crypto+fp16+dotprod+rcpc", "-mtune=cortex-a78"]
+                if ASIUS_HARDWARE else ["-D__COMMA_HARDWARE__", "-mcpu=cortex-a57"])
   env.Append(CCFLAGS=arch_flags)
   env.Append(CXXFLAGS=arch_flags)
 elif arch == "Darwin":
