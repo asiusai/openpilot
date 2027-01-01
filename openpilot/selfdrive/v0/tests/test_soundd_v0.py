@@ -1,12 +1,15 @@
 import json
 import math
+import os
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from openpilot.cereal import log
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.selfdrive.ui import pairing_speech
 from openpilot.selfdrive.v0.soundd import (
   AMBIENT_DB,
   DB_SCALE,
@@ -110,3 +113,41 @@ class TestSounddV0(OpenpilotTestCase):
 
     s.update_volume(AMBIENT_DB + 30.0, 11.0 + SOUND_FEEDBACK_HOLD_TIME + 0.05)
     self.assertGreater(s.current_volume, quiet_vol)
+
+  def test_pairing_speech_cache_key_and_empty_dir_stat_skip(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      ps = pairing_speech.PairingSpeech()
+      ps._loaded = True
+      ps.digits = {str(d): np.ones(4, dtype=np.float32) for d in range(10)}
+      ps.instructions = {'compare': np.ones(4, dtype=np.float32), 'confirm_button': np.ones(4, dtype=np.float32)}
+
+      real_stat = os.stat
+      stat_paths: list[str] = []
+
+      def tracking_stat(path, *args, **kwargs):
+        stat_paths.append(str(path))
+        return real_stat(path, *args, **kwargs)
+
+      with mock.patch.object(pairing_speech, 'PAIRING', root), \
+           mock.patch.object(pairing_speech.os, 'stat', side_effect=tracking_stat):
+        # First call on empty dir stats dir + status.json + speech.json.
+        ps.update(onroad=False, critical=False, now=100.0)
+        self.assertEqual(len(stat_paths), 3)
+        stat_paths.clear()
+
+        # Subsequent call with unchanged empty dir stats ONLY the directory.
+        ps.update(onroad=False, critical=False, now=100.1)
+        self.assertEqual(stat_paths, [str(root)])
+
+        # Write status.json while onroad=True: must NOT be played yet.
+        (root / 'status.json').write_text(json.dumps({
+          'phase': 'confirm', 'id': 'req-2', 'digits': '654321', 'created': 100.0, 'expires': 160.0,
+        }))
+        ps.update(onroad=True, critical=False, now=101.0)
+        self.assertFalse(ps.playing)
+
+        # Transition to onroad=False without modifying status.json: must read and play.
+        ps.update(onroad=False, critical=False, now=101.1)
+        self.assertTrue(ps.playing)
+        self.assertEqual(ps.request_id, 'req-2')

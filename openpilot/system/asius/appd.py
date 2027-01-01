@@ -20,6 +20,7 @@ from openpilot.system.athena.rpc import handle
 
 STATE_INTERVAL_S = 0.2
 OFFROAD_STATE_INTERVAL_S = 1.0
+OFFROAD_STATE_HEARTBEAT_S = 10.0
 RECONNECT_S = 2.
 DEVICE_BUSY = -32001
 RPC_BUSY = -32002
@@ -184,6 +185,17 @@ def serve_calls(connection: AgentConnection, pool: ThreadPoolExecutor, get_busy=
     connection.close()
 
 
+def _state_signature(state: dict) -> dict:
+  sig = {k: v for k, v in state.items() if k != "sampledAt"}
+  services = sig.get("services")
+  if isinstance(services, dict) and isinstance(services.get("deviceState"), dict):
+    sig["services"] = {
+      **services,
+      "deviceState": {k: v for k, v in services["deviceState"].items() if k != "uptime"},
+    }
+  return sig
+
+
 def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params, pool: ThreadPoolExecutor) -> None:
   connection = AgentConnection(sock)
   version = get_build_metadata().openpilot.version
@@ -196,11 +208,20 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
   reader.start()
   sampler = methods.LiveStateSampler(sm, params)
   sent_busy = False
+  last_state_sig: dict | None = None
+  last_state_sent = -float("inf")
   while not connection.closed.is_set():
     started = time.monotonic()
+    active = False
     try:
       state = sampler.sample()
-      connection.send({"type": "state", "state": state})
+      active = ((sm.alive["deviceState"] and sm["deviceState"].started) or
+                sm.alive["driverMonitoringState"] or sampler.is_live_streaming)
+      state_sig = _state_signature(state)
+      if active or state_sig != last_state_sig or started - last_state_sent >= OFFROAD_STATE_HEARTBEAT_S:
+        connection.send({"type": "state", "state": state})
+        last_state_sig = state_sig
+        last_state_sent = started
       now_busy = busy_reason(sm)
       if not sent_busy or now_busy != busy_state[0]:
         busy_state[0] = now_busy
@@ -210,8 +231,6 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
       break
     except Exception:
       cloudlog.exception("appd.state_failed")
-    active = ((sm.alive["deviceState"] and sm["deviceState"].started) or
-              sm.alive["driverMonitoringState"] or sampler.is_live_streaming)
     interval = STATE_INTERVAL_S if active else OFFROAD_STATE_INTERVAL_S
     connection.closed.wait(max(0., interval - (time.monotonic() - started)))
   connection.close()

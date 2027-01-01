@@ -1207,11 +1207,12 @@ void camerad_thread() {
     cam->camera.queue_all_buffers();
   }
   constexpr int start_gap_us = 38000;
-  auto stream_one = [&](const std::unique_ptr<CameraState> &cam) {
-    cam->camera.stream_on();
-    usleep(start_gap_us);
-  };
-  for (auto it = cams.rbegin(); it != cams.rend(); ++it) stream_one(*it);
+  for (auto it = cams.rbegin(); it != cams.rend(); ++it) {
+    (*it)->camera.stream_on();
+    if (it + 1 != cams.rend()) {
+      usleep(start_gap_us);
+    }
+  }
 
   LOG("-- v0 camerad streaming");
 
@@ -1275,6 +1276,17 @@ void camerad_thread() {
     deferred_writes.back().regs.reserve(16);
   }
 
+  struct ReadyFrame {
+    size_t cam_idx;
+    int buf_idx;
+    uint64_t timestamp_sof;
+    uint64_t timestamp_eof;
+    bool published;
+    bool valid;
+  };
+  std::vector<ReadyFrame> ready_frames;
+  ready_frames.reserve(cams.size());
+
   while (!do_exit) {
     // Wait for whichever camera finishes first, without delaying ready frames
     // while another camera is still reading out its sensor.
@@ -1284,16 +1296,6 @@ void camerad_thread() {
     }
     const uint64_t poll_now = nanos_since_boot();
     bool has_deferred_writes = false;
-    struct ReadyFrame {
-      size_t cam_idx;
-      int buf_idx;
-      uint64_t timestamp_sof;
-      uint64_t timestamp_eof;
-      bool published;
-      bool valid;
-    };
-    std::vector<ReadyFrame> ready_frames;
-    ready_frames.reserve(cams.size());
     // Drain all ready frames in three phases so synchronized road/wide peers are both
     // published to VisionIPC before running AE histograms, QBUF, or blocking CCI I2C writes.
     for (int pass = 0; pass < 2; pass++) {

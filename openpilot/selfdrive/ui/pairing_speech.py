@@ -27,7 +27,8 @@ class PairingSpeech:
     self.clip = None
     self.offset = 0
     self.lock = threading.Lock()
-    self._pairing_mtime: tuple[int, int | None, int | None] | None = None
+    self._empty_dir_key: tuple[int, int] | None = None
+    self._cache_key: tuple[tuple[tuple[int, int], int | None, int | None] | None, bool, bool] | None = None
     self._cached_status = None
     self._cached_announcement = None
 
@@ -55,11 +56,15 @@ class PairingSpeech:
   def playing(self) -> bool:
     return self.clip is not None
 
-  def _pairing_sig(self) -> tuple[int, int | None, int | None] | None:
+  def _pairing_sig(self) -> tuple[tuple[int, int], int | None, int | None] | None:
     try:
-      dir_m = os.stat(PAIRING).st_mtime_ns
+      st = os.stat(PAIRING)
     except OSError:
+      self._empty_dir_key = None
       return None
+    dir_key = (st.st_ino, st.st_mtime_ns)
+    if self._empty_dir_key == dir_key:
+      return (dir_key, None, None)
     s_m = a_m = None
     try:
       s_m = os.stat(PAIRING / 'status.json').st_mtime_ns
@@ -69,15 +74,17 @@ class PairingSpeech:
       a_m = os.stat(PAIRING / 'speech.json').st_mtime_ns
     except OSError:
       pass
-    return (dir_m, s_m, a_m)
+    self._empty_dir_key = dir_key if s_m is None and a_m is None else None
+    return (dir_key, s_m, a_m)
 
   def update(self, onroad: bool, critical: bool, now: float) -> None:
     sig = self._pairing_sig()
+    cache_key = (sig, onroad, critical)
     # Skip repeated JSON reads at 20 Hz when pairing files have not changed and nothing is active.
-    if sig != self._pairing_mtime or self._cached_status is not None or self._cached_announcement is not None:
-      self._pairing_mtime = sig
-      self._cached_status = None if onroad or critical else read_confirmation(now=now)
-      self._cached_announcement = None if critical else read_announcement(now=now)
+    if cache_key != self._cache_key or self._cached_status is not None or self._cached_announcement is not None:
+      self._cache_key = cache_key
+      self._cached_status = None if onroad or critical else read_confirmation(root=PAIRING, now=now)
+      self._cached_announcement = None if critical else read_announcement(root=PAIRING, now=now)
     status = None if onroad or critical else self._cached_status
     announcement = None if critical else self._cached_announcement
     # The refusal is useful with ignition on. All actual pairing speech stays offroad.

@@ -17,7 +17,7 @@ class _TrickleResponse:
     self.closed = True
 
   def iter_content(self, chunk_size):
-    assert chunk_size == 1
+    assert chunk_size == 512
     yield b"x"
 
 

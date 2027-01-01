@@ -524,6 +524,7 @@ class LiveStateSampler:
     self.updated_at = 0.
     self._service_cache: dict[str, tuple[tuple[int, bool, bool, bool], Any]] = {}
     self._params_dir_key: tuple[int, int, bool] | None = None
+    self._snapshot_dir_key: tuple[int, int, bool] | None = None
     self._route_store = RouteStore(params)
     self._proxy_requests = ProxyRequests(params)
     self._navigation: dict[str, Any] | None = None
@@ -544,9 +545,11 @@ class LiveStateSampler:
     self.sm.update(0)
     dir_key = self._params_state_key()
     params_changed = dir_key is None or dir_key != self._params_dir_key
-    if self.snapshot is None or (params_changed and now - self.updated_at >= 1) or now - self.updated_at >= 30:
+    snapshot_dirty = self.snapshot is None or dir_key is None or dir_key != self._snapshot_dir_key
+    if self.snapshot is None or (snapshot_dirty and now - self.updated_at >= 1):
       self.snapshot = _json_safe(_live_state_snapshot(self.sm, self.params))
       self.updated_at = now
+      self._snapshot_dir_key = dir_key
     if self._navigation is None or params_changed:
       self._navigation = _json_safe(self._route_store.state())
       self.is_live_streaming = bool(self.params.get_bool("IsLiveStreaming"))

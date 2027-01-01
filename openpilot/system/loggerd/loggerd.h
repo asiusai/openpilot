@@ -12,6 +12,7 @@
 #include "common/swaglog.h"
 #include "common/util.h"
 
+#include "system/loggerd/asius_settings.h"
 #include "system/loggerd/logger.h"
 
 constexpr int MAIN_FPS = 20;
@@ -53,34 +54,23 @@ struct EncoderSettings {
   bool constant_bitrate = false;
 
   static EncoderSettings MainEncoderSettings(int in_width) {
-    // Venus VBR records 25% above the target. Constant bitrate holds the comma file size.
-    const bool cbr = Hardware::get_device_type() == cereal::InitData::DeviceType::V0;
+    if (asius::is_v0()) return asius::main_encoder_settings<EncoderSettings>(in_width, MAIN_ENCODE_TYPE);
     if (in_width <= 1344) {
-      return EncoderSettings{.encode_type = MAIN_ENCODE_TYPE, .bitrate = 5'000'000, .gop_size = 20, .constant_bitrate = cbr};
+      return EncoderSettings{.encode_type = MAIN_ENCODE_TYPE, .bitrate = 5'000'000, .gop_size = 20};
     } else {
-      return EncoderSettings{.encode_type = MAIN_ENCODE_TYPE, .bitrate = 10'000'000, .gop_size = 30, .constant_bitrate = cbr};
+      return EncoderSettings{.encode_type = MAIN_ENCODE_TYPE, .bitrate = 10'000'000, .gop_size = 30};
     }
   }
 
   static EncoderSettings QcamEncoderSettings() {
-    if (Hardware::get_device_type() == cereal::InitData::DeviceType::V0) {
-      return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::FULL_H_E_V_C, .bitrate = 256'000, .gop_size = 40, .constant_bitrate = true};
-    }
+    if (asius::is_v0()) return asius::qcam_encoder_settings<EncoderSettings>();
     return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = 256'000, .gop_size = 15};
   }
 
   static EncoderSettings StreamEncoderSettings() {
-    const bool v0 = Hardware::get_device_type() == cereal::InitData::DeviceType::V0;
-    const int default_bitrate = v0 ? 1'500'000 : 5'000'000;
-    const char *env = getenv("STREAM_BITRATE");
-    int parsed = env ? atoi(env) : 0;
-    int _stream_bitrate = parsed > 0 ? parsed : default_bitrate;
-    return EncoderSettings{
-      .encode_type = cereal::EncodeIndex::Type::QCAMERA_H264,
-      .bitrate = _stream_bitrate,
-      .gop_size = v0 ? 20 : 5,
-      .constant_bitrate = v0,
-    };
+    if (asius::is_v0()) return asius::stream_encoder_settings<EncoderSettings>();
+    int _stream_bitrate = getenv("STREAM_BITRATE") ? atoi(getenv("STREAM_BITRATE")) : 5'000'000;
+    return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = _stream_bitrate , .gop_size = 5};
   }
 };
 
@@ -168,8 +158,8 @@ const EncoderInfo qcam_encoder_info = {
   .publish_name = "qNarrowRoadEncodeData",
   .filename = "qcamera.mp4",
   .include_audio = Params().getBool("RecordAudio"),
-  .frame_width = Hardware::get_device_type() == cereal::InitData::DeviceType::V0 ? 672 : 526,
-  .frame_height = Hardware::get_device_type() == cereal::InitData::DeviceType::V0 ? 380 : 330,
+  .frame_width = asius::qcam_width(),
+  .frame_height = asius::qcam_height(),
   .get_settings = [](int){return EncoderSettings::QcamEncoderSettings();},
   INIT_ENCODE_FUNCTIONS(QNarrowRoadEncode),
 };

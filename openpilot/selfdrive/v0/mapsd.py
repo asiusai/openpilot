@@ -17,6 +17,7 @@ from openpilot.selfdrive.navigation.tiles import RemoteTiles
 from openpilot.system.asius.navigation import resolve_pmtiles_url
 
 RETRY_SECONDS = 10
+_ZERO_BYTES = bytes(SIZE * SIZE)
 
 
 class ProtomapsTiles(RemoteTiles):
@@ -32,7 +33,7 @@ class V0MapsD(MapsD):
     self.route_version = 0
     self.rendered: tuple[tuple[int, int], bytes] | None = None
 
-  def update(self, sm) -> tuple[np.ndarray, int]:
+  def update_bytes(self, sm) -> tuple[bytes, int]:
     if sm.updated["navRoute"]:
       route = np.array([(c.longitude, c.latitude) for c in sm["navRoute"].coordinates], dtype=np.float64).reshape((-1, 2))
       self.route_version = sm.logMonoTime["navRoute"]
@@ -44,17 +45,17 @@ class V0MapsD(MapsD):
 
     source = latest_gps_source(sm)
     if self.tracker is None or source is None:
-      return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+      return _ZERO_BYTES, 0
 
     gps_mono_time = sm.logMonoTime[source]
     key = (gps_mono_time, self.route_version)
     if self.rendered is not None and self.rendered[0] == key:
-      return np.frombuffer(self.rendered[1], dtype=np.uint8).reshape((SIZE, SIZE)), gps_mono_time
+      return self.rendered[1], gps_mono_time
 
     now = time.monotonic()
     try:
       if now < self.retry_at:
-        return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+        return _ZERO_BYTES, 0
       if self.renderer is None:
         self.renderer = MapRenderer(PMTiles(ProtomapsTiles()))
       if not self.prefetched:
@@ -65,12 +66,16 @@ class V0MapsD(MapsD):
       if valid:
         data = image.tobytes()
         self.rendered = (key, data)
-        return np.frombuffer(data, dtype=np.uint8).reshape((SIZE, SIZE)), gps_mono_time
+        return data, gps_mono_time
     except Exception:
       cloudlog.exception("mapsd.render_failed")
       self.close()
       self.retry_at = now + RETRY_SECONDS
-    return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+    return _ZERO_BYTES, 0
+
+  def update(self, sm) -> tuple[np.ndarray, int]:
+    data, timestamp = self.update_bytes(sm)
+    return np.frombuffer(data, dtype=np.uint8).reshape((SIZE, SIZE)), timestamp
 
   def close(self):
     super().close()
@@ -87,8 +92,8 @@ def main():
   try:
     while True:
       sm.update(0)
-      image, timestamp = mapsd.update(sm)
-      server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), rk.frame, timestamp, time.monotonic_ns())
+      data, timestamp = mapsd.update_bytes(sm)
+      server.send(VisionStreamType.VISION_STREAM_MAP, data, rk.frame, timestamp, time.monotonic_ns())
       rk.keep_time()
   finally:
     mapsd.close()

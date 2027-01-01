@@ -5,11 +5,54 @@ from collections.abc import Sequence
 from opendbc.car.structs import car
 from openpilot.common.hardware import ASIUS_HARDWARE, PC
 from openpilot.common.params import Params
+from openpilot.system.asius.registration import UNREGISTERED_DONGLE_ID
 from openpilot.system.manager.process import ManagerProcess, NativeProcess, PythonProcess
 
 FAKE = os.getenv("FAKE_HARDWARE") == "1" or os.path.exists(os.getenv("ASIUS_FAKE_FLAG", "/data/fake_hardware"))
 # A Dragon runs the stock loops of modeld and dmonitoringmodeld with its models on the NPU
 NPU_OR_MODELD = "npu" if ASIUS_HARDWARE else "modeld"
+
+_param_cache_dir_key: tuple[str, int, int] | None = None
+_bool_cache: dict[str, bool] = {}
+_value_cache: dict[str, object] = {}
+_ublox_set: str | None = None
+
+
+def _sync_param_cache(params: Params) -> bool:
+  global _param_cache_dir_key
+  try:
+    path = params.get_param_path()
+    st = os.stat(path)
+  except (AttributeError, OSError, TypeError):
+    return False
+  key = (path, st.st_ino, st.st_mtime_ns)
+  if key != _param_cache_dir_key:
+    _bool_cache.clear()
+    _value_cache.clear()
+    _param_cache_dir_key = key
+  return True
+
+
+def _get_bool(params: Params, key: str) -> bool:
+  if not _sync_param_cache(params):
+    return params.get_bool(key)
+  val = _bool_cache.get(key)
+  if val is None:
+    val = params.get_bool(key)
+    _bool_cache[key] = val
+  return val
+
+
+def _get_param(params: Params, key: str):
+  if not _sync_param_cache(params):
+    return params.get(key)
+  if key not in _value_cache:
+    _value_cache[key] = params.get(key)
+  return _value_cache[key]
+
+
+def registered(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return _get_param(params, "DongleId") not in (None, UNREGISTERED_DONGLE_ID)
 
 
 def offroad_camera_ready() -> bool:
@@ -17,28 +60,32 @@ def offroad_camera_ready() -> bool:
   return not ASIUS_HARDWARE or {6, 7}.issubset(os.sched_getaffinity(0))
 
 def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return started or (params.get_bool("IsDriverViewEnabled") and offroad_camera_ready())
+  return started or (_get_bool(params, "IsDriverViewEnabled") and offroad_camera_ready())
 
 def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return params.get_bool("IsLiveStreaming") and (started or offroad_camera_ready())
+  return _get_bool(params, "IsLiveStreaming") and (started or offroad_camera_ready())
 
 def sound(started: bool, params: Params, CP: car.CarParams) -> bool:
   from openpilot.system.asius.vamos import pairing_sound_active
-  return driverview(started, params, CP) or params.get_bool("VoiceAlertsEnabled") or pairing_sound_active()
+  return driverview(started, params, CP) or _get_bool(params, "VoiceAlertsEnabled") or pairing_sound_active()
 
 def navd(started: bool, params: Params, CP: car.CarParams) -> bool:
   # Asius v0 has no screen. navd also serves the app there, on every drive and offroad when navigation is on.
   if ASIUS_HARDWARE:
-    return started or params.get_bool("NavigationEnabled")
-  return started and params.get_bool("NavigationEnabled")
+    return started or _get_bool(params, "NavigationEnabled")
+  return started and _get_bool(params, "NavigationEnabled")
 
 def storage_upload(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return not PC and params.get_bool("StorageUploadEnabled")
+  return not PC and registered(started, params, CP) and _get_bool(params, "StorageUploadEnabled")
 
 def m10d(started: bool, params: Params, CP: car.CarParams) -> bool:
+  global _ublox_set
   # m10d publishes gpsLocationExternal, like ubloxd on comma hardware (see ublox() in process_config.py)
-  if not params.get_bool("UbloxAvailable"):
-    params.put_bool("UbloxAvailable", True, block=True)
+  path = params.get_param_path()
+  if _ublox_set != path:
+    if not _get_bool(params, "UbloxAvailable"):
+      params.put_bool("UbloxAvailable", True, block=True)
+    _ublox_set = path
   return started
 
 
@@ -67,7 +114,7 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
   # Asius has no comma services: athena and the comma uploader are replaced by appd and the storage uploader
   by_name["manage_athenad"].enabled = False
   by_name["uploader"].enabled = False
-  _insert_after(out, "manage_athenad", PythonProcess("appd", "openpilot.system.asius.appd", always_run, enabled=ASIUS_HARDWARE))
+  _insert_after(out, "manage_athenad", PythonProcess("appd", "openpilot.system.asius.appd", registered, enabled=ASIUS_HARDWARE))
   _insert_after(out, "uploader", PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run))
   _insert_after(out, "route_summaryd", PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload))
 

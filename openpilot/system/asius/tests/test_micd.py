@@ -38,10 +38,12 @@ class TestMicd(unittest.TestCase):
 
   def test_callback_buffers_samples_and_update_computes_unchanged_spl(self):
     rng = np.random.default_rng(7)
-    samples = rng.normal(0, 0.02, FFT_SAMPLES)
+    samples = rng.normal(0, 0.02, FFT_SAMPLES).astype(np.float32)
     with patch("openpilot.selfdrive.v0.micd.Ratekeeper", return_value=SimpleNamespace(keep_time=Mock())), \
          patch("openpilot.selfdrive.v0.micd.messaging.PubMaster", return_value=Mock()):
       mic = Mic()
+      self.assertEqual(mic.audio.samples.dtype, np.float32)
+      self.assertFalse(hasattr(mic, "lock"))
       with patch("openpilot.selfdrive.v0.micd.messaging.new_message",
                  side_effect=lambda *args, **kwargs: SimpleNamespace(rawAudioData=SimpleNamespace(), soundPressure=SimpleNamespace())):
         with patch("openpilot.selfdrive.v0.micd.weighted_spl", wraps=weighted_spl) as weighted:
@@ -54,6 +56,20 @@ class TestMicd(unittest.TestCase):
     expected_pressure, expected_db = weighted_spl(samples)
     self.assertAlmostEqual(mic.sound_pressure_weighted, expected_pressure, places=14)
     self.assertAlmostEqual(mic.sound_pressure_level_weighted, expected_db, places=12)
+
+  def test_callback_clips_out_of_range_samples_before_int16(self):
+    sent = []
+    with patch("openpilot.selfdrive.v0.micd.Ratekeeper", return_value=SimpleNamespace(keep_time=Mock())), \
+         patch("openpilot.selfdrive.v0.micd.messaging.PubMaster", return_value=SimpleNamespace(send=lambda svc, msg: sent.append((svc, msg)))):
+      mic = Mic()
+      with patch("openpilot.selfdrive.v0.micd.messaging.new_message",
+                 side_effect=lambda *args, **kwargs: SimpleNamespace(rawAudioData=SimpleNamespace(), soundPressure=SimpleNamespace())):
+        indata = np.array([[-1.5], [-1.0], [0.0], [1.0], [1.5]], dtype=np.float32)
+        mic.callback(indata, len(indata), None, None)
+
+    self.assertEqual(len(sent), 1)
+    pcm = np.frombuffer(sent[0][1].rawAudioData.data, dtype=np.int16)
+    np.testing.assert_array_equal(pcm, np.array([-32767, -32767, 0, 32767, 32767], dtype=np.int16))
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ class AudioRingBuffer:
   def __init__(self, capacity: int = RING_SAMPLES):
     if capacity <= 0:
       raise ValueError("Audio ring capacity must be positive")
-    self.samples = np.empty(capacity, dtype=np.float64)
+    self.samples = np.empty(capacity, dtype=np.float32)
     self.read_index = 0
     self.write_index = 0
     self.count = 0
@@ -105,34 +105,25 @@ class Mic:
     self.rk = Ratekeeper(RATE)
     self.pm = messaging.PubMaster(["soundPressure", "rawAudioData"])
     self.audio = AudioRingBuffer()
-    self.fft_window = np.empty(FFT_SAMPLES, dtype=np.float64)
+    self.fft_window = np.empty(FFT_SAMPLES, dtype=np.float32)
     self.sound_pressure = 0.0
     self.sound_pressure_weighted = 0.0
     self.sound_pressure_level_weighted = 0.0
-    self.lock = threading.Lock()
 
   def update(self):
     if self.audio.read_window(self.fft_window):
-      sound_pressure, _ = calculate_spl(self.fft_window)
-      weighted, weighted_db = weighted_spl(self.fft_window)
-      with self.lock:
-        self.sound_pressure = sound_pressure
-        self.sound_pressure_weighted = weighted
-        self.sound_pressure_level_weighted = weighted_db
-    with self.lock:
-      sound_pressure = self.sound_pressure
-      weighted = self.sound_pressure_weighted
-      weighted_db = self.sound_pressure_level_weighted
+      self.sound_pressure, _ = calculate_spl(self.fft_window)
+      self.sound_pressure_weighted, self.sound_pressure_level_weighted = weighted_spl(self.fft_window)
     msg = messaging.new_message("soundPressure", valid=True)
-    msg.soundPressure.soundPressure = float(sound_pressure)
-    msg.soundPressure.soundPressureWeighted = float(weighted)
-    msg.soundPressure.soundPressureWeightedDb = float(weighted_db)
+    msg.soundPressure.soundPressure = float(self.sound_pressure)
+    msg.soundPressure.soundPressureWeighted = float(self.sound_pressure_weighted)
+    msg.soundPressure.soundPressureWeightedDb = float(self.sound_pressure_level_weighted)
     self.pm.send("soundPressure", msg)
     self.rk.keep_time()
 
   def callback(self, indata, frames, time, status):
     msg = messaging.new_message("rawAudioData", valid=True)
-    msg.rawAudioData.data = (indata[:, 0] * 32767).astype(np.int16).tobytes()
+    msg.rawAudioData.data = (np.clip(indata[:, 0], -1.0, 1.0) * 32767).astype(np.int16).tobytes()
     msg.rawAudioData.sampleRate = SAMPLE_RATE
     self.pm.send("rawAudioData", msg)
     self.audio.write(indata[:, 0])

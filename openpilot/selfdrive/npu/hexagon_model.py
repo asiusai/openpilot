@@ -100,12 +100,14 @@ class CameraSampler:
     self.width, self.height = width, height
     self.stride, self.y_height, self.uv_height, _ = get_nv12_info(width, height)
     self.size = self.stride * (self.y_height + self.uv_height)
-    self.transform: bytes | None = None
+    self.transform: np.ndarray | None = None
     w, h = MEDMODEL_INPUT_SIZE
     self.plane_len = (h // 2) * (w // 2)
     self.columns, self.rows = np.arange(w // 2, dtype=np.float32), np.arange(h // 2, dtype=np.float32)
     self.y_idx = np.empty((h // 2, w // 2, 4), np.uint32)
     self.uv_idx = np.empty((h // 2, w // 2), np.uint32)
+    self._y_ptr = self.y_idx.ctypes.data
+    self._uv_ptr = self.uv_idx.ctypes.data
     self._fallback_addresses: np.ndarray | None = None
     assert self.size < 1 << 24
     self.work = [np.empty((h // 2, w // 2), np.float32) for _ in range(3)]
@@ -151,14 +153,18 @@ class CameraSampler:
     return self._fallback_addresses
 
   def run(self, frame: VisionBuf | np.ndarray, transform: np.ndarray, out: np.ndarray) -> None:
-    if self.transform != (key := transform.tobytes()):
+    if self.transform is None or not np.array_equal(transform, self.transform):
       self.calibrate(transform)
-      self.transform = key
+      self.transform = transform.copy()
     # camerad owns VISIONBUF_SYNC_FROM_DEVICE before vipc_server->send(), so frames are CPU-coherent here.
-    data = np.frombuffer(frame.data, np.uint8)
+    # Do not cache frame pointers across calls: VisionIpcClient.connect() remaps buffers in-place on reconnect.
+    if isinstance(frame, np.ndarray) and frame.dtype == np.uint8 and frame.flags.c_contiguous:
+      data = frame.ravel()
+    else:
+      data = np.frombuffer(frame.data, np.uint8)
     if (_GATHER_NV12_6CH is not None and data.size >= self.size and
         out.dtype == np.uint8 and out.flags.c_contiguous and out.size == 6 * self.plane_len):
-      _GATHER_NV12_6CH(data.ctypes.data, self.y_idx.ctypes.data, self.uv_idx.ctypes.data, out.ctypes.data, self.plane_len)
+      _GATHER_NV12_6CH(data.ctypes.data, self._y_ptr, self._uv_ptr, out.ctypes.data, self.plane_len)
     else:
       np.take(data[:self.size], self._addresses(), out=out, mode='clip')
 
@@ -256,7 +262,7 @@ class HexagonMonitoringState:
     self.cam_stride[0] = 1408
 
     self.width, self.height, self.stride = cam_w, cam_h, get_nv12_info(cam_w, cam_h)[0]
-    self.transform: bytes | None = None
+    self.transform: np.ndarray | None = None
     self.lines = slice(0)
 
   def calibrate(self, transform: np.ndarray) -> None:
@@ -279,11 +285,14 @@ class HexagonMonitoringState:
 
   def run(self, buf: VisionBuf | np.ndarray, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
     start = time.perf_counter()
-    if self.transform != (key := transform.tobytes()):
+    if self.transform is None or not np.array_equal(transform, self.transform):
       self.calibrate(transform)
-      self.transform = key
+      self.transform = transform.copy()
     # camerad owns VISIONBUF_SYNC_FROM_DEVICE before vipc_server->send(), so frames are CPU-coherent here.
-    data = np.frombuffer(buf.data, np.uint8)
+    if isinstance(buf, np.ndarray) and buf.dtype == np.uint8 and buf.flags.c_contiguous:
+      data = buf.ravel()
+    else:
+      data = np.frombuffer(buf.data, np.uint8)
     if self.stride == self.pixels.shape[1]:
       n_lines = self.lines.stop - self.lines.start
       np.copyto(self.pixels[:n_lines].ravel(), data[self.lines.start * self.stride : self.lines.stop * self.stride])

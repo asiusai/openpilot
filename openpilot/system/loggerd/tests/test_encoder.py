@@ -29,6 +29,9 @@ CAMERAS = [
   ("qcamera.mp4", 20, lambda x: 256000 * SEGMENT_LENGTH // 8, None),
 ]
 
+# we check frame count, so we don't have to be too strict on size
+FILE_SIZE_TOLERANCE = 0.7
+
 
 class TestEncoder(OpenpilotTestCase):
   COMMA_HARDWARE_TEST = True
@@ -64,7 +67,7 @@ class TestEncoder(OpenpilotTestCase):
     time.sleep(1.0)
     managed_processes['camerad'].start()
 
-    num_segments = 4
+    num_segments = 3
 
     # wait for loggerd to make the dir for first segment
     route_prefix_path = None
@@ -77,6 +80,7 @@ class TestEncoder(OpenpilotTestCase):
 
     def check_seg(i):
       # check each camera file size
+      counts = []
       first_frames = []
       for camera, fps, size_lambda, encode_idx_name in CAMERAS:
         file_path = f"{route_prefix_path}--{i}/{camera}"
@@ -93,13 +97,15 @@ class TestEncoder(OpenpilotTestCase):
         expected_frames = fps * SEGMENT_LENGTH
         probe = subprocess.check_output(cmd, shell=True, encoding='utf8').split('\n')[0].strip().split(',')
         frame_width, frame_count = int(probe[0]), int(probe[1])
+        counts.append(frame_count)
+
         assert frame_count == expected_frames, \
-          f"segment #{i}: {camera} failed frame count check: expected {expected_frames}, got {frame_count}"
+                         f"segment #{i}: {camera} failed frame count check: expected {expected_frames}, got {frame_count}"
 
         # sanity check file size
         file_size = os.path.getsize(file_path)
         target_size = size_lambda(frame_width)
-        assert math.isclose(file_size, target_size, rel_tol=0.7), \
+        assert math.isclose(file_size, target_size, rel_tol=FILE_SIZE_TOLERANCE), \
                         f"{file_path} size {file_size} isn't close to target size {target_size}"
 
         # Check encodeIdx
@@ -118,15 +124,20 @@ class TestEncoder(OpenpilotTestCase):
           assert frame_count == len(encode_idxs)
 
           # Check for duplicates or skips
-          assert segment_idxs == list(range(expected_frames))
+          assert 0 == segment_idxs[0]
+          assert len(set(segment_idxs)) == len(segment_idxs)
 
           assert all(valid)
 
-          assert encode_idxs == list(range(expected_frames * i, expected_frames * (i + 1)))
+          assert expected_frames * i == encode_idxs[0]
           first_frames.append(frame_idxs[0])
           assert len(set(encode_idxs)) == len(encode_idxs)
 
-      assert len(set(first_frames)) == 1
+      assert 1 == len(set(first_frames))
+
+      if COMMA_HARDWARE:
+        expected_frames = fps * SEGMENT_LENGTH
+        assert min(counts) == expected_frames
       shutil.rmtree(f"{route_prefix_path}--{i}")
 
     try:

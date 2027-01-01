@@ -125,25 +125,48 @@ VenusEncoder::~VenusEncoder() {
   cleanup();
 }
 
-static int open_venus_encoder() {
-  for (int index = 0; index < 64; ++index) {
-    std::string path = util::string_format("/dev/video%d", index);
-    int candidate =
-        HANDLE_EINTR(open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
-    if (candidate < 0)
-      continue;
+static int try_open_venus_path(const std::string &path) {
+  int candidate =
+      HANDLE_EINTR(open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
+  if (candidate < 0)
+    return -1;
 
-    struct v4l2_capability capability = {};
-    bool found = ioctl(candidate, VIDIOC_QUERYCAP, &capability) == 0 &&
-                 strcmp(reinterpret_cast<const char *>(capability.driver),
-                        "qcom-venus") == 0 &&
-                 strstr(reinterpret_cast<const char *>(capability.card),
-                        "encoder") != nullptr;
-    if (found) {
-      LOGD("opened Venus encoder %s", path.c_str());
-      return candidate;
+  struct v4l2_capability capability = {};
+  bool found = ioctl(candidate, VIDIOC_QUERYCAP, &capability) == 0 &&
+               strcmp(reinterpret_cast<const char *>(capability.driver),
+                      "qcom-venus") == 0 &&
+               strstr(reinterpret_cast<const char *>(capability.card),
+                      "encoder") != nullptr;
+  if (found) {
+    LOGD("opened Venus encoder %s", path.c_str());
+    return candidate;
+  }
+  close(candidate);
+  return -1;
+}
+
+static int open_venus_encoder() {
+  static std::mutex cache_lock;
+  static std::string cached_path;
+
+  std::string path;
+  {
+    std::scoped_lock lk(cache_lock);
+    path = cached_path;
+  }
+  if (!path.empty()) {
+    int fd = try_open_venus_path(path);
+    if (fd >= 0) return fd;
+  }
+
+  for (int index = 0; index < 64; ++index) {
+    std::string candidate_path = util::string_format("/dev/video%d", index);
+    int fd = try_open_venus_path(candidate_path);
+    if (fd >= 0) {
+      std::scoped_lock lk(cache_lock);
+      cached_path = candidate_path;
+      return fd;
     }
-    close(candidate);
   }
   return -1;
 }
@@ -464,19 +487,19 @@ bool VenusEncoder::acquire_input_slot(int preferred_fd, bool prefer_staging,
 
   int chosen = find_slot();
   if (chosen < 0) {
-    ++input_waiters;
+    input_waiters.fetch_add(1, std::memory_order_seq_cst);
     const bool ready = input_cv.wait_for(lk, std::chrono::milliseconds(1000), [&] {
       chosen = find_slot();
       return chosen >= 0;
     });
-    --input_waiters;
+    input_waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (!ready) {
       return false;
     }
   }
   index = static_cast<unsigned int>(chosen);
   input_slots[index].in_use = true;
-  in_flight_inputs.fetch_add(1);
+  in_flight_inputs.fetch_add(1, std::memory_order_acq_rel);
   return true;
 }
 
@@ -487,9 +510,10 @@ void VenusEncoder::release_input_slot(unsigned int index) {
     if (index < input_slots.size() && input_slots[index].in_use) {
       input_slots[index].in_use = false;
       input_slots[index].last_released = ++release_seq;
-      if (in_flight_inputs.load() > 0) in_flight_inputs.fetch_sub(1);
+      if (in_flight_inputs.load(std::memory_order_relaxed) > 0)
+        in_flight_inputs.fetch_sub(1, std::memory_order_seq_cst);
     }
-    wake = input_waiters > 0;
+    wake = input_waiters.load(std::memory_order_seq_cst) > 0;
   }
   if (wake) input_cv.notify_all();
 }
@@ -626,11 +650,13 @@ void VenusEncoder::dequeue_handler() {
         VisionIpcBufExtra extra;
         if (buffer.index >= capture_buffers.size()) {
           LOGE("Venus encoder returned invalid capture index %u", buffer.index);
-          {
-            std::scoped_lock lk(input_lock);
-            outstanding = 0;
+          outstanding.store(0, std::memory_order_seq_cst);
+          if (input_waiters.load(std::memory_order_seq_cst) > 0) {
+            {
+              std::scoped_lock lk(input_lock);
+            }
+            input_cv.notify_all();
           }
-          input_cv.notify_all();
           stop_dequeue = true;
           break;
         }
@@ -687,23 +713,28 @@ void VenusEncoder::dequeue_handler() {
           }
           publisher_publish(segment_num, index++, extra, flags, header, kj::arrayPtr(payload, payload_size));
         }
-        bool wake_idle = false;
-        {
-          std::scoped_lock lk(input_lock);
-          if (outstanding.load() > 0)
-            outstanding.fetch_sub(1);
-          wake_idle = input_waiters > 0 && outstanding.load() == 0 && in_flight_inputs.load() == 0;
+        // Lock-free decrement on the hot path; seq_cst pairs with encoder_close()
+        // incrementing input_waiters before re-checking outstanding under input_lock.
+        unsigned int cur = outstanding.load(std::memory_order_relaxed);
+        while (cur > 0 && !outstanding.compare_exchange_weak(
+                              cur, cur - 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
         }
-        if (wake_idle)
-          input_cv.notify_all();
-        if (!queue_capture_buffer(buffer.index)) {
-          bool wake_err = false;
+        const unsigned int rem = cur > 0 ? cur - 1 : 0;
+        if (rem == 0 && input_waiters.load(std::memory_order_seq_cst) > 0 &&
+            in_flight_inputs.load(std::memory_order_seq_cst) == 0) {
           {
             std::scoped_lock lk(input_lock);
-            outstanding = 0;
-            wake_err = input_waiters > 0;
           }
-          if (wake_err) input_cv.notify_all();
+          input_cv.notify_all();
+        }
+        if (!queue_capture_buffer(buffer.index)) {
+          outstanding.store(0, std::memory_order_seq_cst);
+          if (input_waiters.load(std::memory_order_seq_cst) > 0) {
+            {
+              std::scoped_lock lk(input_lock);
+            }
+            input_cv.notify_all();
+          }
           stop_dequeue = true;
         }
       }
@@ -716,13 +747,13 @@ void VenusEncoder::dequeue_handler() {
         if (!try_dequeue(fd, buffer)) break;
         if (buffer.index >= input_slots.size()) {
           LOGE("Venus encoder returned invalid input index %u", buffer.index);
-          bool wake_err = false;
-          {
-            std::scoped_lock lk(input_lock);
-            outstanding = 0;
-            wake_err = input_waiters > 0;
+          outstanding.store(0, std::memory_order_seq_cst);
+          if (input_waiters.load(std::memory_order_seq_cst) > 0) {
+            {
+              std::scoped_lock lk(input_lock);
+            }
+            input_cv.notify_all();
           }
-          if (wake_err) input_cv.notify_all();
           stop_dequeue = true;
           break;
         }
@@ -744,12 +775,14 @@ void VenusEncoder::encoder_close() {
 
   {
     std::unique_lock lk(input_lock);
-    if (outstanding.load() > 0 || in_flight_inputs.load() > 0) {
-      ++input_waiters;
+    if (outstanding.load(std::memory_order_seq_cst) > 0 ||
+        in_flight_inputs.load(std::memory_order_seq_cst) > 0) {
+      input_waiters.fetch_add(1, std::memory_order_seq_cst);
       input_cv.wait_for(lk, std::chrono::milliseconds(2000), [this] {
-        return outstanding.load() == 0 && in_flight_inputs.load() == 0;
+        return outstanding.load(std::memory_order_seq_cst) == 0 &&
+               in_flight_inputs.load(std::memory_order_seq_cst) == 0;
       });
-      --input_waiters;
+      input_waiters.fetch_sub(1, std::memory_order_acq_rel);
     }
   }
   bool timed_out = false;

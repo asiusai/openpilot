@@ -129,12 +129,12 @@ class Soundd(UpstreamSoundd):
           self.prev_lane_change_state = lane_state
           selfdrive_state = sm['selfdriveState'] if sm.seen['selfdriveState'] and sm.valid['selfdriveState'] else None
           if (rising_start and selfdrive_state is not None and selfdrive_state.active and
-              str(selfdrive_state.alertStatus) == "normal" and self.current_alert == AudibleAlert.none and
+              selfdrive_state.alertStatus == log.SelfdriveState.AlertStatus.normal and self.current_alert == AudibleAlert.none and
               not self.voice.playing and not self.pairing_speech.playing):
             self.update_alert(AudibleAlert.prompt)
 
         if self.current_alert in critical_max_sounds:
-          elapsed = time.monotonic() - self.ramp_start_time
+          elapsed = max(0., now - self.ramp_start_time)
           ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
           self.current_volume = max(self.current_volume, ramp_vol)
           max_sound = critical_max_sounds[self.current_alert]

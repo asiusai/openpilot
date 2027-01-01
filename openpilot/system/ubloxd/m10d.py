@@ -240,7 +240,7 @@ def download_orbits() -> list[bytes]:
     deadline = time.monotonic() + ORBITS_FETCH_DEADLINE
     data = bytearray()
     # Yield often enough to enforce the total deadline against trickle responses.
-    for chunk in response.iter_content(1):
+    for chunk in response.iter_content(512):
       if time.monotonic() >= deadline:
         raise TimeoutError('Orbit response exceeded its total deadline')
       data.extend(chunk)

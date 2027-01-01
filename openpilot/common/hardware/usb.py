@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 from openpilot.common.hardware import ASIUS_HARDWARE
+from openpilot.common.hardware.asius.hardware import is_external_usb_device
 
 CHESTNUT_FW_VERSION = "8516b768"
 CHESTNUT_USB_IDS = ((0xADD1, 0x0001), (0x3801, 0x0001))
@@ -40,7 +41,7 @@ def read_int(path: Path, base: int = 10) -> int:
 
 
 def cable_connected() -> bool:
-  return read_int(TYPEC_CC_ORIENTATION_PATH) != 0
+  return not ASIUS_HARDWARE and read_int(TYPEC_CC_ORIENTATION_PATH) != 0
 
 
 def usb_host_connected() -> bool:
@@ -67,20 +68,6 @@ def controller(device: Path) -> Path | None:
     return None
 
 
-def external_device(device: Path, ctrl: Path | None) -> bool:
-  if device.name.startswith('usb') or ctrl is None:
-    return False  # Root hubs are present even when no cable is connected.
-  if ctrl.name in (PRIMARY_USB_CONTROLLER, 'a600000.usb'):
-    return True
-  if ASIUS_HARDWARE:
-    # Dragon's second port shares the onboard hub. Port 4 is the fixed radio.
-    hub = USB_DEVICES_PATH / device.name.split('.')[0]
-    onboard_hub = (read_int(hub / 'idVendor', 16), read_int(hub / 'idProduct', 16)) == (0x1A40, 0x0101)
-    radio = f'{hub.name}.4'
-    return onboard_hub and device != hub and device.name != radio and not device.name.startswith(f'{radio}.')
-  return False
-
-
 def get_usb_state() -> list[dict]:
   devices = []
   typec_orientation = read_int(TYPEC_CC_ORIENTATION_PATH)
@@ -96,7 +83,7 @@ def get_usb_state() -> list[dict]:
       "speedMbps": read_int(device / "speed"),
       "manufacturer": read(device / "manufacturer") or "",
       "product": read(device / "product") or "",
-      "external": external_device(device, ctrl),
+      "external": is_external_usb_device(device, ctrl, ASIUS_HARDWARE, USB_DEVICES_PATH),
       "linkErrorCount": read_int(ctrl / "portli", 0) & 0xFFFF if ctrl is not None else 0,
       "usb3Lane": {1: "a", 2: "b"}.get(typec_orientation, "unknown") if ctrl is not None and ctrl.name == PRIMARY_USB_CONTROLLER else "unknown",
     })
