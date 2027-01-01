@@ -83,7 +83,7 @@ class V0MapsD(MapsD):
 
 
 def main():
-  rk = Ratekeeper(20.0)
+  rk = Ratekeeper(5.0)
   sm = messaging.SubMaster(["gpsLocation", "gpsLocationExternal", "navRoute"])
   server = VisionIpcServer("mapsd")
   server.create_buffers_with_sizes(VisionStreamType.VISION_STREAM_MAP, 4, SIZE, SIZE, SIZE * SIZE, SIZE, SIZE * SIZE)

@@ -102,11 +102,21 @@ class TestHardwareAsius(unittest.TestCase):
       self.assertEqual(cfg.get_msg()["cpuTempC"], [67.0])
       self.assertEqual(reads[0], 5)
 
-  def test_get_network_strength_reads_proc_net_wireless(self):
+  def test_get_network_strength_prefers_nl80211_and_falls_back_to_proc(self):
     hw = hardware.HardwareAsius()
     self.assertEqual(hw.get_network_strength(NetworkType.none), NetworkStrength.unknown)
     self.assertEqual(hw.get_network_strength(NetworkType.ethernet), NetworkStrength.great)
 
+    # nl80211 live signal (-48 dBm -> 72% -> good, -44 dBm -> 76% -> great)
+    with mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
+         mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(-48, 23)):
+      self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.good)
+      self.assertEqual(hw._nl80211_family_id, 23)
+    with mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
+         mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(-44, 23)):
+      self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.great)
+
+    # Fallback to /proc/net/wireless when nl80211 returns None
     with tempfile.TemporaryDirectory() as tmp:
       wireless = Path(tmp) / "wireless"
       wireless.write_text("\n".join([
@@ -115,26 +125,36 @@ class TestHardwareAsius(unittest.TestCase):
         " wlan0: 0000   58.  -52.  -256        0      0      0      0      0        0",
       ]) + "\n")
       with mock.patch.object(hardware, "PROC_NET_WIRELESS_PATH", str(wireless)), \
-           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"):
+           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
+           mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(None, 23)):
         self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.good)
 
       # Great signal (-35 dBm -> 85%)
       wireless.write_text("h1\nh2\n wlan0: 0000   70.  -35.  -256        0      0      0      0      0        0\n")
       with mock.patch.object(hardware, "PROC_NET_WIRELESS_PATH", str(wireless)), \
-           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"):
+           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
+           mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(None, 23)):
         self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.great)
 
       # Unsigned byte wraparound (196 - 256 = -60 dBm -> 60% -> good)
       wireless.write_text("h1\nh2\n wlan0: 0000   50.  196.  0        0      0      0      0      0        0\n")
       with mock.patch.object(hardware, "PROC_NET_WIRELESS_PATH", str(wireless)), \
-           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"):
+           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
+           mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(None, 23)):
         self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.good)
 
       # Zero level -> unknown
       wireless.write_text("h1\nh2\n wlan0: 0000   0.  0.  0        0      0      0      0      0        0\n")
       with mock.patch.object(hardware, "PROC_NET_WIRELESS_PATH", str(wireless)), \
-           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"):
+           mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
+           mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(None, 23)):
         self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.unknown)
+
+  def test_nl80211_attr_roundtrip(self):
+    payload = hardware._pack_nl_attr(7, b"\xd0") + hardware._pack_nl_attr(9, (1).to_bytes(4, "little"))
+    parsed = hardware._parse_nl_attrs(payload, 0, len(payload))
+    self.assertEqual(parsed[7], b"\xd0")
+    self.assertEqual(int.from_bytes(parsed[9], "little"), 1)
 
   def test_get_serial_caches_value(self):
     with tempfile.TemporaryDirectory() as tmp:
