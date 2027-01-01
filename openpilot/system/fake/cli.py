@@ -101,6 +101,31 @@ print(f'confirmed pairing code {d} (hold {now - started:.2f}s)')
     # If a pairing confirmation is already pending, approve it instead of re-opening pairing mode.
     if subprocess.run(["sudo", "-n", "test", "-f", "/run/vamos/vamosd/pairing/status.json"], check=False).returncode == 0:
       return _run_button("confirm")
+    # Send through button.sock first so the running vamosd daemon handles the hold and wakes
+    # keep_advertising() immediately (otherwise BLE advertisement refresh can wait up to 60 s).
+    sock_code = """
+import json, socket, time
+from pathlib import Path
+p = Path('/run/vamos/vamosd/pairing/button.sock')
+assert p.exists(), 'button.sock missing'
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.settimeout(0.5)
+s.sendto(json.dumps({'action': 'hold', 'started': time.monotonic() - 3.15}).encode(), str(p))
+deadline = time.monotonic() + 0.8
+until_file = Path('/run/vamos/vamosd/settings/BluetoothPairingUntil')
+while time.monotonic() < deadline:
+  try:
+    if float(json.loads(until_file.read_text().strip())) > time.monotonic():
+      print('opened BLE pairing mode (120 s)')
+      raise SystemExit(0)
+  except Exception:
+    pass
+  time.sleep(0.05)
+raise SystemExit(1)
+""".strip()
+    res = subprocess.run(["sudo", "-u", "vamosd", py, "-c", sock_code], stderr=subprocess.DEVNULL, check=False)
+    if res.returncode == 0:
+      return 0
     code = """
 import sys
 sys.path.insert(0, '/usr/lib/vamos/..')

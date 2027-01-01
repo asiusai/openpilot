@@ -33,7 +33,10 @@ from openpilot.system.loggerd.storage_api import (
   can_wrap_for,
   encrypt_object,
   encrypt_object_stream,
+  encrypted_header_key_id,
   initial_state,
+  mark_active_key_used,
+  prune_unused_keys,
   recover_state,
   update_state,
 )
@@ -84,6 +87,7 @@ class StorageUploader(Uploader):
     self._synced_summaries: dict[str, tuple[int, int, int, int]] = {}
     self._summaries_dir_mtime: int | None = None
     self._access_cache: tuple[Any, dict] | None = None
+    self._compacted_keys_sig: tuple[str, ...] | None = None
     self._empty_queue_cache: tuple[tuple[int | None, int | None, tuple[int, int] | None], float] | None = None
     self._last_scan_had_locked = False
     self._route_encrypted: dict[str, bool] = {}
@@ -177,6 +181,7 @@ class StorageUploader(Uploader):
     etag = {'etag': saved['etag']} if saved.get('etag') else {}
     state = self.sync_access()
     if self.route_encrypted(route_id):
+      self._mark_active_key_used(state)
       body = {'encrypted': b64url(encrypt_object(self.owner, storage_path(route_id), content, state)), **etag}
     else:
       body = {'summary': json.loads(content), **etag}
@@ -192,7 +197,9 @@ class StorageUploader(Uploader):
           # Storage already has this recording encrypted. Keep encryption; never downgrade a stored recording.
           save_json(path.with_suffix('.encryption'), {'encrypted': True})
           self._route_encrypted[route_id] = True
-          body = {'encrypted': b64url(encrypt_object(self.owner, storage_path(route_id), content, self.sync_access())), **etag}
+          sync_state = self.sync_access()
+          self._mark_active_key_used(sync_state)
+          body = {'encrypted': b64url(encrypt_object(self.owner, storage_path(route_id), content, sync_state)), **etag}
           continue
         if error.code == 'precondition_failed' and error.etag:
           save_json(marker, {'etag': error.etag})
@@ -278,6 +285,73 @@ class StorageUploader(Uploader):
       self._empty_queue_cache = None
     return automatic
 
+  def _mark_active_key_used(self, state: dict) -> None:
+    if mark_active_key_used(state):
+      self.params.put(STATE_PARAM, state, block=True)
+      self._access_cache = None
+
+  def _collect_storage_key_activity(self) -> tuple[list[int], set[str]]:
+    timestamps: list[int] = []
+    used_key_ids: set[str] = set()
+    cursor: str | None = None
+    recordings: list[dict[str, Any]] = []
+    while True:
+      suffix = f"?cursor={quote(cursor, safe='')}" if cursor else ""
+      page = self.client.request("GET", f"/v1/{self.owner}/recordings{suffix}").json()
+      recordings.extend(page.get("recordings", []))
+      cursor = page.get("cursor")
+      if not cursor:
+        break
+    for rec in recordings:
+      if rec.get("deleted") or rec.get("expired"):
+        continue
+      for field in ("createdAt", "updatedAt"):
+        val = rec.get(field)
+        if isinstance(val, (int, float)):
+          timestamps.append(int(val))
+      rid = rec.get("recordingId")
+      if not isinstance(rid, str):
+        continue
+      detail = self.client.request("GET", f"/v1/{self.owner}/recordings/{rid}").json()
+      kid = encrypted_header_key_id(detail.get("encryptedSummary"))
+      if kid:
+        used_key_ids.add(kid)
+      file_cursor: str | None = None
+      while True:
+        suffix = f"?cursor={quote(file_cursor, safe='')}" if file_cursor else ""
+        files_page = self.client.request("GET", f"/v1/{self.owner}/recordings/{rid}/files{suffix}").json()
+        for item in files_page.get("files", []):
+          uploaded_at = item.get("uploadedAt")
+          if isinstance(uploaded_at, (int, float)):
+            timestamps.append(int(uploaded_at))
+        file_cursor = files_page.get("cursor")
+        if not file_cursor:
+          break
+    return timestamps, used_key_ids
+
+  def _compact_unused_keys(self, state: dict) -> bool:
+    keys_sig = tuple(str(k.get("id")) for k in state.get("keys", []))
+    if keys_sig == self._compacted_keys_sig:
+      return False
+    timestamps, used_key_ids = self._collect_storage_key_activity()
+    before = len(state.get("keys", []))
+    pruned = prune_unused_keys(state, timestamps, used_key_ids=used_key_ids)
+    self._compacted_keys_sig = tuple(str(k.get("id")) for k in state.get("keys", []))
+    if pruned:
+      if state.get("publishedVersion") == state.get("version"):
+        state["version"] += 1
+      cloudlog.event("storage_access_keys_compacted", before=before, after=len(state["keys"]))
+    return pruned
+
+  def _put_access_with_compaction(self, state: dict, readers: list[dict[str, Any]]) -> None:
+    try:
+      self.client.put_access(access_document(self.keys, state, readers))
+    except Exception as error:
+      too_large = (isinstance(error, StorageError) and error.code == "payload_too_large") or "too large" in str(error).lower()
+      if not too_large or not self._compact_unused_keys(state):
+        raise
+      self.client.put_access(access_document(self.keys, state, readers))
+
   def sync_access(self) -> dict:
     # Peers with storage permission read recordings; peers with both storage and write may manage/publish them.
     apps = load_authorized_apps()
@@ -307,18 +381,22 @@ class StorageUploader(Uploader):
         authorized_apps.append(key)
     state = self.params.get(STATE_PARAM)
     state = initial_state(readers, authorized_apps) if not isinstance(state, dict) else update_state(state, readers, authorized_apps)
+    # Compact accumulated historical keys once per keyset when many keys exist so access.json stays small.
+    if len(state.get("keys", [])) > 10 and tuple(str(k.get("id")) for k in state["keys"]) != self._compacted_keys_sig:
+      state = json.loads(json.dumps(state))
+      self._compact_unused_keys(state)
     if state.get("publishedVersion") == state["version"] and state.get("publishedHost") == self.client.base_url:
       if state_stat is not None:
         self._access_cache = (cache_key, state)
       return state
 
     try:
-      self.client.put_access(access_document(self.keys, state, readers))
+      self._put_access_with_compaction(state, readers)
     except StorageError as error:
       if error.code != "conflict":
         raise
       state = recover_state(self.keys, self.client.get_access(), readers, authorized_apps)
-      self.client.put_access(access_document(self.keys, state, readers))
+      self._put_access_with_compaction(state, readers)
 
     state["publishedVersion"] = state["version"]
     state["publishedHost"] = self.client.base_url
@@ -382,6 +460,8 @@ class StorageUploader(Uploader):
     path = object_path(key)
     # Plain routes skip client-side encryption. Storage access checks stay the same.
     active = next(entry for entry in state["keys"] if entry["id"] == state["activeKey"]) if self.route_encrypted(route_id) else None
+    if active is not None:
+      self._mark_active_key_used(state)
     key_id = active["id"] if active else None
     if os.path.basename(path) in CENC_FILES:
       cenc = derive_cenc_key(unb64(active["key"]), self.owner, active["id"], path) if active else None

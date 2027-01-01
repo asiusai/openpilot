@@ -91,7 +91,7 @@ def recover_state(signer: DeviceKeys, document: dict[str, Any], readers: list[di
   current_recipients = {reader["publicKey"] for reader in readers}
   if previous_active_recipients - current_recipients or active_key not in {entry["id"] for entry in recovered}:
     active_key = f"k_{b64url(os.urandom(18))}"
-    recovered.append({"id": active_key, "createdAt": int(wall_time() * 1000), "key": b64url(os.urandom(32))})
+    recovered.append({"id": active_key, "createdAt": int(wall_time() * 1000), "key": b64url(os.urandom(32)), "used": False})
   return {"version": document["version"] + 1, "grantAlgorithm": GRANT_ALGORITHM, "activeKey": active_key, "readers": readers,
           "authorizedApps": sorted(set(authorized_apps or [])), "keys": recovered}
 
@@ -104,8 +104,71 @@ def initial_state(readers: list[dict[str, str]], authorized_apps: list[str] | No
     "activeKey": key_id,
     "readers": readers,
     "authorizedApps": sorted(set(authorized_apps or [])),
-    "keys": [{"id": key_id, "createdAt": int(wall_time() * 1000), "key": b64url(os.urandom(32))}],
+    "keys": [{"id": key_id, "createdAt": int(wall_time() * 1000), "key": b64url(os.urandom(32)), "used": False}],
   }
+
+
+def mark_active_key_used(state: dict[str, Any]) -> bool:
+  """Mark the active folder key as used once it encrypts a summary or recording file."""
+  active_id = state.get("activeKey")
+  for entry in state.get("keys", []):
+    if entry.get("id") == active_id:
+      if entry.get("used", True) is False:
+        entry["used"] = True
+        return True
+      return False
+  return False
+
+
+def encrypted_header_key_id(encoded: str | None) -> str | None:
+  """Return the keyId from the unencrypted header prefix of an encrypted storage object."""
+  if not encoded:
+    return None
+  try:
+    raw = unb64(encoded)
+    if not raw.startswith(ENCRYPTION_MAGIC):
+      return None
+    start = len(ENCRYPTION_MAGIC)
+    header_len = int.from_bytes(raw[start:start + 4], "big")
+    header = json.loads(raw[start + 4:start + 4 + header_len])
+    key_id = header.get("keyId")
+    return key_id if isinstance(key_id, str) else None
+  except (ValueError, KeyError, TypeError):
+    return None
+
+
+def prune_unused_keys(state: dict[str, Any], activity_timestamps: list[int], *,
+                      used_key_ids: set[str] | None = None, margin_ms: int = 300_000) -> bool:
+  """Remove non-active historical keys that cannot have encrypted any remaining stored recording."""
+  keys = state.get("keys", [])
+  active_id = state.get("activeKey")
+  referenced = used_key_ids or set()
+  kept: list[dict[str, Any]] = []
+  for idx, entry in enumerate(keys):
+    kid = entry.get("id")
+    if kid == active_id or kid in referenced:
+      kept.append(entry)
+      continue
+    if entry.get("used") is False:
+      continue
+    # Only drop a historical key when a later key bounds its active lifetime monotonically
+    # and no remaining summary or uploaded file timestamp overlaps that window (+-margin).
+    if idx + 1 >= len(keys):
+      kept.append(entry)
+      continue
+    created = entry.get("createdAt")
+    next_created = keys[idx + 1].get("createdAt")
+    if not isinstance(created, (int, float)) or not isinstance(next_created, (int, float)) or next_created < created:
+      kept.append(entry)
+      continue
+    start_ms = created - margin_ms
+    end_ms = next_created + margin_ms
+    if any(start_ms <= ts <= end_ms for ts in activity_timestamps):
+      kept.append(entry)
+  if len(kept) == len(keys):
+    return False
+  state["keys"] = kept
+  return True
 
 
 def update_state(state: dict[str, Any], readers: list[dict[str, str]], authorized_apps: list[str] | None = None) -> dict[str, Any]:
@@ -120,9 +183,13 @@ def update_state(state: dict[str, Any], readers: list[dict[str, str]], authorize
   state["readers"] = readers
   state["authorizedApps"] = apps
   if previous - current:
+    prev_active = state.get("activeKey")
+    prev_entry = next((entry for entry in state["keys"] if entry.get("id") == prev_active), None)
+    if prev_entry is not None and prev_entry.get("used") is False:
+      state["keys"] = [entry for entry in state["keys"] if entry.get("id") != prev_active]
     key_id = f"k_{b64url(os.urandom(18))}"
     state["activeKey"] = key_id
-    state["keys"].append({"id": key_id, "createdAt": int(wall_time() * 1000), "key": b64url(os.urandom(32))})
+    state["keys"].append({"id": key_id, "createdAt": int(wall_time() * 1000), "key": b64url(os.urandom(32)), "used": False})
   return state
 
 
