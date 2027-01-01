@@ -7,7 +7,7 @@ import time
 
 from openpilot.cereal import log, messaging
 from openpilot.common.realtime import Ratekeeper
-from openpilot.system.fake.state import STATE_FILE, StateWatcher, load_state, save_state, sync_car_params
+from openpilot.system.fake.state import STATE_FILE, StateWatcher, load_state, save_state, sync_calibration_params, sync_car_params
 
 
 def main() -> None:
@@ -28,6 +28,7 @@ def main() -> None:
   rk = Ratekeeper(100, print_delay_threshold=None)
   started = time.monotonic()
   last_fingerprint: str | None = None
+  last_calibration: tuple[str, float, float] | None = None
   frame = 0
 
   while not done:
@@ -35,11 +36,20 @@ def main() -> None:
     st = watcher.get(now)
     p = st["panda"]
     c = st["car"]
+    cal = st["calibration"]
 
     if c["fingerprint"] != last_fingerprint:
       last_fingerprint = c["fingerprint"]
       try:
         sync_car_params(c["fingerprint"], c.get("brand"), bool(c.get("not_car")))
+      except Exception:
+        pass
+
+    cal_key = (str(cal["status"]), float(cal["percent"]), float(cal["height"]))
+    if cal_key != last_calibration:
+      last_calibration = cal_key
+      try:
+        sync_calibration_params(*cal_key)
       except Exception:
         pass
 

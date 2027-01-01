@@ -244,6 +244,20 @@ def sync_car_params(fingerprint: str, brand: str | None = None, not_car: bool = 
   params.put("CarParamsCache", raw)
 
 
+def sync_calibration_params(status: str, percent: float, height: float = 1.22) -> None:
+  """Write CalibrationParams so parked liveState displays the fake calibration."""
+  from openpilot.cereal import messaging
+  from openpilot.common.params import Params
+
+  em = messaging.new_message("extrinsicsCalibration", valid=True)
+  em.extrinsicsCalibration.calStatus = status
+  em.extrinsicsCalibration.calPerc = max(0, min(100, int(round(float(percent)))))
+  em.extrinsicsCalibration.height = [float(height)]
+  em.extrinsicsCalibration.rpyCalib = [0.0, 0.0, 0.0]
+  em.extrinsicsCalibration.wideFromDeviceEuler = [0.0, 0.0, 0.0]
+  Params().put("CalibrationParams", em.to_bytes())
+
+
 def apply_fake_procs(procs: list) -> list:
   """Rewrite process_config.procs for FAKE_HARDWARE without cluttering upstream rows."""
   from openpilot.common.hardware import ASIUS_HARDWARE, PC
