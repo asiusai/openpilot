@@ -4,17 +4,23 @@ import os
 import select
 import signal
 import socket
+import struct
 import time
 from dataclasses import dataclass
 
 from openpilot.cereal import log, opendbc_import_path
 from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL as AGENT_PROTOCOL
 
+LIGHTD_SOCKET = "/run/vamos/lightd.sock"
+LIGHTD_OP_SET_RGB = 0x0001
+LIGHTD_FLAG_RELEASE_ON_CLOSE = 0x0001
+_LIGHTD_HDR = struct.Struct("<IHH")
+_LIGHTD_RGB = struct.Struct("<24f")
+
 STARTUP_GRACE = 30.
 OFFROAD_SLEEP_TIMEOUT = 30.
 RUNTIME_HZ = 20.
 STARTED_AT = time.monotonic()
-LED_FULL_SCALE_MA = 18.52
 AGENT_RECONNECT_SECONDS = 2.
 AGENT_MAX_LINE_BYTES = 16 * 1024
 ORANGE_RGB = (255, 32, 0)
@@ -73,15 +79,6 @@ def interp(value: float, x0: float, x1: float, y0: float, y1: float) -> float:
 
 def fresh(sm, service: str) -> bool:
   return sm.seen[service] and sm.alive[service] and sm.valid[service]
-
-
-def led_brightness_limit(sm) -> int:
-  # RGB LED derating curve: 30 mA at 25 C, falling to 6 mA at 80 C.
-  # Full scale is 18.52 mA. The hottest device sensor stands in for LED ambient.
-  temp = 80.
-  if fresh(sm, 'deviceState') and math.isfinite(sm['deviceState'].maxTempC):
-    temp = sm['deviceState'].maxTempC
-  return math.floor(min(interp(temp, 25., 80., 30., 6.), LED_FULL_SCALE_MA) * 255 / LED_FULL_SCALE_MA + 1e-6)
 
 
 # LEDs 1-8 run left to right facing the light windows, opposite to the board/package numbering.
@@ -363,8 +360,71 @@ def take_over_leds(sm, now: float) -> bool:
   return openpilot_ready(sm) or persistent_error(sm) or now - STARTED_AT >= STARTUP_GRACE
 
 
+class LightdClient:
+  """Direct client to VamOS lightd (/run/vamos/lightd.sock) for RGB LED output."""
+
+  def __init__(self, path: str = LIGHTD_SOCKET) -> None:
+    self.path = path
+    self.sock: socket.socket | None = None
+    self.next_connect = 0.
+    self.last: list[list[float]] | None = None
+    self.last_sent = 0.
+
+  def connect(self, now: float) -> bool:
+    if self.sock is not None:
+      return True
+    if now < self.next_connect:
+      return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+      sock.settimeout(0.5)
+      sock.connect(self.path)
+      self.sock, self.last = sock, None
+      return True
+    except OSError:
+      sock.close()
+      self.next_connect = now + AGENT_RECONNECT_SECONDS
+      return False
+
+  def close(self) -> None:
+    if self.sock is not None:
+      try:
+        self.sock.close()
+      except OSError:
+        pass
+      self.sock = None
+
+  def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
+    now = time.monotonic()
+    refresh_s = 10.0 if colors == [[0, 0, 0]] * 8 else 1.0
+    if not self.connect(now) or (not force and colors == self.last and now - self.last_sent < refresh_s):
+      return
+    assert self.sock is not None
+    if colors is None:
+      payload = b""
+    else:
+      flat = [float(ch) for rgb in colors for ch in rgb]
+      payload = _LIGHTD_RGB.pack(*flat)
+    frame = _LIGHTD_HDR.pack(len(payload), LIGHTD_OP_SET_RGB, LIGHTD_FLAG_RELEASE_ON_CLOSE) + payload
+    try:
+      self.sock.sendall(frame)
+      hdr = self.sock.recv(_LIGHTD_HDR.size)
+      if len(hdr) < _LIGHTD_HDR.size:
+        raise OSError("short lightd header")
+      rlen = _LIGHTD_HDR.unpack(hdr)[0]
+      while rlen > 0:
+        chunk = self.sock.recv(rlen)
+        if not chunk:
+          raise OSError("short lightd reply")
+        rlen -= len(chunk)
+      self.last, self.last_sent = colors, now
+    except OSError:
+      self.close()
+      self.next_connect = now + AGENT_RECONNECT_SECONDS
+
+
 class AgentLeds:
-  """The VamOS agent owns the LEDs and the button. ledd sends its colors and receives button presses."""
+  """Subscribes to physical button presses over the VamOS vamosd program socket."""
 
   def __init__(self, path: str = AGENT_SOCKET) -> None:
     self.path = path
@@ -487,7 +547,8 @@ def main() -> None:
   signal.signal(signal.SIGTERM, sigterm_handler)
 
   params = Params()
-  leds = AgentLeds()
+  agent = AgentLeds()
+  lightd = LightdClient()
   sm = messaging.SubMaster([
     'carControl',
     'carState',
@@ -516,7 +577,7 @@ def main() -> None:
   while not done:
     sm.update(0)
     now = time.monotonic()
-    offroad_asleep = sleep.update(sm, now, leds.button_pressed(now))
+    offroad_asleep = sleep.update(sm, now, agent.button_pressed(now))
     if now >= next_state_read:
       try:
         mtime = os.stat(params_dir).st_mtime_ns
@@ -533,13 +594,14 @@ def main() -> None:
         # The kernel trigger animates the LEDs until openpilot takes over.
         rk.keep_time()
         continue
-    brightness = min(led_brightness_limit(sm), camera_led_brightness(sm))
+    # lightd enforces RGB thermal derating and CN1 current caps natively.
+    brightness = camera_led_brightness(sm)
     channels = automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, steer)
-    leds.set_colors(channels)
+    lightd.set_colors(channels)
     if offroad_asleep and channels == [[0, 0, 0]] * 8 and (not fresh(sm, 'deviceState') or not sm['deviceState'].started):
-      if leds.sock is not None:
+      if agent.sock is not None:
         try:
-          select.select([leds.sock], [], [], 0.45)
+          select.select([agent.sock], [], [], 0.45)
         except OSError:
           time.sleep(0.45)
       else:
@@ -551,8 +613,9 @@ def main() -> None:
         was_asleep = False
       rk.keep_time()
 
-  leds.set_colors(None, force=True)
-  leds.close()
+  lightd.set_colors(None, force=True)
+  lightd.close()
+  agent.close()
 
 
 if __name__ == "__main__":

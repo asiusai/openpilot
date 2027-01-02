@@ -1,8 +1,9 @@
-Import('env', 'arch', 'common', 'messaging')
+Import('env', 'arch', 'common', 'messaging', 'ASIUS_HARDWARE')
 
 if arch != "Darwin":
   libs = [common, messaging, 'pthread']
-  panda = env.Library('panda', ['panda.cc', 'spi.cc'])
+  transport_src = 'mcud_client.cc' if ASIUS_HARDWARE else 'spi.cc'
+  panda = env.Library('panda', ['panda.cc', transport_src])
 
   env.Program('pandad', ['main.cc', 'pandad.cc', 'panda_safety.cc'], LIBS=[panda] + libs)
 

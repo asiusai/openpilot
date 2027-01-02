@@ -274,6 +274,8 @@ def installSoftwareUpdate() -> None:
 @dispatcher.add_method(phoneOnline=boolean)
 def prepareLive(phoneOnline: bool = True) -> dict:
   from openpilot.system.asius.turn import prepare_live
+  from openpilot.system.asius.webrtcd import touch_webrtcd_demand
+  touch_webrtcd_demand()
   return prepare_live(phoneOnline)
 
 

@@ -1,153 +1,177 @@
-import json
-import math
-import os
+import socket
+import struct
 import tempfile
+import threading
 from pathlib import Path
-from unittest import mock
-
-import numpy as np
+from types import SimpleNamespace
 
 from openpilot.cereal import log
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.ui import pairing_speech
+from openpilot.selfdrive.v0 import soundd
 from openpilot.selfdrive.v0.soundd import (
-  AMBIENT_DB,
-  DB_SCALE,
-  MAX_VOLUME,
-  MIN_VOLUME,
+  ALERT_MAX_TIME,
+  ALERT_RAMP_TIME,
+  AUTO_VOLUME,
+  AudibleAlert,
+  AudiodClient,
   OFFROAD_SPEECH_VOLUME,
-  SOUND_FEEDBACK_HOLD_TIME,
-  VOLUME_BASE,
+  PRIO_ALERT,
+  PRIO_CRITICAL,
+  PRIO_SPEECH,
+  SHAPE_CHIME,
+  SHAPE_SPEECH,
   Soundd,
 )
-from openpilot.selfdrive.v0.sound_shaping import shape_v0_sound, shape_v0_speech
-from openpilot.system.asius.vamos import CONFIRM_SECONDS, read_confirmation
 
-AudibleAlert = log.SelfdriveState.AudibleAlert
+
+class _FakeSM(dict):
+  def __init__(self, *, started: bool = True, alert: int = AudibleAlert.none, alert_status=log.SelfdriveState.AlertStatus.normal,
+               alert_type: str = "", alert_size: int = 0, active: bool = True, lane_change=log.LaneChangeState.off, now: float = 10.0):
+    super().__init__()
+    self.seen = {"selfdriveState": True, "deviceState": True, "modelV2": True}
+    self.updated = {"selfdriveState": True, "deviceState": True, "modelV2": True}
+    self.valid = {"selfdriveState": True, "deviceState": True, "modelV2": True}
+    self.recv_time = {"selfdriveState": now, "deviceState": now, "modelV2": now}
+    self["deviceState"] = SimpleNamespace(started=started)
+    self["selfdriveState"] = SimpleNamespace(
+      alertSound=SimpleNamespace(raw=alert),
+      alertStatus=alert_status,
+      alertType=alert_type,
+      alertText2="",
+      alertSize=alert_size,
+      active=active,
+      enabled=active,
+    )
+    self["modelV2"] = SimpleNamespace(meta=SimpleNamespace(laneChangeState=lane_change))
+
+
+class _MockAudiod:
+  def __init__(self, path: str, auto_vol: float = 0.25) -> None:
+    self.path = path
+    self.auto_vol = auto_vol
+    self.next_id = 0
+    self.events: list[tuple] = []
+    self._stop = threading.Event()
+    self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    self._srv.bind(path)
+    self._srv.listen(4)
+    self._srv.settimeout(0.1)
+    self._thread = threading.Thread(target=self._serve, daemon=True)
+    self._thread.start()
+
+  def _serve(self) -> None:
+    while not self._stop.is_set():
+      try:
+        conn, _ = self._srv.accept()
+      except TimeoutError:
+        continue
+      except OSError:
+        break
+      with conn:
+        conn.settimeout(0.5)
+        while not self._stop.is_set():
+          try:
+            hdr = soundd._recv_exact(conn, soundd._HDR.size)
+          except OSError:
+            break
+          plen, op, flags = soundd._HDR.unpack(hdr)
+          payload = soundd._recv_exact(conn, plen) if plen > 0 else b""
+          if op == soundd.OP_PLAY_WAV:
+            prio, shape, looping, vol = soundd._PLAY_WAV_PREFIX.unpack_from(payload, 0)
+            wav_path = payload[soundd._PLAY_WAV_PREFIX.size:].decode("utf-8")
+            self.next_id += 1
+            self.events.append(("play", self.next_id, prio, shape, bool(looping), round(vol, 4), Path(wav_path).name))
+            conn.sendall(soundd._HDR.pack(4, op, 0) + struct.pack("<I", self.next_id))
+          elif op == soundd.OP_STOP:
+            sid = struct.unpack_from("<I", payload, 0)[0]
+            self.events.append(("stop", sid, flags))
+            conn.sendall(soundd._HDR.pack(1, op, 0) + b"\x00")
+          elif op == soundd.OP_SET_VOL:
+            sid, vol = struct.unpack_from("<If", payload, 0)
+            self.events.append(("vol", sid, round(vol, 4)))
+            conn.sendall(soundd._HDR.pack(1, op, 0) + b"\x01")
+          elif op == soundd.OP_GET_SPL:
+            body = soundd._SPL.pack(1000, 0.01, 0.01, 30.0, self.auto_vol, 0, 1, b"\x00" * 6)
+            conn.sendall(soundd._HDR.pack(len(body), op, 0) + body)
+
+  def close(self) -> None:
+    self._stop.set()
+    try:
+      self._srv.close()
+    except OSError:
+      pass
+    self._thread.join(timeout=1.0)
 
 
 class TestSounddV0(OpenpilotTestCase):
-  def test_calculate_volume_tracks_mic_loudness(self):
-    s = Soundd()
-    self.assertAlmostEqual(s.calculate_volume(AMBIENT_DB), math.pow(VOLUME_BASE, MIN_VOLUME - 1), places=6)
-    self.assertAlmostEqual(s.calculate_volume(AMBIENT_DB + DB_SCALE), MAX_VOLUME, places=6)
-    mid = s.calculate_volume(AMBIENT_DB + DB_SCALE / 2)
-    self.assertGreater(mid, s.calculate_volume(AMBIENT_DB))
-    self.assertLess(mid, MAX_VOLUME)
-
-  def test_offroad_speech_volume(self):
-    s = Soundd()
-    s.current_volume = 0.2
-    s.pairing_speech.clip = np.ones(64, dtype=np.float32)
-
-    s.offroad_speech = False
-    onroad_out = s.get_sound_data(32)
-    self.assertAlmostEqual(float(np.max(np.abs(onroad_out))), 0.2, places=6)
-
-    s.offroad_speech = True
-    offroad_out = s.get_sound_data(32)
-    self.assertAlmostEqual(float(np.max(np.abs(offroad_out))), OFFROAD_SPEECH_VOLUME, places=6)
-
-  def test_shape_v0_sound_attenuates_sub_resonance_and_preserves_siren(self):
-    t = np.arange(4800, dtype=np.float32) / 48000.0
-    low = 0.25 * np.sin(2.0 * np.pi * 400.0 * t)
-    low_rms = float(np.sqrt(np.mean(shape_v0_sound(low) ** 2)))
-    self.assertLess(low_rms, 0.14)
-
-    chime = (0.15 * np.sin(2.0 * np.pi * 500.0 * t) + 0.20 * np.sin(2.0 * np.pi * 1450.0 * t)).astype(np.float32)
-    shaped_chime = shape_v0_sound(chime)
-    self.assertGreater(float(np.sqrt(np.mean(shaped_chime ** 2))), 0.25)
-    self.assertLessEqual(float(np.max(np.abs(shaped_chime))), 0.96)
-
-    siren = (0.85 * np.sign(np.sin(2.0 * np.pi * 1316.0 * t))).astype(np.float32)
-    shaped_siren = shape_v0_sound(siren)
-    self.assertLessEqual(float(np.max(np.abs(shaped_siren))), 0.99)
-    self.assertGreater(float(np.sqrt(np.mean(shaped_siren ** 2))), 0.75)
-
-  def test_pairing_confirmation_60s_expiry_accepted(self):
-    self.assertEqual(CONFIRM_SECONDS, 60.)
+  def test_alert_play_and_critical_ramp_via_audiod(self):
     with tempfile.TemporaryDirectory() as tmp:
-      root = Path(tmp)
-      (root / "status.json").write_text(json.dumps({
-        "phase": "confirm",
-        "id": "req-1",
-        "digits": "123456",
-        "created": 100.0,
-        "expires": 160.0,
-      }))
-      parsed = read_confirmation(root=root, now=105.0)
-      self.assertIsNotNone(parsed)
-      assert parsed is not None
-      self.assertEqual(parsed["digits"], "123456")
-      self.assertIsNone(read_confirmation(root=root, now=160.0))
+      sock_path = str(Path(tmp) / "audiod.sock")
+      srv = _MockAudiod(sock_path, auto_vol=0.25)
+      s = Soundd(audio=AudiodClient(sock_path))
+      try:
+        sm = _FakeSM(started=True, alert=AudibleAlert.engage, now=10.0)
+        s.step(sm, 10.0)
+        self.assertEqual(srv.events[-1], ("play", 1, PRIO_ALERT, SHAPE_CHIME, False, AUTO_VOLUME, "engage.wav"))
+
+        # Critical alert queries auto-volume, plays critical.wav looping, ramps via OP_SET_VOL, then switches to critical_max.wav
+        sm = _FakeSM(started=True, alert=AudibleAlert.warningImmediateSystem, now=12.0)
+        s.step(sm, 12.0)
+        self.assertEqual(srv.events[-1], ("play", 2, PRIO_CRITICAL, SHAPE_CHIME, True, 0.25, "critical.wav"))
+
+        sm.updated["selfdriveState"] = False
+        s.step(sm, 12.0 + ALERT_RAMP_TIME / 2)
+        vol_events = [e for e in srv.events if e[0] == "vol"]
+        self.assertTrue(vol_events)
+        self.assertAlmostEqual(vol_events[-1][2], 0.625, places=2)
+
+        s.step(sm, 12.0 + ALERT_MAX_TIME + 0.1)
+        self.assertEqual(srv.events[-1][6], "critical_max.wav")
+        self.assertEqual(srv.events[-1][2], PRIO_CRITICAL)
+
+        # Clearing a looping alert finishes the current loop cleanly
+        sm = _FakeSM(started=True, alert=AudibleAlert.none, now=25.0)
+        s.step(sm, 25.0)
+        self.assertEqual(srv.events[-1][0], "stop")
+        self.assertTrue(srv.events[-1][2] & soundd.STOP_AT_LOOP_END)
+      finally:
+        s.audio.close()
+        srv.close()
+
+  def test_voice_alerts_offroad_and_onroad_volumes(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      sock_path = str(Path(tmp) / "audiod.sock")
+      srv = _MockAudiod(sock_path)
+      s = Soundd(audio=AudiodClient(sock_path))
+      s.params.put_bool("VoiceAlertsEnabled", True, block=True)
+      try:
+        sm = _FakeSM(
+          started=True,
+          alert=AudibleAlert.none,
+          alert_type="driverDistracted1/warning",
+          alert_size=1,
+          now=10.0,
+        )
+        s.step(sm, 10.0)
+        voice_plays = [e for e in srv.events if e[0] == "play" and e[2] == PRIO_SPEECH]
+        self.assertEqual(len(voice_plays), 1)
+        self.assertEqual(voice_plays[0][3], SHAPE_SPEECH)
+        self.assertEqual(voice_plays[0][5], AUTO_VOLUME)
+
+        # Offroad voice alert uses fixed OFFROAD_SPEECH_VOLUME
+        s.params.put("Offroad_TemperatureTooHigh", {"text": "hot"}, block=True)
+        s.voice.next_poll = 0.0
+        s.voice.active_stream_id = 0
+        s.voice.next_speech = 0.0
+        sm_off = _FakeSM(started=False, alert=AudibleAlert.none, now=20.0)
+        s.step(sm_off, 20.0)
+        voice_plays = [e for e in srv.events if e[0] == "play" and e[2] == PRIO_SPEECH]
+        self.assertEqual(len(voice_plays), 2)
+        self.assertAlmostEqual(voice_plays[1][5], OFFROAD_SPEECH_VOLUME, places=4)
+      finally:
+        s.audio.close()
+        srv.close()
 
   def test_soundd_offroad_param_key_is_valid(self):
     s = Soundd()
     self.assertIsInstance(s.params.get_bool("IsOffroad"), bool)
-
-  def test_shape_v0_speech_attenuates_sub_resonance_and_caps_peak(self):
-    t = np.arange(4800, dtype=np.float32) / 48000.0
-    low = 0.85 * np.sin(2.0 * np.pi * 400.0 * t)
-    shaped_low = shape_v0_speech(low)
-    self.assertLess(float(np.max(np.abs(shaped_low))), 0.25)
-
-    mid = 0.80 * np.sin(2.0 * np.pi * 1500.0 * t)
-    shaped_mid = shape_v0_speech(mid)
-    self.assertGreater(float(np.sqrt(np.mean(shaped_mid ** 2))), 0.45)
-    self.assertLessEqual(float(np.max(np.abs(shaped_mid))), 0.85)
-
-  def test_update_volume_ignores_alert_and_tail_feedback(self):
-    s = Soundd()
-    s.update_volume(AMBIENT_DB, 10.0)
-    quiet_vol = s.current_volume
-
-    s.current_alert = AudibleAlert.engage
-    for i in range(10):
-      s.update_volume(AMBIENT_DB + 45.0, 10.1 + i * 0.1)
-    self.assertAlmostEqual(s.current_volume, quiet_vol, places=6)
-    self.assertAlmostEqual(float(s.spl_filter_weighted.x), AMBIENT_DB, places=6)
-
-    s.current_alert = AudibleAlert.none
-    s.update_volume(AMBIENT_DB + 45.0, 11.0 + SOUND_FEEDBACK_HOLD_TIME - 0.05)
-    self.assertAlmostEqual(s.current_volume, quiet_vol, places=6)
-
-    s.update_volume(AMBIENT_DB + 30.0, 11.0 + SOUND_FEEDBACK_HOLD_TIME + 0.05)
-    self.assertGreater(s.current_volume, quiet_vol)
-
-  def test_pairing_speech_cache_key_and_empty_dir_stat_skip(self):
-    with tempfile.TemporaryDirectory() as tmp:
-      root = Path(tmp)
-      ps = pairing_speech.PairingSpeech()
-      ps._loaded = True
-      ps.digits = {str(d): np.ones(4, dtype=np.float32) for d in range(10)}
-      ps.instructions = {'compare': np.ones(4, dtype=np.float32), 'confirm_button': np.ones(4, dtype=np.float32)}
-
-      real_stat = os.stat
-      stat_paths: list[str] = []
-
-      def tracking_stat(path, *args, **kwargs):
-        stat_paths.append(str(path))
-        return real_stat(path, *args, **kwargs)
-
-      with mock.patch.object(pairing_speech, 'PAIRING', root), \
-           mock.patch.object(pairing_speech.os, 'stat', side_effect=tracking_stat):
-        # First call on empty dir stats dir + status.json + speech.json.
-        ps.update(onroad=False, critical=False, now=100.0)
-        self.assertEqual(len(stat_paths), 3)
-        stat_paths.clear()
-
-        # Subsequent call with unchanged empty dir stats ONLY the directory.
-        ps.update(onroad=False, critical=False, now=100.1)
-        self.assertEqual(stat_paths, [str(root)])
-
-        # Write status.json while onroad=True: must NOT be played yet.
-        (root / 'status.json').write_text(json.dumps({
-          'phase': 'confirm', 'id': 'req-2', 'digits': '654321', 'created': 100.0, 'expires': 160.0,
-        }))
-        ps.update(onroad=True, critical=False, now=101.0)
-        self.assertFalse(ps.playing)
-
-        # Transition to onroad=False without modifying status.json: must read and play.
-        ps.update(onroad=False, critical=False, now=101.1)
-        self.assertTrue(ps.playing)
-        self.assertEqual(ps.request_id, 'req-2')

@@ -1,5 +1,6 @@
-import os
+import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -9,105 +10,151 @@ from openpilot.common.hardware.asius import hardware
 from openpilot.common.hardware.base import NetworkStrength, NetworkType
 
 
-class TestHardwareAsius(unittest.TestCase):
-  def test_thermal_zone_caches_fd_and_reopens_on_error(self):
-    with tempfile.TemporaryDirectory() as tmp:
-      zone_dir = Path(tmp) / "thermal_zone0"
-      zone_dir.mkdir()
-      (zone_dir / "type").write_text("cpu0-thermal\n")
-      temp_file = zone_dir / "temp"
-      temp_file.write_text("42500\n")
+def _pack_powerd_state(cpu_c: list[float], gpu_c: list[float], dsp_c: float, ddr_c: float, serial: str) -> bytes:
+  serial_b = serial.encode("utf-8")[:23]
+  padded = serial_b.ljust(23, b"\x00")
+  max_t = max(*cpu_c, *gpu_c, dsp_c, ddr_c)
+  return hardware._POWERD_STATE.pack(
+    12345,
+    *cpu_c,
+    *gpu_c,
+    dsp_c,
+    ddr_c,
+    max_t,
+    12400,
+    450,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    len(serial_b),
+    padded,
+    b"\x00" * 4,
+  )
 
-      zone = hardware._AsiusThermalZone("cpu0-thermal")
-      real_open = os.open
-      real_pread = os.pread
-      open_count = 0
 
-      def counting_open(path, flags, *args, **kwargs):
-        nonlocal open_count
-        if str(path).endswith("/temp"):
-          open_count += 1
-        return real_open(path, flags, *args, **kwargs)
+class _MockPowerd:
+  def __init__(self, path: str, serial: str = "3615161049") -> None:
+    self.path = path
+    self.serial = serial
+    self.temp_c = 45.0
+    self.state_calls = 0
+    self.profiles: list[int] = []
+    self._stop = threading.Event()
+    self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    self._srv.bind(path)
+    self._srv.listen(4)
+    self._srv.settimeout(0.1)
+    self._thread = threading.Thread(target=self._serve, daemon=True)
+    self._thread.start()
 
+  def _serve(self) -> None:
+    while not self._stop.is_set():
       try:
-        with mock.patch.object(hardware, "THERMAL_BASE_PATH", tmp), \
-             mock.patch.object(hardware.os, "open", side_effect=counting_open):
-          self.assertAlmostEqual(zone.read(), 42.5)
-          temp_file.write_text("47250\n")
-          self.assertAlmostEqual(zone.read(), 47.25)
-          self.assertEqual(open_count, 1)
+        conn, _ = self._srv.accept()
+      except TimeoutError:
+        continue
+      except OSError:
+        break
+      with conn:
+        conn.settimeout(0.5)
+        while not self._stop.is_set():
+          try:
+            hdr = hardware._recv_exact(conn, hardware._POWERD_HDR.size)
+          except OSError:
+            break
+          plen, op, _ = hardware._POWERD_HDR.unpack(hdr)
+          payload = hardware._recv_exact(conn, plen) if plen > 0 else b""
+          if op == hardware.POWERD_OP_GET_STATE:
+            self.state_calls += 1
+            body = _pack_powerd_state([self.temp_c] * 8, [self.temp_c] * 2, self.temp_c, self.temp_c, self.serial)
+            conn.sendall(hardware._POWERD_HDR.pack(len(body), op, 0) + body)
+          elif op == hardware.POWERD_OP_SET_PROFILE:
+            self.profiles.append(payload[0] if payload else 0)
+            conn.sendall(hardware._POWERD_HDR.pack(1, op, 0) + b"\x00")
 
-          # Simulate transient read failure: zone must close, reopen, and succeed.
-          calls = [0]
-          def fail_once_pread(fd, size, offset):
-            calls[0] += 1
-            if calls[0] == 1:
-              raise OSError("stale fd")
-            return real_pread(fd, size, offset)
+  def close(self) -> None:
+    self._stop.set()
+    try:
+      self._srv.close()
+    except OSError:
+      pass
+    self._thread.join(timeout=1.0)
 
-          with mock.patch.object(hardware.os, "pread", side_effect=fail_once_pread):
-            self.assertAlmostEqual(zone.read(), 47.25)
-          self.assertEqual(open_count, 2)
+
+class TestHardwareAsius(unittest.TestCase):
+  def test_powerd_client_reads_state_serial_and_sets_profile(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      sock_path = str(Path(tmp) / "powerd.sock")
+      srv = _MockPowerd(sock_path, serial="3615161049")
+      hw = hardware.HardwareAsius(powerd_socket=sock_path)
+      try:
+        self.assertEqual(hw.get_serial(), "3615161049")
+        # Serial is cached after first read
+        srv.serial = "9999999999"
+        self.assertEqual(hw.get_serial(), "3615161049")
+
+        hw.set_power_save(True)
+        hw.set_power_save(False)
+        self.assertEqual(srv.profiles, [hardware.POWERD_PROFILE_IDLE, hardware.POWERD_PROFILE_ACTIVE])
       finally:
-        zone._close_fd()
+        hw._powerd.close()
+        srv.close()
 
   def test_thermal_config_throttles_offroad_below_65c(self):
-    temp = [45.0]
-    reads = [0]
+    with tempfile.TemporaryDirectory() as tmp:
+      sock_path = str(Path(tmp) / "powerd.sock")
+      srv = _MockPowerd(sock_path)
+      client = hardware._PowerdClient(sock_path)
+      power_save = [True]
+      now = [100.0]
+      cfg = hardware._PowerdThermalConfig(client, is_power_save=lambda: power_save[0])
+      try:
+        with mock.patch.object(hardware.time, "monotonic", side_effect=lambda: now[0]):
+          self.assertEqual(cfg.get_msg()["cpuTempC"], [45.0] * 8)
+          self.assertEqual(srv.state_calls, 1)
 
-    class FakeZone:
-      def read(self) -> float:
-        reads[0] += 1
-        return temp[0]
+          # Cached while offroad (< 65 C) and < 2.0 s elapsed
+          now[0] = 101.5
+          srv.temp_c = 50.0
+          self.assertEqual(cfg.get_msg()["cpuTempC"], [45.0] * 8)
+          self.assertEqual(srv.state_calls, 1)
 
-    power_save = [True]
-    now = [100.0]
-    cfg = hardware._AsiusThermalConfig(
-      cpu=[FakeZone()],  # type: ignore[list-item]
-      is_power_save=lambda: power_save[0],
-    )
+          # Refreshes at 2.0 s
+          now[0] = 102.0
+          self.assertEqual(cfg.get_msg()["cpuTempC"], [50.0] * 8)
+          self.assertEqual(srv.state_calls, 2)
 
-    with mock.patch.object(hardware.time, "monotonic", side_effect=lambda: now[0]):
-      # Initial read at t=100.0
-      self.assertEqual(cfg.get_msg()["cpuTempC"], [45.0])
-      self.assertEqual(reads[0], 1)
+          # Immediately resamples when leaving power save (onroad)
+          power_save[0] = False
+          now[0] = 102.5
+          srv.temp_c = 52.0
+          self.assertEqual(cfg.get_msg()["cpuTempC"], [52.0] * 8)
+          self.assertEqual(srv.state_calls, 3)
 
-      # Cached while offroad (< 65 C) and < 2.0 s elapsed
-      now[0] = 101.5
-      temp[0] = 50.0
-      self.assertEqual(cfg.get_msg()["cpuTempC"], [45.0])
-      self.assertEqual(reads[0], 1)
+          # Above 65 C, even in power save, samples every call without throttling
+          power_save[0] = True
+          now[0] = 104.5
+          srv.temp_c = 66.0
+          self.assertEqual(cfg.get_msg()["cpuTempC"], [66.0] * 8)
+          self.assertEqual(srv.state_calls, 4)
 
-      # Refreshes at 2.0 s
-      now[0] = 102.0
-      self.assertEqual(cfg.get_msg()["cpuTempC"], [50.0])
-      self.assertEqual(reads[0], 2)
-
-      # Immediately resamples when leaving power save (onroad)
-      power_save[0] = False
-      now[0] = 102.5
-      temp[0] = 52.0
-      self.assertEqual(cfg.get_msg()["cpuTempC"], [52.0])
-      self.assertEqual(reads[0], 3)
-
-      # Above 65 C, even in power save, samples every call without throttling
-      power_save[0] = True
-      now[0] = 104.5
-      temp[0] = 66.0
-      self.assertEqual(cfg.get_msg()["cpuTempC"], [66.0])
-      self.assertEqual(reads[0], 4)
-
-      now[0] = 105.0
-      temp[0] = 67.0
-      self.assertEqual(cfg.get_msg()["cpuTempC"], [67.0])
-      self.assertEqual(reads[0], 5)
+          now[0] = 105.0
+          srv.temp_c = 67.0
+          self.assertEqual(cfg.get_msg()["cpuTempC"], [67.0] * 8)
+          self.assertEqual(srv.state_calls, 5)
+      finally:
+        client.close()
+        srv.close()
 
   def test_get_network_strength_prefers_nl80211_and_falls_back_to_proc(self):
     hw = hardware.HardwareAsius()
     self.assertEqual(hw.get_network_strength(NetworkType.none), NetworkStrength.unknown)
     self.assertEqual(hw.get_network_strength(NetworkType.ethernet), NetworkStrength.great)
 
-    # nl80211 live signal (-48 dBm -> 72% -> good, -44 dBm -> 76% -> great)
     with mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
          mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(-48, 23)):
       self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.good)
@@ -116,7 +163,6 @@ class TestHardwareAsius(unittest.TestCase):
          mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(-44, 23)):
       self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.great)
 
-    # Fallback to /proc/net/wireless when nl80211 returns None
     with tempfile.TemporaryDirectory() as tmp:
       wireless = Path(tmp) / "wireless"
       wireless.write_text("\n".join([
@@ -129,21 +175,18 @@ class TestHardwareAsius(unittest.TestCase):
            mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(None, 23)):
         self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.good)
 
-      # Great signal (-35 dBm -> 85%)
       wireless.write_text("h1\nh2\n wlan0: 0000   70.  -35.  -256        0      0      0      0      0        0\n")
       with mock.patch.object(hardware, "PROC_NET_WIRELESS_PATH", str(wireless)), \
            mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
            mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(None, 23)):
         self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.great)
 
-      # Unsigned byte wraparound (196 - 256 = -60 dBm -> 60% -> good)
       wireless.write_text("h1\nh2\n wlan0: 0000   50.  196.  0        0      0      0      0      0        0\n")
       with mock.patch.object(hardware, "PROC_NET_WIRELESS_PATH", str(wireless)), \
            mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
            mock.patch.object(hardware, "_nl80211_signal_dbm", return_value=(None, 23)):
         self.assertEqual(hw.get_network_strength(NetworkType.wifi), NetworkStrength.good)
 
-      # Zero level -> unknown
       wireless.write_text("h1\nh2\n wlan0: 0000   0.  0.  0        0      0      0      0      0        0\n")
       with mock.patch.object(hardware, "PROC_NET_WIRELESS_PATH", str(wireless)), \
            mock.patch.object(hardware, "get_default_route_iface", return_value="wlan0"), \
@@ -156,11 +199,11 @@ class TestHardwareAsius(unittest.TestCase):
     self.assertEqual(parsed[7], b"\xd0")
     self.assertEqual(int.from_bytes(parsed[9], "little"), 1)
 
-  def test_get_serial_caches_value(self):
+  def test_get_serial_falls_back_to_sysfs_when_powerd_absent(self):
     with tempfile.TemporaryDirectory() as tmp:
       serial_path = Path(tmp) / "serial_number"
       serial_path.write_text("0xdeadbeef\n")
-      hw = hardware.HardwareAsius()
+      hw = hardware.HardwareAsius(powerd_socket=str(Path(tmp) / "missing.sock"))
       with mock.patch.object(hardware, "SOC_SERIAL_PATH", str(serial_path)):
         self.assertEqual(hw.get_serial(), "0xdeadbeef")
         serial_path.write_text("0xchanged\n")

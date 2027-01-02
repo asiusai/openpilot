@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import signal
-import time
 
 from openpilot.cereal import messaging
 from openpilot.common.realtime import Ratekeeper
 from openpilot.selfdrive.ui.voice_alerts import MESSAGES, alert_voice
-from openpilot.system.asius.vamos import read_announcement, read_confirmation
 from openpilot.system.fake.state import SPEAKER_LOG_FILE, SPEAKER_STATE_FILE, append_event, wall_time, write_snapshot
 
 
@@ -27,8 +25,6 @@ def main() -> None:
 
   last_alert_sound = "none"
   last_voice_key: str | None = None
-  last_confirm_id: str | None = None
-  last_announce_id: str | None = None
   write_snapshot(SPEAKER_STATE_FILE, {"t": round(wall_time(), 3), "kind": "idle", "text": ""})
 
   def record(kind: str, **fields) -> None:
@@ -38,7 +34,6 @@ def main() -> None:
 
   while not done:
     sm.update(0)
-    now = time.monotonic()
     onroad = bool(sm.seen["deviceState"] and sm["deviceState"].started)
 
     if onroad and sm.updated["selfdriveState"]:
@@ -57,16 +52,6 @@ def main() -> None:
     elif not onroad:
       last_alert_sound = "none"
       last_voice_key = None
-
-    conf = read_confirmation(now=now)
-    if conf and conf.get("id") != last_confirm_id:
-      last_confirm_id = conf.get("id")
-      record("pairing_code", digits=conf.get("digits", ""), text=f"Compare code {conf.get('digits', '')} and press the button to confirm.")
-
-    ann = read_announcement(now=now)
-    if ann and ann.get("id") != last_announce_id:
-      last_announce_id = ann.get("id")
-      record("pairing_announcement", outcome=ann.get("outcome", ""), text=f"Pairing {ann.get('outcome', '')}")
 
     rk.keep_time()
 

@@ -98,6 +98,10 @@ std::optional<std::vector<uint8_t>> Panda::get_firmware_version() {
 
 
 bool Panda::up_to_date() {
+#ifdef __ASIUS_HARDWARE__
+  // VamOS mcud owns Panda firmware verification and flashing.
+  return true;
+#else
   if (auto fw_sig = get_firmware_version()) {
     for (auto fn : { "panda.bin.signed", "panda_h7.bin.signed" }) {
       auto content = util::read_file(std::string("../../../panda/board/obj/") + fn);
@@ -108,6 +112,7 @@ bool Panda::up_to_date() {
     }
   }
   return false;
+#endif
 }
 
 void Panda::set_power_saving(bool power_saving) {

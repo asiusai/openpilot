@@ -108,7 +108,7 @@ def main() -> None:
       if not taken_over:
         rk.keep_time()
         continue
-    brightness = min(ledd.led_brightness_limit(sm), ledd.camera_led_brightness(sm))
+    brightness = ledd.camera_led_brightness(sm)
     leds.set_colors(ledd.automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, steer))
     rk.keep_time()
 

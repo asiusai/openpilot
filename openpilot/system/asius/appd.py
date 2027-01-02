@@ -201,8 +201,6 @@ def run_connection(sock: socket.socket, sm: messaging.SubMaster, params: Params,
   version = get_build_metadata().openpilot.version
   connection.send({"type": "hello", "protocol": PROTOCOL, "name": "openpilot", "version": version, "methods": method_names(),
                    "readMethods": sorted(READ_METHODS)})
-  # soundd owns the speaker while openpilot runs, so it speaks pairing itself.
-  connection.send({"type": "subscribe", "events": ["pairing-speech"]})
   busy_state: list[str | None] = [None]
   reader = threading.Thread(target=serve_calls, args=(connection, pool, lambda: busy_state[0]), daemon=True, name="appd-calls")
   reader.start()

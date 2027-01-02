@@ -244,8 +244,8 @@ def prepare_build(hardware, basedir: str | Path) -> None:
     os.unlink(os.path.join(basedir, STAMP_FILENAME))
   except FileNotFoundError:
     pass
-  # Uncap all 8 cores to hardware max clocks during offroad builds (fall back on older VamOS).
-  if subprocess.run(["sudo", "-n", "/usr/bin/vamos-hardware", "power-save", "full"], check=False).returncode != 0:
+  # Uncap all 8 cores to hardware max clocks during offroad builds via powerd.
+  if subprocess.run(["/usr/bin/vamos-hardware", "power-save", "full"], check=False).returncode != 0:
     hardware.set_power_save(False)
   atexit.register(hardware.set_power_save, False)
 

@@ -7,7 +7,6 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-import math
 import os
 import socket
 import threading
@@ -21,13 +20,10 @@ from openpilot.system.asius.identity import is_identity
 from openpilot.system.asius.session import b64, unb64
 
 AUTHORIZED_APPS = Path(os.environ.get("VAMOS_DATA", "/data/vamos")) / "authorized-apps.json"
-PAIRING = Path(os.environ.get("VAMOSD_RUN", "/run/vamos/vamosd")) / "pairing"
 AGENT_SOCKET = os.environ.get("VAMOSD_SOCKET", "/run/vamos/vamosd/vamosd.sock")
 PROTOCOL = 1  # program socket protocol (VamOS docs/vamosd.md)
 CONNECT_TIMEOUT_S = 30.
 REQUEST_TIMEOUT_S = 10.
-CONFIRM_SECONDS = 60.
-ANNOUNCEMENTS = ('started', 'success', 'failed', 'busy')
 
 
 def wall_time() -> float:
@@ -225,51 +221,3 @@ class DeviceKeys:
 @cache
 def device_keys() -> DeviceKeys:
   return DeviceKeys()
-
-
-def read_confirmation(root: Path = PAIRING, now: float | None = None) -> dict | None:
-  try:
-    value = json.loads((root / 'status.json').read_text())
-    now = time.monotonic() if now is None else now
-    if (value['phase'] == 'confirm' and math.isfinite(value['expires']) and
-        value['created'] <= now < value['expires'] <= value['created'] + CONFIRM_SECONDS):
-      return value
-  except (OSError, ValueError, KeyError, TypeError):
-    pass
-  return None
-
-
-def read_announcement(root: Path = PAIRING, now: float | None = None) -> dict | None:
-  try:
-    value = json.loads((root / 'speech.json').read_text())
-    now = time.monotonic() if now is None else now
-    if value['outcome'] in ANNOUNCEMENTS and value['created'] <= now < value['expires'] <= value['created'] + 8.:
-      return value
-  except (OSError, ValueError, KeyError, TypeError):
-    pass
-  return None
-
-
-_pairing_empty_cache: tuple[Path, int, int] | None = None
-
-
-def pairing_sound_active(root: Path = PAIRING, now: float | None = None) -> bool:
-  """Check for active pairing confirmation or speech without opening missing files at 10 Hz."""
-  global _pairing_empty_cache
-  try:
-    st = os.stat(root)
-  except OSError:
-    _pairing_empty_cache = None
-    return False
-  key = (root, st.st_ino, st.st_mtime_ns)
-  if _pairing_empty_cache == key:
-    return False
-  if read_confirmation(root, now) is not None or read_announcement(root, now) is not None:
-    _pairing_empty_cache = None
-    return True
-  # Cache only when neither status.json nor speech.json exists; creating either updates root's mtime.
-  if not (root / 'status.json').exists() and not (root / 'speech.json').exists():
-    _pairing_empty_cache = key
-  else:
-    _pairing_empty_cache = None
-  return False

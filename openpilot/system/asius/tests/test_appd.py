@@ -173,6 +173,22 @@ class TestAppd(unittest.TestCase):
         self.assertEqual(put_bool.call_count, 1)
       self.assertTrue(params.get_bool("UbloxAvailable"))
 
+  def test_webrtcd_on_demand_ttl_lifecycle(self):
+    from openpilot.system.asius import webrtcd
+    with tempfile.TemporaryDirectory() as tmp:
+      demand = Path(tmp) / "webrtc_demand"
+      webrtcd._demand_cache = None
+      self.assertFalse(webrtcd.webrtcd_demand_active(demand))
+      now = [100.0]
+      with patch.object(webrtcd.time, "monotonic", side_effect=lambda: now[0]):
+        webrtcd.touch_webrtcd_demand(ttl_s=30.0, path=demand)
+        self.assertTrue(webrtcd.webrtcd_demand_active(demand))
+        now[0] = 129.0
+        self.assertTrue(webrtcd.webrtcd_demand_active(demand))
+        now[0] = 131.0
+        self.assertFalse(webrtcd.webrtcd_demand_active(demand))
+      webrtcd._demand_cache = None
+
 
 if __name__ == "__main__":
   unittest.main()

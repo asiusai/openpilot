@@ -272,8 +272,9 @@ messaging = [socketmaster, msgq, capnp]
 Export('messaging')
 
 
-# Build other submodules
-SConscript(['panda/SConscript'])
+# Build other submodules (VamOS builds and ships Panda firmware on Dragon)
+if not ASIUS_HARDWARE:
+  SConscript(['panda/SConscript'])
 
 # Build rednose library
 SConscript(['rednose_repo/rednose/SConscript'])

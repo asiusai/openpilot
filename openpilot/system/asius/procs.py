@@ -66,8 +66,12 @@ def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
   return _get_bool(params, "IsLiveStreaming") and (started or offroad_camera_ready())
 
 def sound(started: bool, params: Params, CP: car.CarParams) -> bool:
-  from openpilot.system.asius.vamos import pairing_sound_active
-  return driverview(started, params, CP) or _get_bool(params, "VoiceAlertsEnabled") or pairing_sound_active()
+  return driverview(started, params, CP) or _get_bool(params, "VoiceAlertsEnabled")
+
+
+def webrtcd_demand(started: bool, params: Params, CP: car.CarParams) -> bool:
+  from openpilot.system.asius.webrtcd import webrtcd_demand_active
+  return webrtcd_demand_active()
 
 def navd(started: bool, params: Params, CP: car.CarParams) -> bool:
   # Asius v0 has no screen. navd also serves the app there, on every drive and offroad when navigation is on.
@@ -118,8 +122,8 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
   _insert_after(out, "uploader", PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run))
   _insert_after(out, "route_summaryd", PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload))
 
-  # the app connects through webrtcd at any time, also to view CAN and settings
-  python("webrtcd", "openpilot.system.asius.webrtcd", always_run)
+  # webrtcd starts on demand on Asius hardware (prepareLive/startStream/livestream/notcar) to save offroad RAM.
+  python("webrtcd", "openpilot.system.asius.webrtcd", or_(or_(livestream, notcar), webrtcd_demand) if ASIUS_HARDWARE else always_run)
   python("soundd", "openpilot.selfdrive.v0.soundd" if ASIUS_HARDWARE else None, sound)
   python("navd", "openpilot.selfdrive.v0.navd" if ASIUS_HARDWARE else None, navd)
   python("updated", "openpilot.system.updated.manual" if ASIUS_HARDWARE else None, always_run)
@@ -127,6 +131,9 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
   _insert_after(out, "pigeond", PythonProcess("m10d", "openpilot.system.ubloxd.m10d", m10d, enabled=ASIUS_HARDWARE))
 
   if ASIUS_HARDWARE:
+    # VamOS mcud owns Panda firmware verification and flashing; launch native ./pandad directly.
+    pandad_idx = next(i for i, p in enumerate(out) if p.name == "pandad")
+    out[pandad_idx] = NativeProcess("pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run)
     encoderd = by_name["encoderd"]
     assert isinstance(encoderd, NativeProcess)
     encoderd.should_run = logging

@@ -12,7 +12,6 @@ from openpilot.common.hardware import ASIUS_HARDWARE, HARDWARE
 from openpilot.cereal.services import SERVICE_LIST
 from openpilot.tools.lib.log_time_series import msgs_to_time_series
 from openpilot.system.camerad.snapshot import VISION_STREAMS, extract_image
-from openpilot.selfdrive.pandad.pandad import panda_ready, flash_panda
 from openpilot.selfdrive.test.helpers import collect_logs, log_collector, processes_context
 
 TEST_TIMESPAN = 10
@@ -94,6 +93,7 @@ class TestCamerad(OpenpilotTestCase):
     HARDWARE.initialize_hardware()
     HARDWARE.set_power_save(False)
     if not ASIUS_HARDWARE:
+      from openpilot.selfdrive.pandad.pandad import panda_ready, flash_panda
       # Panda generates camera FSIN, including the cabin camera's 25ms stagger.
       if not panda_ready():
         flash_panda()
