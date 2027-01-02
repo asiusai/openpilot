@@ -10,7 +10,7 @@ from openpilot.common.params import Params
 from openpilot.system.asius.registration import UNREGISTERED_DONGLE_ID
 from openpilot.system.manager.process import ManagerProcess, NativeProcess, PythonProcess
 
-# A Dragon runs the stock loops of modeld and dmonitoringmodeld with its models on the NPU
+# A Dragon runs the stock loops of modeld on the NPU and dmonitoringmodeld on the GPU
 NPU_OR_MODELD = "npu" if ASIUS_HARDWARE else "modeld"
 
 _ublox_set: str | None = None
@@ -104,7 +104,7 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
     camerad.should_run = or_(driverview, livestream)
     python("webcamerad", should_run=driverview)
     python("dmonitoringd", should_run=driverview)
-    python("dmonitoringmodeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.dmonitoringmodeld", driverview)
+    python("dmonitoringmodeld", "openpilot.selfdrive.v0.dmonitoringmodeld", driverview)
     python("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld")
     python("micd", "openpilot.selfdrive.v0.micd")
     python("sensord", "openpilot.selfdrive.v0.sensord")

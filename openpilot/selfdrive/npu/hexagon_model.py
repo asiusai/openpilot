@@ -1,10 +1,9 @@
-"""The driving and driver monitoring models on the Hexagon DSP: pre-compiled big model in LFS, monitoring compiled at build time (compile_dsp.py)."""
+"""The big driving model on the Hexagon DSP: pre-compiled in LFS (compile_dsp.py)."""
 import base64
 import ctypes
 import os
 import pickle
 import threading
-import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -15,7 +14,7 @@ from tinygrad.dtype import _to_np_dtype
 
 from msgq.visionipc import VisionBuf
 from openpilot.common.swaglog import cloudlog
-from openpilot.common.transformations.model import DM_INPUT_SIZE, MEDMODEL_INPUT_SIZE
+from openpilot.common.transformations.model import MEDMODEL_INPUT_SIZE
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
@@ -47,15 +46,13 @@ def model_path(name: str) -> Path:
 def load_model(name: str) -> dict[str, Any]:
   file = model_path(name)
   if not file.is_file() or file.stat().st_size <= 1024:
-    hint = 'run ./tools/lfs.sh pull' if name == 'big' else 'run scons to compile NPU models'
-    raise FileNotFoundError(f'{file} missing or LFS pointer; {hint}')
+    raise FileNotFoundError(f'{file} missing or LFS pointer; run ./tools/lfs.sh pull')
   with Context(DEV='DSP'):
     from tinygrad_repo.examples.openpilot.helpers import load_artifact, retarget
     artifact = load_artifact(str(file))
-    if name == 'big':
-      for key in ('run', 'reset', 'prepare_next'):
-        if key in artifact:
-          retarget(artifact[key])
+    for key in ('run', 'reset', 'prepare_next'):
+      if key in artifact:
+        retarget(artifact[key])
     return artifact
 
 
@@ -243,67 +240,6 @@ class HexagonModelState:
     if os.getenv('SEND_RAW_PRED'):
       outputs['raw_pred'] = output
     return outputs
-
-
-class HexagonMonitoringState:
-  """The DSP scales the camera image. The transform must only scale and shift it."""
-  numpy_inputs = {'calib': np.zeros(3, np.float32)}
-
-  def __init__(self, cam_w: int, cam_h: int):
-    self.model = DSPModel('monitoring')
-    self.output_slices = self.model.output_slices
-    self.pixels = self.model.inputs['pixels'].reshape(760, 1408)
-    cam = self.model.inputs['cam']
-    self.columns = np.frombuffer(cam, np.uint8, 12 * 128, 0).reshape(12, 128)
-    self.base = np.frombuffer(cam, np.int32, 12, 1536)
-    self.rows = np.frombuffer(cam, np.int32, 960, 1584)
-    self.cam_stride = np.frombuffer(cam, np.int32, 1, 5428)
-    self.calib = np.frombuffer(cam, np.float32, 3, 5432)
-    self.cam_stride[0] = 1408
-
-    self.width, self.height, self.stride = cam_w, cam_h, get_nv12_info(cam_w, cam_h)[0]
-    self.transform: np.ndarray | None = None
-    self.lines = slice(0)
-
-  def calibrate(self, transform: np.ndarray) -> None:
-    m = transform.astype(np.float32)
-    if m[0, 1] or m[1, 0] or m[2, 0] or m[2, 1]:
-      raise ValueError('The driver camera transform has a rotation')
-    columns, rows = (np.rint((m[i, i] * np.arange(size, dtype=np.float32) + m[i, 2]) / m[2, 2]).astype(np.int32) for i, size in enumerate(DM_INPUT_SIZE))
-    inside = (rows >= 0) & (rows < self.height)
-    self.lines = slice(rows[inside].min(), rows[inside].max() + 1)
-    if columns.min() < 0 or columns.max() >= self.width or self.width > self.pixels.shape[1] or self.lines.stop - self.lines.start > len(self.pixels):
-      raise ValueError('The driver camera has an unsupported size')
-    self.rows[:] = np.where(inside, rows - self.lines.start, -1)
-    columns = np.pad(columns, (0, self.columns.size - columns.size), mode='edge').reshape(self.columns.shape)
-    self.base[:] = np.minimum(columns[:, 0], self.pixels.shape[1] - 128)
-    offsets = columns - self.base[:, None]
-    if offsets.max() > 127:
-      raise ValueError('The driver camera image is too large for the model')
-    self.columns[:] = offsets
-    self.cam_stride[0] = self.pixels.shape[1]
-
-  def run(self, buf: VisionBuf | np.ndarray, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
-    start = time.perf_counter()
-    if self.transform is None or not np.array_equal(transform, self.transform):
-      self.calibrate(transform)
-      self.transform = transform.copy()
-    # camerad owns VISIONBUF_SYNC_FROM_DEVICE before vipc_server->send(), so frames are CPU-coherent here.
-    if isinstance(buf, np.ndarray) and buf.dtype == np.uint8 and buf.flags.c_contiguous:
-      data = buf.ravel()
-    else:
-      data = np.frombuffer(buf.data, np.uint8)
-    if self.stride == self.pixels.shape[1]:
-      n_lines = self.lines.stop - self.lines.start
-      np.copyto(self.pixels[:n_lines].ravel(), data[self.lines.start * self.stride : self.lines.stop * self.stride])
-    else:
-      image = data[:self.height * self.stride].reshape(self.height, self.stride)[self.lines, :self.width]
-      np.copyto(self.pixels[:len(image), :self.width], image)
-    self.calib[:] = calib
-    output = self.model.run()
-    if not np.all(np.isfinite(output)):
-      raise RuntimeError('model output not finite')
-    return output, time.perf_counter() - start
 
 
 def stop_on_signal(_signum, _frame):

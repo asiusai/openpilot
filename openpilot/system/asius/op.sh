@@ -31,8 +31,11 @@ function op_check_git() {
   fi
 
   echo "Checking for LFS files..."
-  local model="$OPENPILOT_ROOT/openpilot/selfdrive/npu/models/monitoring.safetensors"
-  if [[ -s "$model" && -r "$model" ]] && ! grep -aq '^version https://git-lfs.github.com/spec/v1$' "$model"; then
+  local dm_model="$OPENPILOT_ROOT/openpilot/selfdrive/modeld/models/dmonitoring_model.onnx"
+  local big_model="$OPENPILOT_ROOT/openpilot/selfdrive/npu/models/big_tinygrad.safetensors"
+  if [[ -s "$dm_model" && -r "$dm_model" && -s "$big_model" && -r "$big_model" ]] &&
+     ! grep -aq '^version https://git-lfs.github.com/spec/v1$' "$dm_model" &&
+     ! grep -aq '^version https://git-lfs.github.com/spec/v1$' "$big_model"; then
     echo -e " ↳ [${GREEN}✔${NC}] LFS files found."
   else
     echo -e " ↳ [${RED}✗${NC}] LFS files not found! Run './tools/lfs.sh pull'"

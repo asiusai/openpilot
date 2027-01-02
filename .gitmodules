@@ -21,5 +21,5 @@
 [submodule "tinygrad"]
   path = tinygrad_repo
   url = ../../asiusai/tinygrad.git
-  branch = hexagon-npu
+  branch = master
   shallow = true
