@@ -1,5 +1,7 @@
 """Asius changes to the manager process list. process_config.py calls apply_asius_procs() on the stock list."""
+import importlib
 import os
+import sys
 from collections.abc import Sequence
 
 from opendbc.car.structs import car
@@ -110,4 +112,10 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
     python("mapsd", "openpilot.selfdrive.v0.mapsd")
     python("ui", enabled=False)
 
+  fake_dir = os.getenv("ASIUS_FAKE_PACKAGE_DIR", "/data/fake_dragon")
+  if (os.getenv("FAKE_HARDWARE") == "1" or os.path.exists(os.getenv("ASIUS_FAKE_FLAG", "/data/fake_hardware"))) and os.path.isdir(fake_dir):
+    parent = os.path.dirname(os.path.abspath(fake_dir))
+    if parent not in sys.path:
+      sys.path.append(parent)
+    out = importlib.import_module(f"{os.path.basename(os.path.abspath(fake_dir))}.state").apply_fake_procs(out)
   return out
