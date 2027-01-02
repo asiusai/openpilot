@@ -42,14 +42,19 @@ def describe_colors(colors: list[list[float]] | None) -> str:
 class FakeAgentLeds(ledd.AgentLeds):
   def __init__(self) -> None:
     super().__init__()
+    self.lightd = ledd.LightdClient()
     self.last_logged: list[list[int]] | None = None
     self.last_label: str | None = None
     write_snapshot(LED_STATE_FILE, {"t": round(wall_time(), 3), "label": "boot_trigger", "colors": None})
 
+  def close(self) -> None:
+    self.lightd.close()
+    super().close()
+
   def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
-    # Forward to vamosd if available, ignoring missing hardware/socket.
+    # Forward to lightd if available, ignoring missing hardware/socket.
     try:
-      super().set_colors(colors, force=force)
+      self.lightd.set_colors(colors, force=force)
     except Exception:
       pass
     norm = [[round(c[0]), round(c[1]), round(c[2])] for c in colors] if colors else None

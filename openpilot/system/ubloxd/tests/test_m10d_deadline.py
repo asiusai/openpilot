@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from openpilot.common.hardware.asius import vamos_ipc
 from openpilot.system.ubloxd import m10d
 
 
@@ -44,10 +45,9 @@ class TestM10dGnssdBridge(unittest.TestCase):
       def serve():
         conn, _ = srv.accept()
         with conn:
-          hdr = m10d._recv_exact(conn, m10d._HDR.size)
-          _, op, _ = m10d._HDR.unpack(hdr)
+          op, _, _ = vamos_ipc.read_frame(conn)
           assert op == m10d.OP_SUB_GNSS
-          conn.sendall(m10d._HDR.pack(len(ubx_frame), m10d.OP_RAW_UBX, 0) + ubx_frame)
+          conn.sendall(vamos_ipc.HDR.pack(len(ubx_frame), m10d.OP_RAW_UBX, 0) + ubx_frame)
 
       t = threading.Thread(target=serve, daemon=True)
       t.start()

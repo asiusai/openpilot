@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from openpilot.common.hardware import usb
-from openpilot.common.hardware.asius import hardware
+from openpilot.common.hardware.asius import hardware, vamos_ipc
 from openpilot.common.hardware.base import NetworkStrength, NetworkType
 
 
@@ -63,18 +63,16 @@ class _MockPowerd:
         conn.settimeout(0.5)
         while not self._stop.is_set():
           try:
-            hdr = hardware._recv_exact(conn, hardware._POWERD_HDR.size)
+            op, _, payload = vamos_ipc.read_frame(conn)
           except OSError:
             break
-          plen, op, _ = hardware._POWERD_HDR.unpack(hdr)
-          payload = hardware._recv_exact(conn, plen) if plen > 0 else b""
           if op == hardware.POWERD_OP_GET_STATE:
             self.state_calls += 1
             body = _pack_powerd_state([self.temp_c] * 8, [self.temp_c] * 2, self.temp_c, self.temp_c, self.serial)
-            conn.sendall(hardware._POWERD_HDR.pack(len(body), op, 0) + body)
+            conn.sendall(vamos_ipc.HDR.pack(len(body), op, 0) + body)
           elif op == hardware.POWERD_OP_SET_PROFILE:
             self.profiles.append(payload[0] if payload else 0)
-            conn.sendall(hardware._POWERD_HDR.pack(1, op, 0) + b"\x00")
+            conn.sendall(vamos_ipc.HDR.pack(1, op, 0) + b"\x00")
 
   def close(self) -> None:
     self._stop.set()
@@ -99,53 +97,29 @@ class TestHardwareAsius(unittest.TestCase):
 
         hw.set_power_save(True)
         hw.set_power_save(False)
-        self.assertEqual(srv.profiles, [hardware.POWERD_PROFILE_IDLE, hardware.POWERD_PROFILE_ACTIVE])
+        hw.set_power_profile(hardware.POWERD_PROFILE_BUILD)
+        self.assertEqual(srv.profiles, [hardware.POWERD_PROFILE_IDLE, hardware.POWERD_PROFILE_ACTIVE, hardware.POWERD_PROFILE_BUILD])
       finally:
         hw._powerd.close()
         srv.close()
 
-  def test_thermal_config_throttles_offroad_below_65c(self):
+  def test_thermal_config_reads_live_state_and_falls_back_on_disconnect(self):
     with tempfile.TemporaryDirectory() as tmp:
       sock_path = str(Path(tmp) / "powerd.sock")
       srv = _MockPowerd(sock_path)
       client = hardware._PowerdClient(sock_path)
-      power_save = [True]
-      now = [100.0]
-      cfg = hardware._PowerdThermalConfig(client, is_power_save=lambda: power_save[0])
+      cfg = hardware._PowerdThermalConfig(client)
       try:
-        with mock.patch.object(hardware.time, "monotonic", side_effect=lambda: now[0]):
-          self.assertEqual(cfg.get_msg()["cpuTempC"], [45.0] * 8)
-          self.assertEqual(srv.state_calls, 1)
+        self.assertEqual(cfg.get_msg()["cpuTempC"], [45.0] * 8)
+        self.assertEqual(srv.state_calls, 1)
 
-          # Cached while offroad (< 65 C) and < 2.0 s elapsed
-          now[0] = 101.5
-          srv.temp_c = 50.0
-          self.assertEqual(cfg.get_msg()["cpuTempC"], [45.0] * 8)
-          self.assertEqual(srv.state_calls, 1)
+        srv.temp_c = 52.0
+        self.assertEqual(cfg.get_msg()["cpuTempC"], [52.0] * 8)
+        self.assertEqual(srv.state_calls, 2)
 
-          # Refreshes at 2.0 s
-          now[0] = 102.0
-          self.assertEqual(cfg.get_msg()["cpuTempC"], [50.0] * 8)
-          self.assertEqual(srv.state_calls, 2)
-
-          # Immediately resamples when leaving power save (onroad)
-          power_save[0] = False
-          now[0] = 102.5
-          srv.temp_c = 52.0
-          self.assertEqual(cfg.get_msg()["cpuTempC"], [52.0] * 8)
-          self.assertEqual(srv.state_calls, 3)
-
-          # Above 65 C, even in power save, samples every call without throttling
-          power_save[0] = True
-          now[0] = 104.5
-          srv.temp_c = 66.0
-          self.assertEqual(cfg.get_msg()["cpuTempC"], [66.0] * 8)
-          self.assertEqual(srv.state_calls, 4)
-
-          now[0] = 105.0
-          srv.temp_c = 67.0
-          self.assertEqual(cfg.get_msg()["cpuTempC"], [67.0] * 8)
-          self.assertEqual(srv.state_calls, 5)
+        srv.close()
+        # Preserves last valid thermal sample if powerd momentarily disconnects.
+        self.assertEqual(cfg.get_msg()["cpuTempC"], [52.0] * 8)
       finally:
         client.close()
         srv.close()

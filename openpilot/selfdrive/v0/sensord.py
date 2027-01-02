@@ -6,6 +6,7 @@ import time
 
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
+from openpilot.common.hardware.asius.vamos_ipc import HDR, connect_unix, read_frame
 from openpilot.common.swaglog import cloudlog
 
 IMUD_SOCKET = "/run/vamos/imud.sock"
@@ -22,19 +23,8 @@ SOURCE_MAP = {
 
 TEMP_INTERVAL_S = 0.5  # 2 Hz matching SERVICE_LIST['temperatureSensor']
 
-_HDR = struct.Struct("<IHH")
 _SAMPLE = struct.Struct("<Q3f3ffBB2s")
 assert _SAMPLE.size == 40
-
-
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-  buf = bytearray()
-  while len(buf) < n:
-    chunk = sock.recv(n - len(buf))
-    if not chunk:
-      raise OSError("imud closed connection")
-    buf.extend(chunk)
-  return bytes(buf)
 
 
 def publish_imu_sample(pm: messaging.PubMaster, payload: bytes, last_temp_ns: int) -> int:
@@ -87,20 +77,14 @@ def run(socket_path: str = IMUD_SOCKET) -> None:
   while not done:
     sock: socket.socket | None = None
     try:
-      sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-      sock.settimeout(2.0)
-      sock.connect(socket_path)
-      sock.sendall(_HDR.pack(0, OP_SUB_IMU, 0))
+      sock = connect_unix(socket_path, timeout=2.0)
+      sock.sendall(HDR.pack(0, OP_SUB_IMU, 0))
       cloudlog.info(f"sensord subscribed to {socket_path}")
       while not done:
         try:
-          hdr = _recv_exact(sock, _HDR.size)
+          opcode, _, payload = read_frame(sock, max_len=4096)
         except TimeoutError:
           continue
-        plen, opcode, _ = _HDR.unpack(hdr)
-        if plen > 4096:
-          raise OSError(f"oversized imud frame: {plen}")
-        payload = _recv_exact(sock, plen) if plen > 0 else b""
         if opcode == OP_SUB_IMU:
           last_temp_ns = publish_imu_sample(pm, payload, last_temp_ns)
     except OSError:

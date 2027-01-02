@@ -5,25 +5,15 @@ import struct
 import time
 
 from openpilot.cereal import messaging
+from openpilot.common.hardware.asius.vamos_ipc import HDR, connect_unix, read_frame
 from openpilot.common.swaglog import cloudlog
 
 AUDIOD_SOCKET = "/run/vamos/audiod.sock"
 OP_SUB_MIC = 0x0005
 SAMPLE_RATE = 48000
 
-_HDR = struct.Struct("<IHH")
 _SPL = struct.Struct("<QffffBB6s")
 assert _SPL.size == 32
-
-
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-  buf = bytearray()
-  while len(buf) < n:
-    chunk = sock.recv(n - len(buf))
-    if not chunk:
-      raise OSError("audiod closed mic stream")
-    buf.extend(chunk)
-  return bytes(buf)
 
 
 def publish_mic_frame(pm: messaging.PubMaster, payload: bytes, frame_index: int) -> bool:
@@ -60,21 +50,15 @@ def run(socket_path: str = AUDIOD_SOCKET) -> None:
   while not done:
     sock: socket.socket | None = None
     try:
-      sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-      sock.settimeout(2.0)
-      sock.connect(socket_path)
-      sock.sendall(_HDR.pack(0, OP_SUB_MIC, 0))
+      sock = connect_unix(socket_path, timeout=2.0)
+      sock.sendall(HDR.pack(0, OP_SUB_MIC, 0))
       cloudlog.info(f"micd subscribed to {socket_path}")
       frame_idx = 0
       while not done:
         try:
-          hdr = _recv_exact(sock, _HDR.size)
+          opcode, _, payload = read_frame(sock)
         except TimeoutError:
           continue
-        plen, opcode, _ = _HDR.unpack(hdr)
-        if plen > 256 * 1024:
-          raise OSError(f"oversized audiod mic frame: {plen}")
-        payload = _recv_exact(sock, plen) if plen > 0 else b""
         if opcode == OP_SUB_MIC and publish_mic_frame(pm, payload, frame_idx):
           frame_idx += 1
     except OSError:

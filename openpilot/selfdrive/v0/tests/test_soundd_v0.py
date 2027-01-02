@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from openpilot.cereal import log
+from openpilot.common.hardware.asius import vamos_ipc
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.v0 import soundd
 from openpilot.selfdrive.v0.soundd import (
@@ -71,28 +72,26 @@ class _MockAudiod:
         conn.settimeout(0.5)
         while not self._stop.is_set():
           try:
-            hdr = soundd._recv_exact(conn, soundd._HDR.size)
+            op, flags, payload = vamos_ipc.read_frame(conn)
           except OSError:
             break
-          plen, op, flags = soundd._HDR.unpack(hdr)
-          payload = soundd._recv_exact(conn, plen) if plen > 0 else b""
           if op == soundd.OP_PLAY_WAV:
             prio, shape, looping, vol = soundd._PLAY_WAV_PREFIX.unpack_from(payload, 0)
             wav_path = payload[soundd._PLAY_WAV_PREFIX.size:].decode("utf-8")
             self.next_id += 1
             self.events.append(("play", self.next_id, prio, shape, bool(looping), round(vol, 4), Path(wav_path).name))
-            conn.sendall(soundd._HDR.pack(4, op, 0) + struct.pack("<I", self.next_id))
+            conn.sendall(vamos_ipc.HDR.pack(4, op, 0) + struct.pack("<I", self.next_id))
           elif op == soundd.OP_STOP:
             sid = struct.unpack_from("<I", payload, 0)[0]
             self.events.append(("stop", sid, flags))
-            conn.sendall(soundd._HDR.pack(1, op, 0) + b"\x00")
+            conn.sendall(vamos_ipc.HDR.pack(1, op, 0) + b"\x00")
           elif op == soundd.OP_SET_VOL:
             sid, vol = struct.unpack_from("<If", payload, 0)
             self.events.append(("vol", sid, round(vol, 4)))
-            conn.sendall(soundd._HDR.pack(1, op, 0) + b"\x01")
+            conn.sendall(vamos_ipc.HDR.pack(1, op, 0) + b"\x01")
           elif op == soundd.OP_GET_SPL:
             body = soundd._SPL.pack(1000, 0.01, 0.01, 30.0, self.auto_vol, 0, 1, b"\x00" * 6)
-            conn.sendall(soundd._HDR.pack(len(body), op, 0) + body)
+            conn.sendall(vamos_ipc.HDR.pack(len(body), op, 0) + body)
 
   def close(self) -> None:
     self._stop.set()

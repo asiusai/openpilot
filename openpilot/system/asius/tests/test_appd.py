@@ -146,11 +146,10 @@ class TestAppd(unittest.TestCase):
         sampler.sample()
         self.assertEqual(snap.call_count, 3)  # deferred reload fires without losing change
 
-  def test_procs_registration_gating_and_param_cache(self):
+  def test_procs_registration_gating_and_webrtcd_always_run(self):
     with OpenpilotPrefix():
       params = Params()
       cp = cast(Any, SimpleNamespace(notCar=False))
-      procs._param_cache_dir_key = None
       procs._ublox_set = None
 
       self.assertFalse(procs.registered(False, params, cp))
@@ -173,21 +172,8 @@ class TestAppd(unittest.TestCase):
         self.assertEqual(put_bool.call_count, 1)
       self.assertTrue(params.get_bool("UbloxAvailable"))
 
-  def test_webrtcd_on_demand_ttl_lifecycle(self):
-    from openpilot.system.asius import webrtcd
-    with tempfile.TemporaryDirectory() as tmp:
-      demand = Path(tmp) / "webrtc_demand"
-      webrtcd._demand_cache = None
-      self.assertFalse(webrtcd.webrtcd_demand_active(demand))
-      now = [100.0]
-      with patch.object(webrtcd.time, "monotonic", side_effect=lambda: now[0]):
-        webrtcd.touch_webrtcd_demand(ttl_s=30.0, path=demand)
-        self.assertTrue(webrtcd.webrtcd_demand_active(demand))
-        now[0] = 129.0
-        self.assertTrue(webrtcd.webrtcd_demand_active(demand))
-        now[0] = 131.0
-        self.assertFalse(webrtcd.webrtcd_demand_active(demand))
-      webrtcd._demand_cache = None
+      from openpilot.system.manager.process_config import managed_processes
+      self.assertTrue(managed_processes["webrtcd"].should_run(False, params, cp))
 
 
 if __name__ == "__main__":

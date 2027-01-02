@@ -1,11 +1,11 @@
 """Asius v0 alert and voice sound client backed by VamOS audiod (/run/vamos/audiod.sock)."""
-import socket
 import struct
 import time
 from pathlib import Path
 
 from openpilot.cereal import log, messaging
 from openpilot.common.basedir import BASEDIR
+from openpilot.common.hardware.asius.vamos_ipc import VamosRpcClient
 from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
@@ -46,57 +46,19 @@ OFFROAD_SPEECH_VOLUME = 0.8
 AUTO_VOLUME = -1.0  # Tells audiod to apply its internal A-weighted SPL auto-volume curve.
 SOUNDS_DIR = Path(BASEDIR) / "openpilot/selfdrive/assets/sounds"
 
-_HDR = struct.Struct("<IHH")
 _PLAY_WAV_PREFIX = struct.Struct("<BBBf")
 _SPL = struct.Struct("<QffffBB6s")
 assert _SPL.size == 32
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-  buf = bytearray()
-  while len(buf) < n:
-    chunk = sock.recv(n - len(buf))
-    if not chunk:
-      raise OSError("audiod closed connection")
-    buf.extend(chunk)
-  return bytes(buf)
-
-
-class AudiodClient:
+class AudiodClient(VamosRpcClient):
   def __init__(self, path: str = AUDIOD_SOCKET) -> None:
-    self.path = path
-    self._sock: socket.socket | None = None
-
-  def close(self) -> None:
-    if self._sock is not None:
-      try:
-        self._sock.close()
-      except OSError:
-        pass
-      self._sock = None
-
-  def _rpc(self, op: int, payload: bytes = b"", flags: int = 0) -> bytes:
-    frame = _HDR.pack(len(payload), op, flags) + payload
-    for attempt in range(2):
-      try:
-        if self._sock is None:
-          sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-          sock.settimeout(1.0)
-          sock.connect(self.path)
-          self._sock = sock
-        self._sock.sendall(frame)
-        rlen, _, _ = _HDR.unpack(_recv_exact(self._sock, _HDR.size))
-        return _recv_exact(self._sock, rlen) if rlen > 0 else b""
-      except OSError:
-        self.close()
-        if attempt:
-          raise
-    raise OSError("audiod unreachable")
+    super().__init__(path, timeout=1.0)
 
   def play_wav(self, path: str, *, prio: int, shape: int, looping: bool, volume: float) -> int:
     payload = _PLAY_WAV_PREFIX.pack(prio, shape, 1 if looping else 0, float(volume)) + path.encode("utf-8")
     try:
-      reply = self._rpc(OP_PLAY_WAV, payload)
+      reply = self.rpc(OP_PLAY_WAV, payload)
       return struct.unpack_from("<I", reply, 0)[0] if len(reply) >= 4 else 0
     except OSError:
       return 0
@@ -104,7 +66,7 @@ class AudiodClient:
   def stop(self, stream_id: int = 0, *, max_prio: int = 0, finish_loop: bool = False) -> None:
     flags = (max_prio & 0xFF) | (STOP_AT_LOOP_END if finish_loop else 0)
     try:
-      self._rpc(OP_STOP, struct.pack("<I", stream_id), flags=flags)
+      self.rpc(OP_STOP, struct.pack("<I", stream_id), flags=flags)
     except OSError:
       pass
 
@@ -112,13 +74,13 @@ class AudiodClient:
     if stream_id == 0:
       return
     try:
-      self._rpc(OP_SET_VOL, struct.pack("<If", stream_id, float(volume)))
+      self.rpc(OP_SET_VOL, struct.pack("<If", stream_id, float(volume)))
     except OSError:
       pass
 
   def get_auto_volume(self) -> float:
     try:
-      reply = self._rpc(OP_GET_SPL)
+      reply = self.rpc(OP_GET_SPL)
       if len(reply) >= _SPL.size:
         vol = float(_SPL.unpack_from(reply, 0)[4])
         if MIN_VOLUME <= vol <= MAX_VOLUME:

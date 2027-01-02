@@ -6,11 +6,11 @@ into openpilot cereal messages (gpsLocationExternal, ubloxGnss, ubloxRaw).
 """
 import signal
 import socket
-import struct
 import sys
 import time
 
 from openpilot.cereal import messaging
+from openpilot.common.hardware.asius.vamos_ipc import HDR, connect_unix, read_frame
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.ubloxd.ubloxd import UbloxMsgParser
 from openpilot.system.ubloxd.ubx import Ubx
@@ -19,18 +19,6 @@ GNSSD_SOCKET = "/run/vamos/gnssd.sock"
 OP_SUB_GNSS = 0x0001
 OP_RAW_UBX = 0x0011
 STALE_TIMEOUT = 1.5  # Leave headroom before the two-second consumer expiry.
-
-_HDR = struct.Struct("<IHH")
-
-
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-  buf = bytearray()
-  while len(buf) < n:
-    chunk = sock.recv(n - len(buf))
-    if not chunk:
-      raise OSError("gnssd closed connection")
-    buf.extend(chunk)
-  return bytes(buf)
 
 
 class Publisher:
@@ -87,20 +75,16 @@ class Publisher:
 
 def stream_gnssd(sock: socket.socket, pm) -> None:
   sock.settimeout(0.5)
-  sock.sendall(_HDR.pack(0, OP_SUB_GNSS, 0))
+  sock.sendall(HDR.pack(0, OP_SUB_GNSS, 0))
   publisher = Publisher(pm)
   try:
     while True:
       try:
-        hdr = _recv_exact(sock, _HDR.size)
+        opcode, _, payload = read_frame(sock, max_len=65536)
       except TimeoutError:
         if time.monotonic() - publisher.last_sample > STALE_TIMEOUT:
           raise TimeoutError('gnssd navigation output stalled') from None
         continue
-      plen, opcode, _ = _HDR.unpack(hdr)
-      if plen > 65536:
-        raise OSError(f'oversized gnssd frame: {plen}')
-      payload = _recv_exact(sock, plen) if plen > 0 else b''
       if opcode == OP_RAW_UBX and payload:
         raw = messaging.new_message(None, valid=True)
         raw.ubloxRaw = payload
@@ -119,9 +103,7 @@ def main(socket_path: str = GNSSD_SOCKET) -> None:
     while True:
       sock: socket.socket | None = None
       try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(2.0)
-        sock.connect(socket_path)
+        sock = connect_unix(socket_path, timeout=2.0)
         cloudlog.info(f'm10d subscribed to {socket_path}')
         stream_gnssd(sock, pm)
       except (OSError, TimeoutError):

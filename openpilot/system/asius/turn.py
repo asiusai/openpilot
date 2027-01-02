@@ -1,11 +1,10 @@
 """Prepare live video through a registered device, never an app-issued proof."""
 import json
 import threading
-import time
 
 import requests
 
-from openpilot.system.asius.vamos import device_keys
+from openpilot.system.asius.vamos import device_keys, wall_time
 from openpilot.system.asius.service_hosts import api_origin
 
 TURN_PATH = '/v1/turn/credentials'
@@ -29,7 +28,7 @@ def _clear_cache() -> None:
 
 
 def _get_cached(origin: str) -> dict | None:
-  now_ms = int(time.time() * 1000)
+  now_ms = int(wall_time() * 1000)
   with _cache_lock:
     if (_cached is not None and _cached['origin'] == origin
         and now_ms < _cached['cachedUntil'] and now_ms < _cached['expiresAt'] - CACHE_EXPIRY_MARGIN_MS):
@@ -39,7 +38,7 @@ def _get_cached(origin: str) -> dict | None:
 
 def _store_cache(origin: str, servers: list, expires_at: int) -> None:
   global _cached
-  now_ms = int(time.time() * 1000)
+  now_ms = int(wall_time() * 1000)
   with _cache_lock:
     _cached = {
       'origin': origin,

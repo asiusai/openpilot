@@ -1,11 +1,11 @@
 import json
-import time
 import unittest
 from unittest.mock import MagicMock, patch
 
 import requests
 
 from openpilot.system.asius import turn
+from openpilot.system.asius.vamos import wall_time
 
 
 class _FakeResponse:
@@ -33,7 +33,7 @@ class TestTurn(unittest.TestCase):
   def test_retries_once_on_timeout_with_fresh_auth(self):
     keys = MagicMock()
     keys.authorization.side_effect = ['Asius sig1', 'Asius sig2']
-    reply = {'iceServers': [{'urls': ['turn:turn.example:3478']}], 'expiresAt': int(time.time() * 1000) + 3600_000}
+    reply = {'iceServers': [{'urls': ['turn:turn.example:3478']}], 'expiresAt': int(wall_time() * 1000) + 3600_000}
     post = MagicMock(side_effect=[requests.ReadTimeout('slow'), _FakeResponse(200, reply)])
 
     with patch.object(turn, 'api_origin', return_value='https://api.asius.ai'), \
@@ -63,7 +63,7 @@ class TestTurn(unittest.TestCase):
   def test_retries_on_transient_502_upstream_failed(self):
     keys = MagicMock()
     keys.authorization.side_effect = ['Asius sig1', 'Asius sig2']
-    reply = {'iceServers': [{'urls': ['turn:turn.example:3478']}], 'expiresAt': int(time.time() * 1000) + 3600_000}
+    reply = {'iceServers': [{'urls': ['turn:turn.example:3478']}], 'expiresAt': int(wall_time() * 1000) + 3600_000}
     post = MagicMock(side_effect=[_FakeResponse(502, {'error': {'code': 'upstream_failed'}}), _FakeResponse(200, reply)])
 
     with patch.object(turn, 'api_origin', return_value='https://api.asius.ai'), \
@@ -79,7 +79,7 @@ class TestTurn(unittest.TestCase):
   def test_reuses_cached_credentials_only_while_online(self):
     keys = MagicMock()
     keys.authorization.return_value = 'Asius sig1'
-    reply = {'iceServers': [{'urls': ['turn:turn.example:3478']}], 'expiresAt': int(time.time() * 1000) + 3600_000}
+    reply = {'iceServers': [{'urls': ['turn:turn.example:3478']}], 'expiresAt': int(wall_time() * 1000) + 3600_000}
     post = MagicMock(return_value=_FakeResponse(200, reply))
     head = MagicMock(side_effect=[_FakeResponse(200), requests.ConnectionError('offline')])
 

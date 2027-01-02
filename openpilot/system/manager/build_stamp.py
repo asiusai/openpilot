@@ -149,7 +149,7 @@ def write_build_stamp(
     Path(sys.executable),
     Path("/usr/local/venv/pyvenv.cfg"),
   ]
-  for tool in (cc, cxx, "arm-none-eabi-gcc", "cython"):
+  for tool in (cc, cxx, "cython"):
     if tool:
       resolved = shutil.which(tool)
       if resolved:
@@ -161,9 +161,8 @@ def write_build_stamp(
     if "SConscript" in files:
       static_paths.append(Path(cur) / "SConscript")
 
-  # Track git HEAD/ref for root and panda (panda embeds git short SHA into firmware version).
+  # Track git HEAD/ref for root.
   static_paths.extend(_git_head_files(root))
-  static_paths.extend(_git_head_files(root / "panda"))
 
   for p in static_paths:
     s = os.path.abspath(os.fspath(p))
@@ -225,27 +224,21 @@ def write_build_stamp(
   return out_path
 
 
-class NoOpSpinner:
-  """No-op build progress spinner for screenless Asius hardware."""
-  def update_progress(self, cur: float, total: float) -> None:
-    pass
-
-  def update(self, spinner_text: str) -> None:
-    pass
-
-  def close(self) -> None:
-    pass
-
-
 def prepare_build(hardware, basedir: str | Path) -> None:
   import atexit
-  import subprocess
+  from openpilot.common.hardware.asius.hardware import POWERD_PROFILE_BUILD
   try:
     os.unlink(os.path.join(basedir, STAMP_FILENAME))
   except FileNotFoundError:
     pass
   # Uncap all 8 cores to hardware max clocks during offroad builds via powerd.
-  if subprocess.run(["/usr/bin/vamos-hardware", "power-save", "full"], check=False).returncode != 0:
+  set_profile = getattr(hardware, "set_power_profile", None)
+  try:
+    if set_profile is not None:
+      set_profile(POWERD_PROFILE_BUILD)
+    else:
+      hardware.set_power_save(False)
+  except OSError:
     hardware.set_power_save(False)
   atexit.register(hardware.set_power_save, False)
 

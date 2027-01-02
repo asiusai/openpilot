@@ -126,16 +126,6 @@ raise SystemExit(1)
     res = subprocess.run(["sudo", "-u", "vamosd", py, "-c", sock_code], stderr=subprocess.DEVNULL, check=False)
     if res.returncode == 0:
       return 0
-    code = """
-import sys
-sys.path.insert(0, '/usr/lib/vamos/..')
-from vamos.vamosd.pairing_mode import enable_pairing_mode
-enable_pairing_mode()
-print('opened BLE pairing mode (120 s)')
-""".strip()
-    res = subprocess.run(["sudo", "-u", "vamosd", py, "-c", code], stderr=subprocess.DEVNULL, check=False)
-    if res.returncode == 0:
-      return 0
     fallback = """
 import json, os, secrets, time
 from pathlib import Path

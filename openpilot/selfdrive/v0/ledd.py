@@ -9,12 +9,12 @@ import time
 from dataclasses import dataclass
 
 from openpilot.cereal import log, opendbc_import_path
+from openpilot.common.hardware.asius.vamos_ipc import VamosRpcClient
 from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL as AGENT_PROTOCOL
 
 LIGHTD_SOCKET = "/run/vamos/lightd.sock"
 LIGHTD_OP_SET_RGB = 0x0001
 LIGHTD_FLAG_RELEASE_ON_CLOSE = 0x0001
-_LIGHTD_HDR = struct.Struct("<IHH")
 _LIGHTD_RGB = struct.Struct("<24f")
 
 STARTUP_GRACE = 30.
@@ -364,62 +364,25 @@ class LightdClient:
   """Direct client to VamOS lightd (/run/vamos/lightd.sock) for RGB LED output."""
 
   def __init__(self, path: str = LIGHTD_SOCKET) -> None:
-    self.path = path
-    self.sock: socket.socket | None = None
+    self._rpc = VamosRpcClient(path, timeout=0.5)
     self.next_connect = 0.
     self.last: list[list[float]] | None = None
     self.last_sent = 0.
 
-  def connect(self, now: float) -> bool:
-    if self.sock is not None:
-      return True
-    if now < self.next_connect:
-      return False
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-      sock.settimeout(0.5)
-      sock.connect(self.path)
-      self.sock, self.last = sock, None
-      return True
-    except OSError:
-      sock.close()
-      self.next_connect = now + AGENT_RECONNECT_SECONDS
-      return False
-
   def close(self) -> None:
-    if self.sock is not None:
-      try:
-        self.sock.close()
-      except OSError:
-        pass
-      self.sock = None
+    self._rpc.close()
 
   def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
     now = time.monotonic()
     refresh_s = 10.0 if colors == [[0, 0, 0]] * 8 else 1.0
-    if not self.connect(now) or (not force and colors == self.last and now - self.last_sent < refresh_s):
+    if now < self.next_connect or (not force and colors == self.last and now - self.last_sent < refresh_s):
       return
-    assert self.sock is not None
-    if colors is None:
-      payload = b""
-    else:
-      flat = [float(ch) for rgb in colors for ch in rgb]
-      payload = _LIGHTD_RGB.pack(*flat)
-    frame = _LIGHTD_HDR.pack(len(payload), LIGHTD_OP_SET_RGB, LIGHTD_FLAG_RELEASE_ON_CLOSE) + payload
+    payload = b"" if colors is None else _LIGHTD_RGB.pack(*(float(ch) for rgb in colors for ch in rgb))
     try:
-      self.sock.sendall(frame)
-      hdr = self.sock.recv(_LIGHTD_HDR.size)
-      if len(hdr) < _LIGHTD_HDR.size:
-        raise OSError("short lightd header")
-      rlen = _LIGHTD_HDR.unpack(hdr)[0]
-      while rlen > 0:
-        chunk = self.sock.recv(rlen)
-        if not chunk:
-          raise OSError("short lightd reply")
-        rlen -= len(chunk)
+      self._rpc.rpc(LIGHTD_OP_SET_RGB, payload, flags=LIGHTD_FLAG_RELEASE_ON_CLOSE)
       self.last, self.last_sent = colors, now
     except OSError:
-      self.close()
+      self.last = None
       self.next_connect = now + AGENT_RECONNECT_SECONDS
 
 
@@ -431,8 +394,6 @@ class AgentLeds:
     self.sock: socket.socket | None = None
     self.buffer = b""
     self.next_connect = 0.
-    self.last: list[list[float]] | None = None
-    self.last_sent = 0.
 
   def connect(self, now: float) -> bool:
     if self.sock is not None:
@@ -443,7 +404,7 @@ class AgentLeds:
     try:
       sock.connect(self.path)
       sock.setblocking(False)
-      self.sock, self.buffer, self.last = sock, b"", None
+      self.sock, self.buffer = sock, b""
       self._send({"type": "hello", "protocol": AGENT_PROTOCOL, "name": "openpilot", "methods": []})
       self._send({"type": "subscribe", "events": ["button"]})
       return True
@@ -498,14 +459,6 @@ class AgentLeds:
     except OSError:
       self.close()
     return pressed
-
-  def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
-    now = time.monotonic()
-    refresh_s = 10.0 if colors == [[0, 0, 0]] * 8 else 1.0
-    if not self.connect(now) or (not force and colors == self.last and now - self.last_sent < refresh_s):
-      return
-    self._send({"type": "leds", "colors": colors})
-    self.last, self.last_sent = colors, now
 
 
 _car_params: dict = {"raw": None, "value": DEFAULT_MAX_LAT_ACCEL}

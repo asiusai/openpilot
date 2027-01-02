@@ -109,21 +109,8 @@ class _AsiusDispatcher(Dispatcher):
 
 dispatcher = _AsiusDispatcher()
 _onboarding = Onboarding()
-LIVE_STATE_FIELDS = {
-  "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC", "gpuTempC", "memoryTempC",
-                  "freeSpacePercent",
-                  "memoryUsagePercent", "somPowerDrawW", "powerDrawW", "usbState", "uptime"),
-  "carState": ("vEgo", "vEgoCluster", "vCruiseCluster", "gearShifter", "canValid"),
-  "peripheralState": ("pandaType", "voltage", "current"),
-  "extrinsicsCalibration": ("calStatus", "calPerc", "rpyCalib", "height"),
-  "gpsLocation": ("connected", "hasFix", "latitude", "longitude", "horizontalAccuracy", "source", "unixTimestampMillis",
-                  "speed", "bearingDeg", "bearingAccuracyDeg", "sampleMonoTime"),
-  "gpsLocationExternal": ("connected", "hasFix", "latitude", "longitude", "horizontalAccuracy", "source", "unixTimestampMillis",
-                          "speed", "bearingDeg", "bearingAccuracyDeg", "sampleMonoTime"),
-  "navInstruction": ("maneuverPrimaryText", "maneuverSecondaryText", "maneuverType", "maneuverModifier",
-                     "maneuverDistance", "distanceRemaining", "timeRemaining"),
-  "selfdriveState": ("enabled", "active", "engageable", "alertText1", "alertText2", "alertStatus", "alertSize", "alertType"),
-}
+
+
 def _string(value: Any) -> bool:
   return isinstance(value, str)
 
@@ -274,8 +261,6 @@ def installSoftwareUpdate() -> None:
 @dispatcher.add_method(phoneOnline=boolean)
 def prepareLive(phoneOnline: bool = True) -> dict:
   from openpilot.system.asius.turn import prepare_live
-  from openpilot.system.asius.webrtcd import touch_webrtcd_demand
-  touch_webrtcd_demand()
   return prepare_live(phoneOnline)
 
 
@@ -353,15 +338,16 @@ _MISSING = object()
 _LIVE_STATE_EXTRACT_FIELDS = {
   "deviceState": ("started", "deviceType", "thermalStatus", "fanSpeedRpm", "networkType", "networkStrength", "cpuTempC",
                   "gpuTempC", "memoryTempC", "freeSpacePercent", "memoryUsagePercent", "somPowerDrawW", "powerDrawW"),
-  "carState": LIVE_STATE_FIELDS["carState"],
-  "peripheralState": LIVE_STATE_FIELDS["peripheralState"],
-  "extrinsicsCalibration": LIVE_STATE_FIELDS["extrinsicsCalibration"],
+  "carState": ("vEgo", "vEgoCluster", "vCruiseCluster", "gearShifter", "canValid"),
+  "peripheralState": ("pandaType", "voltage", "current"),
+  "extrinsicsCalibration": ("calStatus", "calPerc", "rpyCalib", "height"),
   "gpsLocation": ("hasFix", "latitude", "longitude", "horizontalAccuracy", "source", "unixTimestampMillis",
                   "speed", "bearingDeg", "bearingAccuracyDeg"),
   "gpsLocationExternal": ("hasFix", "latitude", "longitude", "horizontalAccuracy", "source", "unixTimestampMillis",
                           "speed", "bearingDeg", "bearingAccuracyDeg"),
-  "navInstruction": LIVE_STATE_FIELDS["navInstruction"],
-  "selfdriveState": LIVE_STATE_FIELDS["selfdriveState"],
+  "navInstruction": ("maneuverPrimaryText", "maneuverSecondaryText", "maneuverType", "maneuverModifier",
+                     "maneuverDistance", "distanceRemaining", "timeRemaining"),
+  "selfdriveState": ("enabled", "active", "engageable", "alertText1", "alertText2", "alertStatus", "alertSize", "alertType"),
 }
 
 
