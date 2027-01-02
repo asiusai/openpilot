@@ -8,42 +8,28 @@ import numpy as np
 from openpilot.cereal import messaging
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.v0.alsa_pcm import AlsaPcm
+from openpilot.system.micd import REFERENCE_SPL, calculate_spl
 
-RATE = 10
 SAMPLE_RATE = 48000
 FFT_SAMPLES = 4800
 SAMPLE_BUFFER = 2400  # 50 ms periods (20 Hz rawAudioData, 10 Hz soundPressure)
-REFERENCE_SPL = 2e-5
 _HANNING = np.hanning(FFT_SAMPLES).astype(np.float32)
 
 
 @cache
 def get_a_weighting_filter() -> np.ndarray:
   freqs = np.fft.rfftfreq(FFT_SAMPLES, d=1 / SAMPLE_RATE)
-  squared = freqs * freqs
-  weighting = (12194 ** 2 * squared ** 2 /
-               ((squared + 20.6 ** 2) * (squared + 12194 ** 2) *
-                np.sqrt((squared + 107.7 ** 2) * (squared + 737.9 ** 2))))
-  weighting[freqs > 8000] = 0
-  return weighting / np.max(weighting)
-
-
-def calculate_spl(measurements: np.ndarray) -> tuple[float, float]:
-  pressure = float(np.sqrt(np.mean(measurements ** 2)))
-  level = 20 * np.log10(pressure / REFERENCE_SPL) if pressure > 0 else 0
-  return pressure, float(level)
+  sq = freqs * freqs
+  w = 12194 ** 2 * sq ** 2 / ((sq + 20.6 ** 2) * (sq + 12194 ** 2) * np.sqrt((sq + 107.7 ** 2) * (sq + 737.9 ** 2)))
+  w[freqs > 8000] = 0
+  return w / np.max(w)
 
 
 def weighted_spl(measurements: np.ndarray) -> tuple[float, float]:
-  spectrum = np.fft.rfft(measurements * _HANNING) * get_a_weighting_filter()
-  power = np.abs(spectrum) ** 2
-  if FFT_SAMPLES % 2:
-    energy = power[0] + 2 * np.sum(power[1:])
-  else:
-    energy = power[0] + power[-1] + 2 * np.sum(power[1:-1])
+  power = np.abs(np.fft.rfft(measurements * _HANNING) * get_a_weighting_filter()) ** 2
+  energy = power[0] + (0 if FFT_SAMPLES % 2 else power[-1]) + 2 * np.sum(power[1:(-1 if FFT_SAMPLES % 2 == 0 else None)])
   pressure = float(np.sqrt(energy / (FFT_SAMPLES * FFT_SAMPLES)))
-  level = 20 * np.log10(pressure / REFERENCE_SPL) if pressure > 0 else 0
-  return pressure, float(level)
+  return pressure, float(20 * np.log10(pressure / REFERENCE_SPL) if pressure > 0 else 0)
 
 
 def run(device: str = "default") -> None:
@@ -55,7 +41,6 @@ def run(device: str = "default") -> None:
 
   signal.signal(signal.SIGINT, stop_handler)
   signal.signal(signal.SIGTERM, stop_handler)
-
   pm = messaging.PubMaster(["soundPressure", "rawAudioData"])
   window = np.zeros(FFT_SAMPLES, dtype=np.float32)
 
@@ -66,8 +51,7 @@ def run(device: str = "default") -> None:
       cloudlog.info(f"micd ALSA capture started ({device}, {SAMPLE_RATE} Hz)")
       frame_idx = 0
       while not done:
-        stereo = pcm.read_stereo_i16(SAMPLE_BUFFER)
-        mono_i16 = np.ascontiguousarray(stereo[:, 0])
+        mono_i16 = np.ascontiguousarray(pcm.read_stereo_i16(SAMPLE_BUFFER)[:, 0])
         raw_msg = messaging.new_message("rawAudioData", valid=True)
         raw_msg.rawAudioData.data = mono_i16.tobytes()
         raw_msg.rawAudioData.sampleRate = SAMPLE_RATE

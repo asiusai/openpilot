@@ -20,14 +20,3 @@ libs.insert(0, logger_lib)
 env.Program('loggerd', ['loggerd.cc'], LIBS=libs, FRAMEWORKS=frameworks)
 env.Program('encoderd', ['encoderd.cc'], LIBS=libs, FRAMEWORKS=frameworks)
 env.Program('bootlog.cc', LIBS=libs, FRAMEWORKS=frameworks)
-
-if arch != "Darwin":
-  env.Program('storage_uploader/storage_uploader', [
-    'storage_uploader/main.cc',
-    'storage_uploader/crypto.cc',
-    'storage_uploader/http_client.cc',
-    'storage_uploader/vamos_keys.cc',
-    'storage_uploader/queue.cc',
-    'storage_uploader/mp4_cenc.cc',
-    'storage_uploader/storage_api.cc',
-  ], LIBS=[common, messaging, 'zstd', 'dl', 'pthread', 'm'])

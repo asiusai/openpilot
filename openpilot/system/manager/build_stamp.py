@@ -145,12 +145,11 @@ def write_build_stamp(
     root / "openpilot" / "system" / "manager" / "build_stamp.py",
     root / "openpilot" / "system" / "manager" / "build_check",
     Path("/ASIUS"),
-    Path("/AGNOS"),
     Path("/VERSION"),
     Path(sys.executable),
     Path("/usr/local/venv/pyvenv.cfg"),
   ]
-  for tool in (cc, cxx, "cython"):
+  for tool in (cc, cxx, "cython", "vamos-build-safety"):
     if tool:
       resolved = shutil.which(tool)
       if resolved:
@@ -233,12 +232,8 @@ def prepare_build(hardware, basedir: str | Path) -> None:
   except FileNotFoundError:
     pass
   # Uncap all 8 cores to hardware max clocks during offroad builds via vamosd.sock.
-  set_profile = getattr(hardware, "set_power_profile", None)
   try:
-    if set_profile is not None:
-      set_profile(POWERD_PROFILE_BUILD)
-    else:
-      hardware.set_power_save(False)
+    hardware.set_power_profile(POWERD_PROFILE_BUILD)
   except OSError:
     hardware.set_power_save(False)
   atexit.register(hardware.set_power_save, False)

@@ -27,23 +27,25 @@ class IrSysfsClient {
 public:
   ~IrSysfsClient() {
     {
-      std::lock_guard<std::mutex> lk(mu_);
+      std::lock_guard lk(mu_);
       stop_ = true;
       target_pct_ = 0;
     }
     cv_.notify_all();
     if (keepalive_.joinable()) keepalive_.join();
     write_ir(0);
-    close_fds();
+    for (int &fd : fds_) {
+      if (fd >= 0) close(fd);
+      fd = -1;
+    }
   }
 
   void set_ir_percent(int percent) {
-    // 0..100% maps linearly to 0..81% of 185 mA full scale (max 150 mA/board).
-    // Kernel leds-aw21024 also enforces the 81% ceiling and 1 s eye-safety watchdog.
+    // 0..100% -> 0..81% of 185 mA full scale (max 150 mA/board); kernel enforces 81% cap & 1 s watchdog.
     const uint8_t pct = static_cast<uint8_t>(std::clamp(percent, 0, 100) * 150 / 185);
     bool changed = false;
     {
-      std::lock_guard<std::mutex> lk(mu_);
+      std::lock_guard lk(mu_);
       if (pct != target_pct_ || !initialized_) {
         target_pct_ = pct;
         initialized_ = true;
@@ -54,40 +56,27 @@ public:
       }
     }
     if (changed) {
-      std::lock_guard<std::mutex> fk(fd_mu_);
+      std::lock_guard fk(fd_mu_);
       write_ir(pct);
       cv_.notify_all();
     }
   }
 
 private:
-  void close_fds() {
-    for (int &fd : fds_) {
-      if (fd >= 0) {
-        close(fd);
-        fd = -1;
-      }
-    }
-  }
-
   void write_ir(uint8_t pct) {
     char buf[8];
     int len = snprintf(buf, sizeof(buf), "%u\n", static_cast<unsigned>(pct));
     for (int i = 0; i < 2; ++i) {
-      if (fds_[i] < 0) {
-        fds_[i] = open(IR_LED_PATHS[i], O_WRONLY | O_CLOEXEC);
-      }
-      if (fds_[i] >= 0) {
-        if (pwrite(fds_[i], buf, len, 0) != len) {
-          close(fds_[i]);
-          fds_[i] = -1;
-        }
+      if (fds_[i] < 0) fds_[i] = open(IR_LED_PATHS[i], O_WRONLY | O_CLOEXEC);
+      if (fds_[i] >= 0 && pwrite(fds_[i], buf, len, 0) != len) {
+        close(fds_[i]);
+        fds_[i] = -1;
       }
     }
   }
 
   void keepalive_loop() {
-    std::unique_lock<std::mutex> lk(mu_);
+    std::unique_lock lk(mu_);
     while (!stop_) {
       if (target_pct_ == 0) {
         cv_.wait(lk, [this]() { return stop_ || target_pct_ > 0; });
@@ -97,22 +86,17 @@ private:
       if (stop_ || target_pct_ == 0) continue;
       const uint8_t pct = target_pct_;
       lk.unlock();
-      {
-        std::lock_guard<std::mutex> fk(fd_mu_);
-        write_ir(pct);
-      }
+      { std::lock_guard fk(fd_mu_); write_ir(pct); }
       lk.lock();
     }
   }
 
-  std::mutex mu_;
-  std::mutex fd_mu_;
+  std::mutex mu_, fd_mu_;
   std::condition_variable cv_;
   std::thread keepalive_;
   int fds_[2] = {-1, -1};
   uint8_t target_pct_ = 0;
-  bool initialized_ = false;
-  bool stop_ = false;
+  bool initialized_ = false, stop_ = false;
 };
 
 }  // namespace asius_hw
@@ -120,11 +104,7 @@ private:
 class HardwareAsius : public HardwareNone {
 public:
   static std::string get_name() { return "v0"; }
-
-  static cereal::InitData::DeviceType get_device_type() {
-    return cereal::InitData::DeviceType::V0;
-  }
-
+  static cereal::InitData::DeviceType get_device_type() { return cereal::InitData::DeviceType::V0; }
   static void set_ir_power(int percent) {
     static asius_hw::IrSysfsClient client;
     client.set_ir_percent(percent);
@@ -135,16 +115,11 @@ public:
       {"/BUILD", util::read_file("/BUILD")},
       {"lsblk", util::check_output("lsblk -o NAME,SIZE,STATE,VENDOR,MODEL,REV,SERIAL")},
     };
-
     const std::string cmdline = util::read_file("/proc/cmdline");
-    constexpr char slot_key[] = "vamos.slot=";
-    const size_t slot_start = cmdline.find(slot_key);
-    if (slot_start != std::string::npos) {
-      const size_t value_start = slot_start + sizeof(slot_key) - 1;
-      const size_t value_end = cmdline.find(' ', value_start);
-      logs["boot slot"] = cmdline.substr(value_start, value_end - value_start);
+    if (size_t s = cmdline.find("vamos.slot="); s != std::string::npos) {
+      s += 11;
+      logs["boot slot"] = cmdline.substr(s, cmdline.find(' ', s) - s);
     }
-
     return logs;
   }
 };

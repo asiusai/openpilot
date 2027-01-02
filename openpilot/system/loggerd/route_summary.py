@@ -21,23 +21,7 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.utils import atomic_write
-
-ROUTE_FILES = {"qlog", "qlog.zst", "qcamera.mp4", "rlog", "rlog.zst", "fcamera.mp4", "ecamera.mp4", "dcamera.mp4"}
-ROUTE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+--[0-9]+$")
-
-
-def clear_stale_locks(root: str | Path) -> bool:
-  # Snapshot first. A logger starting after the process check creates a new route
-  # outside this list. Never remove locks while an existing logger is running.
-  locks = [path for path in Path(root).glob("*/*.lock")
-           if ROUTE_SEGMENT_RE.fullmatch(path.parent.name) and not path.parent.is_symlink()]
-  if not locks:
-    return True
-  if subprocess.run(["pgrep", "-x", "loggerd"], stdout=subprocess.DEVNULL, check=False).returncode != 1:
-    return False
-  for path in locks:
-    path.unlink(missing_ok=True)
-  return True
+from openpilot.system.loggerd.storage_upload_queue import ROUTE_FILES, ROUTE_SEGMENT_RE, clear_stale_locks
 
 ROUTE = re.compile(r"^([0-9a-f]{8}--[0-9a-f]{10})--(\d+)$")
 # Increase this when segment_summary changes its result. All logs are then parsed again.

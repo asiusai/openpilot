@@ -3,11 +3,8 @@ import ctypes
 import errno
 import numpy as np
 
-SND_PCM_STREAM_PLAYBACK = 0
-SND_PCM_STREAM_CAPTURE = 1
-SND_PCM_FORMAT_S16_LE = 2
-SND_PCM_ACCESS_RW_INTERLEAVED = 3
-
+SND_PCM_STREAM_PLAYBACK, SND_PCM_STREAM_CAPTURE = 0, 1
+SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED = 2, 3
 _LIBASOUND = None
 
 
@@ -15,28 +12,22 @@ def _alsa():
   global _LIBASOUND
   if _LIBASOUND is None:
     lib = ctypes.CDLL("libasound.so.2")
-    lib.snd_pcm_open.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
-    lib.snd_pcm_open.restype = ctypes.c_int
-    lib.snd_pcm_close.argtypes = [ctypes.c_void_p]
-    lib.snd_pcm_close.restype = ctypes.c_int
-    lib.snd_pcm_set_params.argtypes = [
-      ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_uint,
-    ]
-    lib.snd_pcm_set_params.restype = ctypes.c_int
-    lib.snd_pcm_prepare.argtypes = [ctypes.c_void_p]
-    lib.snd_pcm_prepare.restype = ctypes.c_int
-    lib.snd_pcm_writei.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
-    lib.snd_pcm_writei.restype = ctypes.c_long
-    lib.snd_pcm_readi.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
-    lib.snd_pcm_readi.restype = ctypes.c_long
-    lib.snd_pcm_drain.argtypes = [ctypes.c_void_p]
-    lib.snd_pcm_drain.restype = ctypes.c_int
-    lib.snd_pcm_drop.argtypes = [ctypes.c_void_p]
-    lib.snd_pcm_drop.restype = ctypes.c_int
-    lib.snd_pcm_recover.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-    lib.snd_pcm_recover.restype = ctypes.c_int
-    lib.snd_strerror.argtypes = [ctypes.c_int]
-    lib.snd_strerror.restype = ctypes.c_char_p
+    vp, ci, cu, cl = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_long
+    sigs = {
+      "snd_pcm_open": ([ctypes.POINTER(vp), ctypes.c_char_p, ci, ci], ci),
+      "snd_pcm_close": ([vp], ci),
+      "snd_pcm_set_params": ([vp, ci, ci, cu, cu, ci, cu], ci),
+      "snd_pcm_prepare": ([vp], ci),
+      "snd_pcm_writei": ([vp, vp, ctypes.c_ulong], cl),
+      "snd_pcm_readi": ([vp, vp, ctypes.c_ulong], cl),
+      "snd_pcm_drain": ([vp], ci),
+      "snd_pcm_drop": ([vp], ci),
+      "snd_pcm_recover": ([vp, ci, ci], ci),
+      "snd_strerror": ([ci], ctypes.c_char_p),
+    }
+    for name, (argtypes, restype) in sigs.items():
+      fn = getattr(lib, name)
+      fn.argtypes, fn.restype = argtypes, restype
     _LIBASOUND = lib
   return _LIBASOUND
 
@@ -46,16 +37,12 @@ class AlsaPcm:
                rate: int = 48000, channels: int = 2, latency_us: int = 80000):
     self._lib = _alsa()
     self._pcm = ctypes.c_void_p()
-    self.channels = channels
-    self.rate = rate
-    self.capture = capture
+    self.channels, self.rate, self.capture = channels, rate, capture
     stream = SND_PCM_STREAM_CAPTURE if capture else SND_PCM_STREAM_PLAYBACK
-    err = self._lib.snd_pcm_open(ctypes.byref(self._pcm), device.encode(), stream, 0)
-    if err < 0:
+    if (err := self._lib.snd_pcm_open(ctypes.byref(self._pcm), device.encode(), stream, 0)) < 0:
       raise OSError(-err, f"snd_pcm_open({device}): {self._err(err)}")
     err = self._lib.snd_pcm_set_params(
-      self._pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
-      channels, rate, 1, latency_us,
+      self._pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, channels, rate, 1, latency_us,
     )
     if err < 0:
       self.close()
@@ -65,43 +52,30 @@ class AlsaPcm:
     msg = self._lib.snd_strerror(code)
     return msg.decode("utf-8", errors="replace") if msg else f"error {code}"
 
+  def _io(self, fn_name: str, buf: np.ndarray, total: int) -> int:
+    fn = getattr(self._lib, fn_name)
+    done, base, step = 0, buf.ctypes.data, self.channels * 2
+    while done < total:
+      rc = fn(self._pcm, ctypes.c_void_p(base + done * step), total - done)
+      if rc < 0:
+        if -rc == errno.EINTR:
+          continue
+        if (rec := self._lib.snd_pcm_recover(self._pcm, int(rc), 1)) < 0:
+          raise OSError(-rec, f"{fn_name}: {self._err(rec)}")
+        continue
+      done += int(rc)
+    return done
+
   def write_stereo_i16(self, buf: np.ndarray) -> int:
     if not self._pcm:
       return 0
     arr = np.ascontiguousarray(buf, dtype=np.int16)
-    total = arr.size // self.channels
-    written = 0
-    base = arr.ctypes.data
-    frame_bytes = self.channels * 2
-    while written < total:
-      rc = self._lib.snd_pcm_writei(self._pcm, ctypes.c_void_p(base + written * frame_bytes), total - written)
-      if rc < 0:
-        if -rc == errno.EINTR:
-          continue
-        rec = self._lib.snd_pcm_recover(self._pcm, int(rc), 1)
-        if rec < 0:
-          raise OSError(-rec, f"snd_pcm_writei: {self._err(rec)}")
-        continue
-      written += int(rc)
-    return written
+    return self._io("snd_pcm_writei", arr, arr.size // self.channels)
 
   def read_stereo_i16(self, frames: int) -> np.ndarray:
-    if not self._pcm:
-      return np.zeros((frames, self.channels), dtype=np.int16)
-    out = np.empty((frames, self.channels), dtype=np.int16)
-    got = 0
-    base = out.ctypes.data
-    frame_bytes = self.channels * 2
-    while got < frames:
-      rc = self._lib.snd_pcm_readi(self._pcm, ctypes.c_void_p(base + got * frame_bytes), frames - got)
-      if rc < 0:
-        if -rc == errno.EINTR:
-          continue
-        rec = self._lib.snd_pcm_recover(self._pcm, int(rc), 1)
-        if rec < 0:
-          raise OSError(-rec, f"snd_pcm_readi: {self._err(rec)}")
-        continue
-      got += int(rc)
+    out = np.zeros((frames, self.channels), dtype=np.int16)
+    if self._pcm:
+      self._io("snd_pcm_readi", out, frames)
     return out
 
   def drain(self) -> None:

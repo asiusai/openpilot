@@ -11,9 +11,6 @@ from openpilot.system.asius.registration import UNREGISTERED_DONGLE_ID
 from openpilot.system.asius.vamos import webrtcd_demand_active
 from openpilot.system.manager.process import ManagerProcess, NativeProcess, PythonProcess
 
-# A Dragon runs the stock loops of modeld on the NPU and dmonitoringmodeld on the GPU
-NPU_OR_MODELD = "npu" if ASIUS_HARDWARE else "modeld"
-
 _ublox_set: str | None = None
 
 
@@ -85,7 +82,7 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
   by_name["uploader"].enabled = False
   _insert_after(out, "manage_athenad", PythonProcess("appd", "openpilot.system.asius.appd", registered, enabled=ASIUS_HARDWARE))
   _insert_after(out, "uploader", PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run))
-  _insert_after(out, "route_summaryd", NativeProcess("storage_uploader", "openpilot/system/loggerd/storage_uploader", ["./storage_uploader"], storage_upload))
+  _insert_after(out, "route_summaryd", PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload))
 
   python("webrtcd", "openpilot.system.asius.webrtcd", or_(or_(livestream, notcar), webrtcd_demand) if ASIUS_HARDWARE else always_run)
   python("soundd", "openpilot.selfdrive.v0.soundd" if ASIUS_HARDWARE else None, sound)
@@ -110,7 +107,7 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
     python("webcamerad", should_run=driverview)
     python("dmonitoringd", should_run=driverview)
     python("dmonitoringmodeld", "openpilot.selfdrive.v0.dmonitoringmodeld", driverview)
-    python("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld")
+    python("modeld", "openpilot.selfdrive.npu.modeld")
     python("micd", "openpilot.selfdrive.v0.micd")
     python("sensord", "openpilot.selfdrive.v0.sensord")
     python("mapsd", "openpilot.selfdrive.v0.mapsd")
