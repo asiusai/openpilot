@@ -1,11 +1,11 @@
 import json
 import re
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.system.asius.vamos import vamos_request
 
 VAMOS_UPDATE = Path("/usr/bin/vamos-update")
 
@@ -14,17 +14,15 @@ def vamos_update_supported() -> bool:
   return VAMOS_UPDATE.is_file()
 
 
-def run_vamos_update(cmd: list[str]) -> str:
+def run_vamos_update(manifest_path: Path) -> str:
   params = Params()
-  output: list[str] = []
   progress = 0
   last_written_progress = -1
-  process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8")
-  assert process.stdout is not None
 
-  for line in process.stdout:
-    output.append(line)
-    cloudlog.info(line.rstrip())
+  def handle_progress(event: dict) -> None:
+    nonlocal progress, last_written_progress
+    line = str(event.get("line", ""))
+    cloudlog.info(line)
     match = re.search(r"vamos-update: (system|esp): (\d+)%", line)
     if match is not None:
       image, image_progress = match.group(1), int(match.group(2))
@@ -40,17 +38,19 @@ def run_vamos_update(cmd: list[str]) -> str:
       params.put("UpdaterProgress", progress, block=True)
       last_written_progress = progress
 
-  returncode = process.wait()
-  result = "".join(output)
-  if returncode != 0:
-    raise subprocess.CalledProcessError(returncode, cmd, output=result)
+  result = vamos_request(
+    "osUpdate",
+    {"action": "install", "manifest": str(manifest_path)},
+    timeout=600.0,
+    on_progress=handle_progress,
+  )
   params.put("UpdaterProgress", 98, block=True)
-  return result
+  return str(result.get("output", ""))
 
 
-def prepare_vamos_update(overlay_merged: str, current_version: str,
+def prepare_vamos_update(staged_dir: str, current_version: str,
                          set_consistent_flag: Callable[[bool], None]) -> bool:
-  manifest_path = Path(overlay_merged) / "openpilot/system/hardware/v0/vamos.json"
+  manifest_path = Path(staged_dir) / "openpilot/system/hardware/v0/vamos.json"
   with manifest_path.open() as manifest_file:
     updated_version = str(json.load(manifest_file)["version"])
 
@@ -58,9 +58,9 @@ def prepare_vamos_update(overlay_merged: str, current_version: str,
   if current_version == updated_version:
     return False
 
-  # Keep the openpilot overlay unbootable until both inactive-slot images have
+  # Keep the openpilot update unbootable until both inactive-slot images have
   # been written and verified. Trial activation happens only after finalization.
   set_consistent_flag(False)
   cloudlog.info(f"Beginning background installation for vamOS {updated_version}")
-  run_vamos_update(["sudo", "/usr/bin/vamos-update", "install", str(manifest_path), "--defer-activation"])
+  run_vamos_update(manifest_path)
   return True

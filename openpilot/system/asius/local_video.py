@@ -1,26 +1,15 @@
 """Live video over the device hotspot, for when the device has no internet. VamOS owns the access point."""
-import json
-from pathlib import Path
-import subprocess
-
+from openpilot.system.asius.vamos import AgentError, vamos_request
 from openpilot.system.athena.rpc import Dispatcher, regex
 
-HELPER = Path('/usr/bin/vamos-local-video')
 LEASE = regex(r'[0-9a-f]{48}')
 
 
 def wifi(owner: str, action: str, lease: str = '') -> dict:
-  if not HELPER.is_file():
-    raise ValueError('Update VamOS to use the device hotspot')
-  response = subprocess.run(['sudo', '-n', str(HELPER)], input=json.dumps({'owner': owner, 'action': action, 'lease': lease}),
-                            capture_output=True, text=True, timeout=45)
   try:
-    result = json.loads(response.stdout)
-  except ValueError:
-    raise RuntimeError('The device hotspot did not respond') from None
-  if response.returncode or result.get('error'):
-    raise RuntimeError(result.get('error', 'The device hotspot failed'))
-  return result
+    return vamos_request('localVideo', {'owner': owner, 'action': action, 'lease': lease}, timeout=45.0)
+  except AgentError as e:
+    raise RuntimeError(str(e)) from None
 
 
 def methods(owner: str) -> Dispatcher:

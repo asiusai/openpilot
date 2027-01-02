@@ -4,6 +4,7 @@ import subprocess
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
+from openpilot.system.asius.vamos import vamos_request
 
 
 def request_install(staging_root: str = "/data/safe_staging") -> None:
@@ -17,7 +18,7 @@ def request_install(staging_root: str = "/data/safe_staging") -> None:
       ["find", str(Path(BASEDIR) / ".git"), "-newer", str(canary), "-print", "-quit"], encoding="utf8").strip():
     raise RuntimeError("Device checkout changed after staging. Download the update again.")
   if (finalized / ".vamos_update_pending").exists():
-    subprocess.check_output(["sudo", "/usr/bin/vamos-update", "activate"], stderr=subprocess.STDOUT, encoding="utf8")
+    vamos_request("osUpdate", {"action": "activate"}, timeout=60.0)
   (finalized / ".install_requested").touch()
   os.sync()
   Params().put_bool("DoReboot", True, block=True)

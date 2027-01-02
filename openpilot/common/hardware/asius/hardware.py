@@ -1,7 +1,6 @@
 import os
 import socket
 import struct
-import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -217,10 +216,14 @@ class HardwareAsius(HardwareBase):
     return "v0"
 
   def reboot(self, reason=None):
-    subprocess.check_output(["sudo", "reboot"])
+    from openpilot.system.asius.vamos import vamos_request
+    vamos_request("reboot", {})
+    time.sleep(60)
 
   def shutdown(self):
-    subprocess.run("sudo poweroff", shell=True)
+    from openpilot.system.asius.vamos import vamos_request
+    vamos_request("poweroff", {})
+    time.sleep(60)
 
   def uninstall(self):
     Path("/data/__system_reset__").touch()

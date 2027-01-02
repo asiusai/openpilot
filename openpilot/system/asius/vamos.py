@@ -11,6 +11,7 @@ import os
 import socket
 import threading
 import time
+from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -221,3 +222,68 @@ class DeviceKeys:
 @cache
 def device_keys() -> DeviceKeys:
   return DeviceKeys()
+
+
+def vamos_request(method: str, params: dict, *, timeout: float = REQUEST_TIMEOUT_S,
+                  on_progress: Callable[[dict], None] | None = None,
+                  path: str | None = None) -> dict:
+  """One-shot request over vamosd.sock with an optional per-call timeout and progress callback."""
+  sock_path = path or AGENT_SOCKET
+  deadline = time.monotonic() + CONNECT_TIMEOUT_S
+  while True:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+      sock.settimeout(timeout)
+      sock.connect(sock_path)
+      break
+    except OSError:
+      sock.close()
+      if time.monotonic() >= deadline:
+        raise AgentError("The VamOS agent is not running") from None
+      time.sleep(0.5)
+
+  stream = sock.makefile("rwb")
+  try:
+    def send(msg: dict) -> None:
+      stream.write(json.dumps(msg, separators=(",", ":")).encode() + b"\n")
+      stream.flush()
+
+    send({"type": "hello", "protocol": PROTOCOL, "name": "openpilot", "methods": []})
+    while True:
+      line = stream.readline()
+      if not line:
+        raise AgentError("The VamOS agent closed the connection")
+      reply = json.loads(line)
+      if reply.get("type") == "error":
+        raise AgentError(str((reply.get("error") or {}).get("message", "Agent error")))
+      if reply.get("type") == "hello":
+        break
+
+    send({"type": "request", "id": 1, "method": method, "params": params})
+    while True:
+      line = stream.readline()
+      if not line:
+        raise AgentError("The VamOS agent closed the connection")
+      reply = json.loads(line)
+      kind = reply.get("type")
+      if kind == "error":
+        raise AgentError(str((reply.get("error") or {}).get("message", "Agent error")))
+      if kind == "progress" and reply.get("id") == 1:
+        if on_progress is not None:
+          on_progress(reply)
+        continue
+      if kind == "reply" and reply.get("id") == 1:
+        if "error" in reply:
+          raise AgentError(str((reply["error"] or {}).get("message", "Agent error")))
+        return reply.get("result") or {}
+  except (OSError, ValueError) as e:
+    raise AgentError(str(e)) from None
+  finally:
+    try:
+      stream.close()
+    except OSError:
+      pass
+    try:
+      sock.close()
+    except OSError:
+      pass

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Asius: manual updates on VamOS. The updater checks or downloads only on request, and the launcher installs
-only after an install request (install.py). A finalized update stays valid when the updater restarts."""
+"""Asius: manual updates on VamOS. The updater checks or downloads only on request, stages updates
+in plain userspace directories without OverlayFS or sudo, and the launcher installs only after an
+install request (install.py). A finalized update stays valid when the updater restarts."""
 import datetime
 import fcntl
 import os
@@ -19,7 +20,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.system.updated.updated import (
-  FINALIZED, LOCK_FILE, OVERLAY_INIT, OVERLAY_MERGED, OVERLAY_METADATA, OVERLAY_UPPER, STAGING_ROOT,
+  FINALIZED, LOCK_FILE, OVERLAY_INIT, STAGING_ROOT,
   Updater, UserRequest, WaitTimeHelper, run, set_consistent_flag, setup_git_options,
   write_time_to_param,
 )
@@ -27,9 +28,9 @@ from openpilot.system.updated.vamos_update import prepare_vamos_update, vamos_up
 
 NO_INTERNET = "No internet connection. Connect the device to the internet and retry."
 CHECK_TIMEOUT = 30
-# VamOS mounts and removes the staging overlay via vamos-stack-overlay (VamOS docs/runtime.md).
-# Every staging path belongs to vamos.
-STACK_OVERLAY = ["sudo", "-n", "/usr/bin/vamos-stack-overlay"]
+EXCLUDED_BRANCHES = ("release2", "release2-staging")
+LS_REMOTE_RE = re.compile(r"(?P<commit_sha>\b[0-9a-f]{5,40}\b)(\s+)(refs/heads/)(?P<branch_name>.*$)")
+STAGING_WORK = os.path.join(STAGING_ROOT, "staging")
 
 
 def network_unavailable(error: Exception) -> bool:
@@ -41,82 +42,62 @@ def network_unavailable(error: Exception) -> bool:
                    r'(?:connection|connect|read|request|operation) timed out', output, re.IGNORECASE) is not None
 
 
-def dismount_overlay() -> None:
-  if os.path.ismount(OVERLAY_MERGED):
-    cloudlog.info("unmounting existing overlay")
-    run([*STACK_OVERLAY, "unmount"])
-
-
-def init_overlay() -> None:
-  # Re-create the overlay if BASEDIR/.git has changed since we created the overlay
-  if OVERLAY_INIT.is_file() and os.path.ismount(OVERLAY_MERGED):
-    git_dir_path = os.path.join(BASEDIR, ".git")
-    new_files = run(["find", git_dir_path, "-newer", str(OVERLAY_INIT)])
-    if not len(new_files.splitlines()):
-      return
-    cloudlog.info(".git directory changed, recreating overlay")
-
+def prepare_staging() -> None:
+  """Prepare a fresh userspace copy of BASEDIR in STAGING_WORK without OverlayFS or sudo."""
   cloudlog.info("preparing new safe staging area")
-
   params = Params()
   params.put_bool("UpdateAvailable", False, block=True)
   set_consistent_flag(False)
-  dismount_overlay()
-  if os.path.isdir(OVERLAY_METADATA):
-    run([*STACK_OVERLAY, "clean"])
   if os.path.isdir(STAGING_ROOT):
     shutil.rmtree(STAGING_ROOT)
+  os.makedirs(STAGING_ROOT, mode=0o755, exist_ok=True)
 
-  for dirname in [STAGING_ROOT, OVERLAY_UPPER, OVERLAY_METADATA, OVERLAY_MERGED]:
-    os.mkdir(dirname, 0o755)
-
-  if os.lstat(BASEDIR).st_dev != os.lstat(OVERLAY_MERGED).st_dev:
-    raise RuntimeError("base and overlay merge directories are on different filesystems; not valid for overlay FS!")
+  if os.lstat(BASEDIR).st_dev != os.lstat(STAGING_ROOT).st_dev:
+    raise RuntimeError("base and staging directories are on different filesystems")
 
   consistent_file = Path(os.path.join(BASEDIR, ".overlay_consistent"))
   if consistent_file.is_file():
     consistent_file.unlink()
   OVERLAY_INIT.touch()
-
   os.sync()
-  if os.path.dirname(BASEDIR) != "/data" or STAGING_ROOT != "/data/safe_staging":
-    raise RuntimeError("VamOS stages updates only for /data/<program> in /data/safe_staging")
-  run([*STACK_OVERLAY, "mount", os.path.basename(BASEDIR)])
 
-  git_diff = run(["git", "diff", "--submodule=diff"], OVERLAY_MERGED)
-  params.put("GitDiff", git_diff, block=True)
-  cloudlog.info(f"git diff output:\n{git_diff}")
+  shutil.copytree(
+    BASEDIR,
+    STAGING_WORK,
+    symlinks=True,
+    ignore=shutil.ignore_patterns(".overlay_init", ".overlay_consistent", ".build_stamp"),
+  )
 
 
 def finalize_update(vamos_update_pending: bool = False) -> None:
-  """Take the current OverlayFS merged view and finalize a copy outside of OverlayFS."""
-  cloudlog.info("creating finalized version of the overlay")
+  """Clean up STAGING_WORK and atomically move it into FINALIZED."""
+  cloudlog.info("finalizing staged update")
   set_consistent_flag(False)
 
-  if os.path.exists(FINALIZED):
-    shutil.rmtree(FINALIZED)
-  shutil.copytree(OVERLAY_MERGED, FINALIZED, symlinks=True)
+  run(["git", "reset", "--hard"], STAGING_WORK)
+  run(["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"], STAGING_WORK)
 
-  run(["git", "reset", "--hard"], FINALIZED)
-  run(["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"], FINALIZED)
-
-  cloudlog.info("Starting git cleanup in finalized update")
+  cloudlog.info("Starting git cleanup in staged update")
   t = time.monotonic()
   try:
-    run(["git", "gc"], FINALIZED)
-    lfs = os.path.join(FINALIZED, "tools/lfs.sh")
-    run([lfs, "prune"] if os.path.isfile(lfs) else ["git", "lfs", "prune"], FINALIZED)
+    run(["git", "gc"], STAGING_WORK)
+    lfs = os.path.join(STAGING_WORK, "tools/lfs.sh")
+    run([lfs, "prune"] if os.path.isfile(lfs) else ["git", "lfs", "prune"], STAGING_WORK)
     cloudlog.event("Done git cleanup", duration=time.monotonic() - t)
   except subprocess.CalledProcessError:
     cloudlog.exception(f"Failed git cleanup, took {time.monotonic() - t:.3f} s")
 
   # Asius: a new download never carries an old install request
   for marker in (".install_requested", ".vamos_update_pending"):
-    Path(FINALIZED, marker).unlink(missing_ok=True)
+    Path(STAGING_WORK, marker).unlink(missing_ok=True)
   if vamos_update_pending:
-    Path(FINALIZED, ".vamos_update_pending").touch()
+    Path(STAGING_WORK, ".vamos_update_pending").touch()
+
+  if os.path.exists(FINALIZED):
+    shutil.rmtree(FINALIZED)
+  os.rename(STAGING_WORK, FINALIZED)
   set_consistent_flag(True)
-  cloudlog.info("done finalizing overlay")
+  cloudlog.info("done finalizing staged update")
 
 
 class RequestQueue(WaitTimeHelper):
@@ -145,6 +126,15 @@ class ManualUpdater(Updater):
       return (hash_mismatch or branch_mismatch) and on_target_branch
     return False
 
+  @property
+  def update_available(self) -> bool:
+    target = self.branches.get(self.target_branch, "")
+    if not target:
+      return False
+    if self.update_ready and self.get_commit_hash(FINALIZED) == target:
+      return False
+    return self.get_commit_hash(BASEDIR) != target or self.get_branch(BASEDIR) != self.target_branch
+
   def set_params(self, update_success: bool, failed_count: int, exception: str | None) -> None:
     super().set_params(update_success, failed_count, exception)
     if failed_count > 0:
@@ -152,72 +142,94 @@ class ManualUpdater(Updater):
         set_offroad_alert(alert, False)
 
   def check_online(self) -> bool:
-    """Returns False when there is no internet connection. A bounded request first: the stock check has no timeout."""
+    """Read-only remote check against BASEDIR without modifying BASEDIR/.git."""
     self._has_internet = False
-    setup_git_options(OVERLAY_MERGED)
     try:
-      subprocess.check_output(["git", "ls-remote", "origin", "HEAD"], cwd=OVERLAY_MERGED, stderr=subprocess.STDOUT,
-                              encoding='utf8', timeout=CHECK_TIMEOUT)
+      subprocess.check_output(["git", "-c", "protocol.version=2", "ls-remote", "origin", "HEAD"],
+                              cwd=BASEDIR, stderr=subprocess.STDOUT, encoding='utf8', timeout=CHECK_TIMEOUT)
+      output = subprocess.check_output(["git", "-c", "protocol.version=2", "ls-remote", "--heads"],
+                                       cwd=BASEDIR, stderr=subprocess.STDOUT, encoding='utf8', timeout=CHECK_TIMEOUT)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
       if network_unavailable(e):
         return False
       raise
-    self.check_for_update()
+    self._has_internet = True
+
+    self.branches.clear()
+    for line in output.split('\n'):
+      match = LS_REMOTE_RE.fullmatch(line.strip())
+      if match is not None and match.group('branch_name') not in EXCLUDED_BRANCHES:
+        self.branches[match.group('branch_name')] = match.group('commit_sha')
+
+    git_diff = run(["git", "diff", "--submodule=diff"], BASEDIR)
+    self.params.put("GitDiff", git_diff, block=True)
+
+    cur_branch = self.get_branch(BASEDIR)
+    cur_commit = self.get_commit_hash(BASEDIR)
+    new_branch = self.target_branch
+    new_commit = self.branches.get(new_branch, "")
+    if (cur_branch, cur_commit) != (new_branch, new_commit):
+      cloudlog.info(f"update available, {cur_branch} ({cur_commit[:7]}) -> {new_branch} ({new_commit[:7]})")
+    else:
+      cloudlog.info(f"up to date on {cur_branch} ({cur_commit[:7]})")
     return True
 
   def fetch_update(self) -> None:
-    cloudlog.info("attempting git fetch inside staging overlay")
+    cloudlog.info("attempting git fetch inside userspace staging area")
 
     self.params.put("UpdaterState", "downloading...", block=True)
     self.params.remove("UpdaterProgress")
 
-    set_consistent_flag(False)
-    self.params.put_bool("UpdateAvailable", False, block=True)
+    try:
+      prepare_staging()
+      setup_git_options(STAGING_WORK)
 
-    setup_git_options(OVERLAY_MERGED)
+      run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], STAGING_WORK)
 
-    run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], OVERLAY_MERGED)
+      branch = self.target_branch
+      # Historical commits can reference retired fork submodules. Fetch only the
+      # parent here; the selected checkout's exact submodules are updated below.
+      git_fetch_output = run(["git", "fetch", "--no-recurse-submodules", "origin", branch], STAGING_WORK)
+      cloudlog.info("git fetch success: %s", git_fetch_output)
 
-    branch = self.target_branch
-    # Historical commits can reference retired fork submodules. Fetch only the
-    # parent here; the selected checkout's exact submodules are updated below.
-    git_fetch_output = run(["git", "fetch", "--no-recurse-submodules", "origin", branch], OVERLAY_MERGED)
-    cloudlog.info("git fetch success: %s", git_fetch_output)
+      cloudlog.info("git reset in progress")
+      # Check out without running the installed LFS client, the new checkout installs its own below
+      nolfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
+      cmds = [
+        ["git", *nolfs, "checkout", "--force", "--no-recurse-submodules", "-B", branch, "FETCH_HEAD"],
+        ["git", "branch", "--set-upstream-to", f"origin/{branch}"],
+        ["git", *nolfs, "reset", "--hard"],
+        ["git", "clean", "-xdff"],
+        ["git", "submodule", "sync", "--recursive"],
+        ["git", "submodule", "update", "--init", "--recursive", "--depth=1"],
+        ["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"],
+      ]
+      r = [run(cmd, STAGING_WORK) for cmd in cmds]
+      cloudlog.info("git reset success: %s", '\n'.join(r))
 
-    cloudlog.info("git reset in progress")
-    # Check out without running the installed LFS client, the new checkout installs its own below
-    nolfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
-    cmds = [
-      ["git", *nolfs, "checkout", "--force", "--no-recurse-submodules", "-B", branch, "FETCH_HEAD"],
-      ["git", "branch", "--set-upstream-to", f"origin/{branch}"],
-      ["git", *nolfs, "reset", "--hard"],
-      ["git", "clean", "-xdff"],
-      ["git", "submodule", "sync", "--recursive"],
-      ["git", "submodule", "update", "--init", "--recursive", "--depth=1"],
-      ["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"],
-    ]
-    r = [run(cmd, OVERLAY_MERGED) for cmd in cmds]
-    cloudlog.info("git reset success: %s", '\n'.join(r))
+      # Only checkouts with LFS files need a client, so release updates don't depend on git-lfs
+      if run(["git", "ls-files", ":(attr:filter=lfs)"], STAGING_WORK):
+        lfs = os.path.join(STAGING_WORK, "tools/lfs.sh")
+        run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], STAGING_WORK)
+      # Record the fetched HEAD so /data/launch.sh does not rewrite .git/ on the next boot before swap.
+      Path(STAGING_WORK, ".git/vamos-lfs-head").write_text(f"{self.get_commit_hash(STAGING_WORK)}\n")
 
-    # Only checkouts with LFS files need a client, so release updates don't depend on git-lfs
-    if run(["git", "ls-files", ":(attr:filter=lfs)"], OVERLAY_MERGED):
-      lfs = os.path.join(OVERLAY_MERGED, "tools/lfs.sh")
-      run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], OVERLAY_MERGED)
-    # Record the fetched HEAD so /data/launch.sh does not rewrite .git/ on the next boot before swap.
-    Path(OVERLAY_MERGED, ".git/vamos-lfs-head").write_text(f"{self.get_commit_hash(OVERLAY_MERGED)}\n")
+      vamos_update_pending = (
+        prepare_vamos_update(STAGING_WORK, HARDWARE.get_os_version(), set_consistent_flag)
+        if vamos_update_supported() else False
+      )
 
-    vamos_update_pending = (
-      prepare_vamos_update(OVERLAY_MERGED, HARDWARE.get_os_version(), set_consistent_flag)
-      if vamos_update_supported() else False
-    )
-
-    self.params.put("UpdaterState", "finalizing update...", block=True)
-    if vamos_update_pending:
-      self.params.put("UpdaterProgress", 99, block=True)
-    finalize_update(vamos_update_pending)
-    if vamos_update_pending:
-      self.params.put("UpdaterProgress", 100, block=True)
-    cloudlog.info("finalize success!")
+      self.params.put("UpdaterState", "finalizing update...", block=True)
+      if vamos_update_pending:
+        self.params.put("UpdaterProgress", 99, block=True)
+      finalize_update(vamos_update_pending)
+      if vamos_update_pending:
+        self.params.put("UpdaterProgress", 100, block=True)
+      cloudlog.info("finalize success!")
+    except Exception:
+      OVERLAY_INIT.unlink(missing_ok=True)
+      shutil.rmtree(STAGING_WORK, ignore_errors=True)
+      raise
 
 
 def manual_update_loop(params: Params) -> None:
@@ -239,7 +251,6 @@ def manual_update_loop(params: Params) -> None:
 
       # check for update
       params.put("UpdaterState", "checking...", block=True)
-      init_overlay()
       if not updater.check_online():
         exception = NO_INTERNET
       else:
@@ -249,7 +260,6 @@ def manual_update_loop(params: Params) -> None:
           write_time_to_param(params, "UpdaterLastFetchTime")
         update_failed_count = 0
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-      OVERLAY_INIT.unlink(missing_ok=True)
       if network_unavailable(e):
         updater._has_internet = False
         exception = NO_INTERNET
@@ -261,7 +271,6 @@ def manual_update_loop(params: Params) -> None:
       update_failed_count += 1
       cloudlog.exception("manual update failed")
       exception = str(e)
-      OVERLAY_INIT.unlink(missing_ok=True)
 
     try:
       params.put("UpdaterState", "idle", block=True)
