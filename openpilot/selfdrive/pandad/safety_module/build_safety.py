@@ -5,6 +5,7 @@ Uses clang + ld.lld (available natively on Dragon VamOS) with arm-none-eabi-gcc
 fallback on PCs without lld. Extracts PT_LOAD segments by LMA in pure Python so
 no cross-objcopy binary is required.
 """
+import json
 import os
 import shutil
 import struct
@@ -45,14 +46,39 @@ def elf32_to_bin(elf_path: Path, out_path: Path, base_addr: int = 0x2000) -> Non
   out_path.write_bytes(out)
 
 
+def _default_release_mode() -> bool:
+  if os.environ.get("RELEASE") == "1":
+    return True
+  try:
+    from openpilot.common.basedir import BASEDIR
+    from openpilot.common.git import get_short_branch
+    from openpilot.common.version import BUILD_METADATA_FILENAME, RELEASE_BRANCHES, build_metadata_from_dict
+
+    meta_path = Path(BASEDIR) / BUILD_METADATA_FILENAME
+    if meta_path.exists():
+      return bool(build_metadata_from_dict(json.loads(meta_path.read_text())).release_channel)
+    return get_short_branch(BASEDIR) in RELEASE_BRANCHES
+  except Exception:
+    return False
+
+
 def main() -> int:
-  if len(sys.argv) != 4:
-    print("usage: build_safety.py <safety_module_dir> <opendbc_dir> <out_safety_bin>", file=sys.stderr)
+  args = sys.argv[1:]
+  release_mode: bool | None = None
+  if args and args[0] in ("--release", "--debug"):
+    release_mode = args.pop(0) == "--release"
+
+  if len(args) != 3:
+    print("usage: build_safety.py [--release|--debug] <safety_module_dir> <opendbc_dir> <out_safety_bin>", file=sys.stderr)
     return 2
 
-  mod_dir = Path(sys.argv[1]).resolve()
-  opendbc_dir = Path(sys.argv[2]).resolve()
-  out_bin = Path(sys.argv[3]).resolve()
+  if release_mode is None:
+    release_mode = _default_release_mode()
+  debug_defs = [] if release_mode else ["-DALLOW_DEBUG"]
+
+  mod_dir = Path(args[0]).resolve()
+  opendbc_dir = Path(args[1]).resolve()
+  out_bin = Path(args[2]).resolve()
   entry_c = mod_dir / "safety_module_entry.c"
   linker_ld = mod_dir / "safety_module.ld"
 
@@ -71,7 +97,7 @@ def main() -> int:
         "-mcpu=cortex-m7", "-mhard-float", "-mfpu=fpv5-d16",
         "-mlittle-endian", "-mthumb", "-nostdlib", "-ffreestanding", "-fno-builtin",
         "-std=gnu11", "-Wall", "-Wextra", "-Wstrict-prototypes", "-Werror",
-        "-fdata-sections", "-ffunction-sections", "-Os", "-DALLOW_DEBUG",
+        "-fdata-sections", "-ffunction-sections", "-Os", *debug_defs,
         f"-I{mod_dir}", f"-I{opendbc_dir}",
         "-c", str(entry_c), "-o", str(obj),
       ], check=True)
@@ -85,7 +111,7 @@ def main() -> int:
         "-mlittle-endian", "-mthumb", "-nostdlib", "-ffreestanding", "-fno-builtin",
         "-std=gnu11", "-Wall", "-Wextra", "-Wstrict-prototypes", "-Werror",
         "-fsingle-precision-constant", "-fdata-sections", "-ffunction-sections", "-Os",
-        "-DALLOW_DEBUG", f"-I{mod_dir}", f"-I{opendbc_dir}",
+        *debug_defs, f"-I{mod_dir}", f"-I{opendbc_dir}",
       ]
       subprocess.run([arm_gcc, *flags, "-c", str(entry_c), "-o", str(obj)], check=True)
       subprocess.run([

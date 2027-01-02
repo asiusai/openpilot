@@ -54,6 +54,12 @@ SAVE_PARAMS_BLOCKED_KEYS = {
   "SshEnabled",
   "AthenadPid",
 }
+RELEASE_BLOCKED_PARAM_KEYS = frozenset({
+  "AlphaLongitudinalEnabled",
+  "JoystickDebugMode",
+  "LongitudinalManeuverMode",
+  "LateralManeuverMode",
+})
 LIVE_STATE_SERVICES = [
   "deviceState",
   "carState",
@@ -193,6 +199,10 @@ def setParams(params: dict[str, str | bool | int | float | dict | list | None]) 
   blocked = sorted(key for key in params if key in SAVE_PARAMS_BLOCKED_KEYS)
   if blocked:
     raise ValueError(f"Read-only params: {', '.join(blocked)}")
+  if store.get_bool("IsReleaseBranch"):
+    release_blocked = sorted(key for key in params if key in RELEASE_BLOCKED_PARAM_KEYS)
+    if release_blocked:
+      raise ValueError(f"Release-blocked params: {', '.join(release_blocked)}")
   for key in params:
     store.check_key(key)
   for key, value in params.items():

@@ -1,4 +1,21 @@
+import json
+import os
+from pathlib import Path
+from openpilot.common.basedir import BASEDIR
+from openpilot.common.git import get_short_branch
+from openpilot.common.version import BUILD_METADATA_FILENAME, RELEASE_BRANCHES, build_metadata_from_dict
+
 Import('env', 'arch', 'common', 'messaging', 'ASIUS_HARDWARE')
+
+
+def _is_safety_release() -> bool:
+  if os.environ.get('RELEASE') == '1':
+    return True
+  meta_path = Path(BASEDIR) / BUILD_METADATA_FILENAME
+  if meta_path.exists():
+    return bool(build_metadata_from_dict(json.loads(meta_path.read_text())).release_channel)
+  return get_short_branch(BASEDIR) in RELEASE_BRANCHES
+
 
 if arch != "Darwin":
   libs = [common, messaging, 'pthread']
@@ -8,6 +25,7 @@ if arch != "Darwin":
   pandad_bin = env.Program('pandad', ['main.cc', 'pandad.cc', 'panda_safety.cc'], LIBS=[panda] + libs)
 
   if ASIUS_HARDWARE:
+    safety_flag = '--release' if _is_safety_release() else '--debug'
     safety_sources = [
       'safety_module/build_safety.py',
       'safety_module/safety_module_abi.h',
@@ -17,7 +35,7 @@ if arch != "Darwin":
     safety_bin = env.Command(
       'safety.bin',
       safety_sources,
-      'python3 ${SOURCES[0].abspath} ${SOURCES[0].dir.abspath} ${Dir("#opendbc_repo").abspath} ${TARGET.abspath}',
+      f'python3 ${{SOURCES[0].abspath}} {safety_flag} ${{SOURCES[0].dir.abspath}} ${{Dir("#opendbc_repo").abspath}} ${{TARGET.abspath}}',
     )
     env.Depends(pandad_bin, safety_bin)
 

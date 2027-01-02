@@ -140,6 +140,7 @@ def write_build_stamp(
     root / "SConstruct",
     root / "launch_env.sh",
     root / ".gitmodules",
+    root / "build.json",
     root / "openpilot" / "system" / "manager" / "build.py",
     root / "openpilot" / "system" / "manager" / "build_stamp.py",
     root / "openpilot" / "system" / "manager" / "build_check",
