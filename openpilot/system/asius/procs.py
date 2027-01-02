@@ -95,7 +95,7 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
   _insert_after(out, "pigeond", PythonProcess("m10d", "openpilot.system.ubloxd.m10d", m10d, enabled=ASIUS_HARDWARE))
 
   if ASIUS_HARDWARE:
-    # VamOS mcud owns Panda firmware verification and flashing; launch native ./pandad directly.
+    # VamOS kernel Panda SPI MFD driver owns SPI; launch native ./pandad directly.
     pandad_idx = next(i for i, p in enumerate(out) if p.name == "pandad")
     out[pandad_idx] = NativeProcess("pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run)
     encoderd = by_name["encoderd"]

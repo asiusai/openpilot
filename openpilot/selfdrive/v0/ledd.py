@@ -4,18 +4,19 @@ import os
 import select
 import signal
 import socket
-import struct
 import time
 from dataclasses import dataclass
 
 from openpilot.cereal import log, opendbc_import_path
-from openpilot.common.hardware.asius.vamos_ipc import VamosRpcClient
 from openpilot.system.asius.vamos import AGENT_SOCKET, PROTOCOL as AGENT_PROTOCOL
 
-LIGHTD_SOCKET = "/run/vamos/lightd.sock"
-LIGHTD_OP_SET_RGB = 0x0001
-LIGHTD_FLAG_RELEASE_ON_CLOSE = 0x0001
-_LIGHTD_RGB = struct.Struct("<24f")
+LED_SYSFS_ROOT = "/sys/class/leds"
+LED_OVERRIDE_MARKER = "/run/vamos/vamosd/led-override"
+# Logical LEDs 1..8 -> (camera board 2 or 3, package 0..3)
+LED_SLOTS = (
+  (3, 3), (3, 2), (3, 1), (3, 0),
+  (2, 3), (2, 2), (2, 1), (2, 0),
+)
 
 STARTUP_GRACE = 30.
 OFFROAD_SLEEP_TIMEOUT = 30.
@@ -360,30 +361,94 @@ def take_over_leds(sm, now: float) -> bool:
   return openpilot_ready(sm) or persistent_error(sm) or now - STARTED_AT >= STARTUP_GRACE
 
 
-class LightdClient:
-  """Direct client to VamOS lightd (/run/vamos/lightd.sock) for RGB LED output."""
+class SysfsLeds:
+  """Direct Linux multicolor LED sysfs controller (kernel enforces thermal RGB derating)."""
 
-  def __init__(self, path: str = LIGHTD_SOCKET) -> None:
-    self._rpc = VamosRpcClient(path, timeout=0.5)
-    self.next_connect = 0.
-    self.last: list[list[float]] | None = None
-    self.last_sent = 0.
+  def __init__(self, root: str = LED_SYSFS_ROOT, override_marker: str = LED_OVERRIDE_MARKER) -> None:
+    self.root = root
+    self.override_marker = override_marker
+    self.fds: list[int | None] = [None] * 8
+    self.last: list[tuple[int, int, int] | None] = [None] * 8
+    self.initialized = False
+
+  def _dir(self, idx: int) -> str:
+    cam, pkg = LED_SLOTS[idx]
+    return os.path.join(self.root, f"asius:cam{cam}:rgb:{pkg}")
 
   def close(self) -> None:
-    self._rpc.close()
+    for i, fd in enumerate(self.fds):
+      if fd is not None:
+        try:
+          os.close(fd)
+        except OSError:
+          pass
+        self.fds[i] = None
+    self.initialized = False
+    self.last = [None] * 8
+
+  def _ensure_init(self) -> bool:
+    if self.initialized:
+      return True
+    for i in range(8):
+      d = self._dir(i)
+      mi = os.path.join(d, "multi_intensity")
+      if not os.path.exists(mi):
+        continue
+      try:
+        with open(os.path.join(d, "trigger"), "w") as f:
+          f.write("none")
+        with open(os.path.join(d, "brightness"), "w") as f:
+          f.write("65535")
+        self.fds[i] = os.open(mi, os.O_WRONLY)
+      except OSError:
+        self.close()
+        return False
+    self.initialized = any(fd is not None for fd in self.fds)
+    self.last = [None] * 8
+    return self.initialized
+
+  def restore_comet(self) -> None:
+    self.close()
+    if os.path.exists(self.override_marker):
+      return
+    for i in range(8):
+      trig = os.path.join(self._dir(i), "trigger")
+      if os.path.exists(trig):
+        try:
+          with open(trig, "w") as f:
+            f.write(f"asius-boot-{i + 1}")
+        except OSError:
+          pass
 
   def set_colors(self, colors: list[list[float]] | None, force: bool = False) -> None:
-    now = time.monotonic()
-    refresh_s = 10.0 if colors == [[0, 0, 0]] * 8 else 1.0
-    if now < self.next_connect or (not force and colors == self.last and now - self.last_sent < refresh_s):
+    if colors is None:
+      self.restore_comet()
       return
-    payload = b"" if colors is None else _LIGHTD_RGB.pack(*(float(ch) for rgb in colors for ch in rgb))
-    try:
-      self._rpc.rpc(LIGHTD_OP_SET_RGB, payload, flags=LIGHTD_FLAG_RELEASE_ON_CLOSE)
-      self.last, self.last_sent = colors, now
-    except OSError:
-      self.last = None
-      self.next_connect = now + AGENT_RECONNECT_SECONDS
+    if os.path.exists(self.override_marker):
+      # Yield to vamosd pairing/confirm/setup LED override.
+      if self.initialized:
+        self.close()
+      return
+    if not self._ensure_init():
+      return
+    for i, rgb in enumerate(colors):
+      fd = self.fds[i]
+      if fd is None:
+        continue
+      scaled = (
+        max(1, min(65535, round(rgb[0] * 65535.0 / 255.0))) if rgb[0] > 0.0 else 0,
+        max(1, min(65535, round(rgb[1] * 65535.0 / 255.0))) if rgb[1] > 0.0 else 0,
+        max(1, min(65535, round(rgb[2] * 65535.0 / 255.0))) if rgb[2] > 0.0 else 0,
+      )
+      if not force and self.last[i] == scaled:
+        continue
+      try:
+        payload = f"{scaled[0]} {scaled[1]} {scaled[2]}\n".encode()
+        os.pwrite(fd, payload, 0)
+        self.last[i] = scaled
+      except OSError:
+        self.close()
+        return
 
 
 class AgentLeds:
@@ -501,7 +566,7 @@ def main() -> None:
 
   params = Params()
   agent = AgentLeds()
-  lightd = LightdClient()
+  leds = SysfsLeds()
   sm = messaging.SubMaster([
     'carControl',
     'carState',
@@ -547,10 +612,10 @@ def main() -> None:
         # The kernel trigger animates the LEDs until openpilot takes over.
         rk.keep_time()
         continue
-    # lightd enforces RGB thermal derating natively.
+    # Kernel leds-aw21024 enforces RGB thermal derating directly.
     brightness = camera_led_brightness(sm)
     channels = automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, steer)
-    lightd.set_colors(channels)
+    leds.set_colors(channels)
     if offroad_asleep and channels == [[0, 0, 0]] * 8 and (not fresh(sm, 'deviceState') or not sm['deviceState'].started):
       if agent.sock is not None:
         try:
@@ -566,8 +631,8 @@ def main() -> None:
         was_asleep = False
       rk.keep_time()
 
-  lightd.set_colors(None, force=True)
-  lightd.close()
+  leds.set_colors(None, force=True)
+  leds.close()
   agent.close()
 
 

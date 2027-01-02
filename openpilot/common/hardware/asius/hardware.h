@@ -1,29 +1,31 @@
 #pragma once
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
 
-#include "common/hardware/asius/vamos_ipc.h"
 #include "common/hardware/base.h"
 #include "common/util.h"
 
 namespace asius_hw {
 
-constexpr const char *LIGHTD_SOCK = "/run/vamos/lightd.sock";
-constexpr uint16_t LIGHTD_OP_SET_IR = 0x0002;
-constexpr uint16_t LIGHTD_FLAG_RELEASE_ON_CLOSE = 0x0001;
+constexpr const char *IR_LED_PATHS[2] = {
+  "/sys/class/leds/asius:cam2:ir/brightness",
+  "/sys/class/leds/asius:cam3:ir/brightness",
+};
 
-class IrLightdClient {
+class IrSysfsClient {
 public:
-  ~IrLightdClient() {
+  ~IrSysfsClient() {
     {
       std::lock_guard<std::mutex> lk(mu_);
       stop_ = true;
@@ -31,13 +33,13 @@ public:
     }
     cv_.notify_all();
     if (keepalive_.joinable()) keepalive_.join();
-    send_ir(0);
-    close_sock();
+    write_ir(0);
+    close_fds();
   }
 
   void set_ir_percent(int percent) {
     // 0..100% maps linearly to 0..81% of 185 mA full scale (max 150 mA/board).
-    // lightd also enforces the 81% ceiling and 1 s stale timeout.
+    // Kernel leds-aw21024 also enforces the 81% ceiling and 1 s eye-safety watchdog.
     const uint8_t pct = static_cast<uint8_t>(std::clamp(percent, 0, 100) * 150 / 185);
     bool changed = false;
     {
@@ -52,29 +54,35 @@ public:
       }
     }
     if (changed) {
-      std::lock_guard<std::mutex> sk(sock_mu_);
-      send_ir(pct);
+      std::lock_guard<std::mutex> fk(fd_mu_);
+      write_ir(pct);
       cv_.notify_all();
     }
   }
 
 private:
-  void close_sock() {
-    if (fd_ >= 0) {
-      close(fd_);
-      fd_ = -1;
+  void close_fds() {
+    for (int &fd : fds_) {
+      if (fd >= 0) {
+        close(fd);
+        fd = -1;
+      }
     }
   }
 
-  void send_ir(uint8_t pct) {
-    for (int attempt = 0; attempt < 2; ++attempt) {
-      if (fd_ < 0 && (fd_ = vamos_ipc::connect_unix(LIGHTD_SOCK, 100)) < 0) return;
-      uint8_t reply[9];
-      if (vamos_ipc::send_frame(fd_, LIGHTD_OP_SET_IR, &pct, 1, LIGHTD_FLAG_RELEASE_ON_CLOSE) &&
-          vamos_ipc::recv_exact(fd_, reply, sizeof(reply))) {
-        return;
+  void write_ir(uint8_t pct) {
+    char buf[8];
+    int len = snprintf(buf, sizeof(buf), "%u\n", static_cast<unsigned>(pct));
+    for (int i = 0; i < 2; ++i) {
+      if (fds_[i] < 0) {
+        fds_[i] = open(IR_LED_PATHS[i], O_WRONLY | O_CLOEXEC);
       }
-      close_sock();
+      if (fds_[i] >= 0) {
+        if (pwrite(fds_[i], buf, len, 0) != len) {
+          close(fds_[i]);
+          fds_[i] = -1;
+        }
+      }
     }
   }
 
@@ -90,18 +98,18 @@ private:
       const uint8_t pct = target_pct_;
       lk.unlock();
       {
-        std::lock_guard<std::mutex> sk(sock_mu_);
-        send_ir(pct);
+        std::lock_guard<std::mutex> fk(fd_mu_);
+        write_ir(pct);
       }
       lk.lock();
     }
   }
 
   std::mutex mu_;
-  std::mutex sock_mu_;
+  std::mutex fd_mu_;
   std::condition_variable cv_;
   std::thread keepalive_;
-  int fd_ = -1;
+  int fds_[2] = {-1, -1};
   uint8_t target_pct_ = 0;
   bool initialized_ = false;
   bool stop_ = false;
@@ -118,7 +126,7 @@ public:
   }
 
   static void set_ir_power(int percent) {
-    static asius_hw::IrLightdClient client;
+    static asius_hw::IrSysfsClient client;
     client.set_ir_percent(percent);
   }
 

@@ -231,7 +231,7 @@ def prepare_build(hardware, basedir: str | Path) -> None:
     os.unlink(os.path.join(basedir, STAMP_FILENAME))
   except FileNotFoundError:
     pass
-  # Uncap all 8 cores to hardware max clocks during offroad builds via powerd.
+  # Uncap all 8 cores to hardware max clocks during offroad builds via vamosd.sock.
   set_profile = getattr(hardware, "set_power_profile", None)
   try:
     if set_profile is not None:

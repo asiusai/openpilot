@@ -472,16 +472,16 @@ Run parse_trun(const uint8_t *data, const Box &box, const TfhdInfo &tfhd, bool h
   run.sample_sizes.reserve(sample_count);
   run.sample_durations.reserve(sample_count);
   for (uint32_t i = 0; i < sample_count; ++i) {
-    uint32_t dur = 0;
+    uint32_t sample_duration = 0;
     if (flags & 0x000100u) {
-      dur = read_be32(data, cursor, box.end());
+      sample_duration = read_be32(data, cursor, box.end());
       cursor += 4;
     } else if (tfhd.has_default_duration) {
-      dur = tfhd.default_sample_duration;
+      sample_duration = tfhd.default_sample_duration;
     } else {
       throw InvalidRecordingError("fragment does not declare sample durations");
     }
-    run.sample_durations.push_back(dur);
+    run.sample_durations.push_back(sample_duration);
 
     uint32_t sz = 0;
     if (flags & 0x000200u) {

@@ -99,7 +99,7 @@ std::optional<std::vector<uint8_t>> Panda::get_firmware_version() {
 
 bool Panda::up_to_date() {
 #ifdef __ASIUS_HARDWARE__
-  // VamOS mcud owns Panda firmware verification and flashing.
+  // VamOS owns Core Panda firmware and panda_dev.cc hot-updates safety.bin on connect.
   return true;
 #else
   if (auto fw_sig = get_firmware_version()) {

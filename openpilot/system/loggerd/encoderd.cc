@@ -15,8 +15,8 @@
 #include "system/loggerd/encoder/v4l_encoder.h"
 #define Encoder V4LEncoder
 #elif defined(__ASIUS_HARDWARE__)
-#include "system/loggerd/encoder/vamos_encoder.h"
-#define Encoder VamosEncoder
+#include "system/loggerd/encoder/venus_encoder.h"
+#define Encoder VenusEncoder
 #else
 #include "system/loggerd/encoder/ffmpeg_encoder.h"
 #define Encoder FfmpegEncoder
@@ -81,9 +81,6 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
 
       for (const auto &encoder_info : cam_info.encoder_infos) {
         auto &e = encoders.emplace_back(new Encoder(encoder_info, buf_info.width, buf_info.height));
-#ifdef __ASIUS_HARDWARE__
-        e->register_buffers(vipc_client.buffers, vipc_client.num_buffers);
-#endif
         e->encoder_open();
       }
 

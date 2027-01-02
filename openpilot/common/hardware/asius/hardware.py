@@ -2,24 +2,23 @@ import os
 import socket
 import struct
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from openpilot.common.hardware.asius.vamos_ipc import VamosRpcClient
 from openpilot.common.hardware.base import HardwareBase, NetworkStrength, NetworkType, ThermalConfig
 
-POWERD_SOCKET = "/run/vamos/powerd.sock"
-POWERD_OP_GET_STATE = 0x0001
-POWERD_OP_SET_PROFILE = 0x0002
 POWERD_PROFILE_IDLE = 0
 POWERD_PROFILE_ACTIVE = 1
 POWERD_PROFILE_BUILD = 2
-_POWERD_STATE = struct.Struct("<Q8f2ffffIIH7B23s4s")
-assert _POWERD_STATE.size == 104
+_PROFILE_NAMES = {
+  POWERD_PROFILE_IDLE: "idle",
+  POWERD_PROFILE_ACTIVE: "active",
+  POWERD_PROFILE_BUILD: "build",
+}
 
 PROC_NET_WIRELESS_PATH = "/proc/net/wireless"
 SOC_SERIAL_PATH = "/sys/devices/soc0/serial_number"
+THERMAL_SYS_DIR = "/sys/devices/virtual/thermal"
 
 _NETLINK_GENERIC = 16
 _NLMSG_DONE, _NLM_F_REQUEST, _NLM_F_DUMP, _GENL_ID_CTRL = 3, 0x1, 0x300, 0x10
@@ -145,52 +144,61 @@ def is_external_usb_device(device: Path, ctrl: Path | None, asius_hardware: bool
   return False
 
 
-@dataclass(frozen=True)
-class PowerdState:
-  cpu_c: list[float]
-  gpu_c: list[float]
-  dsp_c: float
-  ddr_c: float
-  max_temp_c: float
-  serial: str
+class _SysfsThermalConfig(ThermalConfig):
+  _CPU_ZONES = tuple(f"cpu{i}-thermal" for i in range(8))
+  _GPU_ZONES = ("gpuss0-thermal", "gpuss1-thermal")
+  _DSP_ZONE = "nspss0-thermal"
+  _DDR_ZONE = "ddr-thermal"
 
-
-class _PowerdClient(VamosRpcClient):
-  def __init__(self, path: str = POWERD_SOCKET) -> None:
-    super().__init__(path, timeout=1.0)
-
-  def get_state(self) -> PowerdState:
-    raw = self.rpc(POWERD_OP_GET_STATE)
-    if len(raw) < _POWERD_STATE.size:
-      raise OSError(f"short powerd reply: {len(raw)}")
-    fields = _POWERD_STATE.unpack_from(raw, 0)
-    serial = fields[24][:min(int(fields[23]), 23)].decode("utf-8", errors="ignore").strip()
-    return PowerdState([float(x) for x in fields[1:9]], [float(x) for x in fields[9:11]],
-                       float(fields[11]), float(fields[12]), float(fields[13]), serial)
-
-  def set_profile(self, profile: int) -> None:
-    self.rpc(POWERD_OP_SET_PROFILE, bytes([profile & 0xFF]))
-
-
-class _PowerdThermalConfig(ThermalConfig):
-  def __init__(self, client: _PowerdClient):
+  def __init__(self, thermal_dir: str = THERMAL_SYS_DIR):
     super().__init__()
-    self._client = client
-    self._last_msg: dict[str, Any] | None = None
+    self._thermal_dir = thermal_dir
+    self._fds: dict[str, int] = {}
 
-  def get_msg(self):
+  def _open_zones(self) -> None:
+    wanted = set(self._CPU_ZONES) | set(self._GPU_ZONES) | {self._DSP_ZONE, self._DDR_ZONE}
     try:
-      s = self._client.get_state()
-      self._last_msg = {"cpuTempC": s.cpu_c, "gpuTempC": s.gpu_c, "dspTempC": s.dsp_c, "memoryTempC": s.ddr_c}
-      return self._last_msg
+      entries = os.listdir(self._thermal_dir)
     except OSError:
-      return self._last_msg or {"cpuTempC": [0.0] * 8, "gpuTempC": [0.0, 0.0], "dspTempC": 0.0, "memoryTempC": 0.0}
+      return
+    for name in entries:
+      if not name.startswith("thermal_zone"):
+        continue
+      zdir = os.path.join(self._thermal_dir, name)
+      try:
+        ztype = Path(zdir, "type").read_text().strip()
+      except OSError:
+        continue
+      if ztype in wanted and ztype not in self._fds:
+        try:
+          self._fds[ztype] = os.open(os.path.join(zdir, "temp"), os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+          pass
+
+  def _read_c(self, name: str) -> float:
+    fd = self._fds.get(name)
+    if fd is None:
+      return 0.0
+    try:
+      raw = os.pread(fd, 32, 0).decode("ascii", errors="ignore").strip()
+      return float(raw) / 1000.0 if raw else 0.0
+    except (OSError, ValueError):
+      return 0.0
+
+  def get_msg(self) -> dict[str, Any]:
+    if not self._fds:
+      self._open_zones()
+    return {
+      "cpuTempC": [self._read_c(z) for z in self._CPU_ZONES],
+      "gpuTempC": [self._read_c(z) for z in self._GPU_ZONES],
+      "dspTempC": self._read_c(self._DSP_ZONE),
+      "memoryTempC": self._read_c(self._DDR_ZONE),
+    }
 
 
 class HardwareAsius(HardwareBase):
-  def __init__(self, powerd_socket: str | None = None):
+  def __init__(self):
     super().__init__()
-    self._powerd = _PowerdClient(powerd_socket or POWERD_SOCKET)
     self._serial: str | None = None
     self._nl80211_family_id: int | None = None
     self._route_iface_ts = -float("inf")
@@ -259,19 +267,15 @@ class HardwareAsius(HardwareBase):
 
   def get_serial(self):
     if self._serial is None:
-      try:
-        self._serial = self._powerd.get_state().serial or None
-      except OSError:
-        pass
-      if self._serial is None:
-        self._serial = Path(SOC_SERIAL_PATH).read_text().strip()
+      self._serial = Path(SOC_SERIAL_PATH).read_text().strip()
     return self._serial
 
   def get_thermal_config(self):
-    return _PowerdThermalConfig(self._powerd)
+    return _SysfsThermalConfig()
 
   def set_power_profile(self, profile: int) -> None:
-    self._powerd.set_profile(profile)
+    from openpilot.system.asius.vamos import vamos_request
+    vamos_request("setPowerProfile", {"profile": _PROFILE_NAMES.get(profile, "active")})
 
   def set_power_save(self, powersave_enabled):
     self.set_power_profile(POWERD_PROFILE_IDLE if powersave_enabled else POWERD_PROFILE_ACTIVE)

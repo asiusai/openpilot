@@ -1,42 +1,52 @@
-"""Asius v0 microphone bridge backed by VamOS audiod (/run/vamos/audiod.sock)."""
+"""Asius v0 microphone daemon capturing directly from ALSA `default` (`dsnoop` on hw:0,2)."""
+from functools import cache
 import signal
-import socket
-import struct
 import time
 
+import numpy as np
+
 from openpilot.cereal import messaging
-from openpilot.common.hardware.asius.vamos_ipc import HDR, connect_unix, read_frame
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.v0.alsa_pcm import AlsaPcm
 
-AUDIOD_SOCKET = "/run/vamos/audiod.sock"
-OP_SUB_MIC = 0x0005
+RATE = 10
 SAMPLE_RATE = 48000
-
-_SPL = struct.Struct("<QffffBB6s")
-assert _SPL.size == 32
-
-
-def publish_mic_frame(pm: messaging.PubMaster, payload: bytes, frame_index: int) -> bool:
-  if len(payload) < _SPL.size:
-    return False
-  _, unw, weighted, weighted_db, _, _, _, _ = _SPL.unpack_from(payload, 0)
-  pcm = payload[_SPL.size:]
-  if pcm:
-    raw_msg = messaging.new_message("rawAudioData", valid=True)
-    raw_msg.rawAudioData.data = pcm
-    raw_msg.rawAudioData.sampleRate = SAMPLE_RATE
-    pm.send("rawAudioData", raw_msg)
-  # audiod pushes 50 ms periods (20 Hz); publish soundPressure at 10 Hz to match SERVICE_LIST.
-  if frame_index % 2 == 1:
-    sp_msg = messaging.new_message("soundPressure", valid=True)
-    sp_msg.soundPressure.soundPressure = float(unw)
-    sp_msg.soundPressure.soundPressureWeighted = float(weighted)
-    sp_msg.soundPressure.soundPressureWeightedDb = float(weighted_db)
-    pm.send("soundPressure", sp_msg)
-  return True
+FFT_SAMPLES = 4800
+SAMPLE_BUFFER = 2400  # 50 ms periods (20 Hz rawAudioData, 10 Hz soundPressure)
+REFERENCE_SPL = 2e-5
+_HANNING = np.hanning(FFT_SAMPLES).astype(np.float32)
 
 
-def run(socket_path: str = AUDIOD_SOCKET) -> None:
+@cache
+def get_a_weighting_filter() -> np.ndarray:
+  freqs = np.fft.rfftfreq(FFT_SAMPLES, d=1 / SAMPLE_RATE)
+  squared = freqs * freqs
+  weighting = (12194 ** 2 * squared ** 2 /
+               ((squared + 20.6 ** 2) * (squared + 12194 ** 2) *
+                np.sqrt((squared + 107.7 ** 2) * (squared + 737.9 ** 2))))
+  weighting[freqs > 8000] = 0
+  return weighting / np.max(weighting)
+
+
+def calculate_spl(measurements: np.ndarray) -> tuple[float, float]:
+  pressure = float(np.sqrt(np.mean(measurements ** 2)))
+  level = 20 * np.log10(pressure / REFERENCE_SPL) if pressure > 0 else 0
+  return pressure, float(level)
+
+
+def weighted_spl(measurements: np.ndarray) -> tuple[float, float]:
+  spectrum = np.fft.rfft(measurements * _HANNING) * get_a_weighting_filter()
+  power = np.abs(spectrum) ** 2
+  if FFT_SAMPLES % 2:
+    energy = power[0] + 2 * np.sum(power[1:])
+  else:
+    energy = power[0] + power[-1] + 2 * np.sum(power[1:-1])
+  pressure = float(np.sqrt(energy / (FFT_SAMPLES * FFT_SAMPLES)))
+  level = 20 * np.log10(pressure / REFERENCE_SPL) if pressure > 0 else 0
+  return pressure, float(level)
+
+
+def run(device: str = "default") -> None:
   done = False
 
   def stop_handler(_signum, _frame) -> None:
@@ -47,30 +57,42 @@ def run(socket_path: str = AUDIOD_SOCKET) -> None:
   signal.signal(signal.SIGTERM, stop_handler)
 
   pm = messaging.PubMaster(["soundPressure", "rawAudioData"])
+  window = np.zeros(FFT_SAMPLES, dtype=np.float32)
+
   while not done:
-    sock: socket.socket | None = None
+    pcm: AlsaPcm | None = None
     try:
-      sock = connect_unix(socket_path, timeout=2.0)
-      sock.sendall(HDR.pack(0, OP_SUB_MIC, 0))
-      cloudlog.info(f"micd subscribed to {socket_path}")
+      pcm = AlsaPcm(device, capture=True, rate=SAMPLE_RATE, channels=2, latency_us=100000)
+      cloudlog.info(f"micd ALSA capture started ({device}, {SAMPLE_RATE} Hz)")
       frame_idx = 0
       while not done:
-        try:
-          opcode, _, payload = read_frame(sock)
-        except TimeoutError:
-          continue
-        if opcode == OP_SUB_MIC and publish_mic_frame(pm, payload, frame_idx):
-          frame_idx += 1
+        stereo = pcm.read_stereo_i16(SAMPLE_BUFFER)
+        mono_i16 = np.ascontiguousarray(stereo[:, 0])
+        raw_msg = messaging.new_message("rawAudioData", valid=True)
+        raw_msg.rawAudioData.data = mono_i16.tobytes()
+        raw_msg.rawAudioData.sampleRate = SAMPLE_RATE
+        pm.send("rawAudioData", raw_msg)
+
+        mono_f32 = mono_i16.astype(np.float32) * (1.0 / 32768.0)
+        if frame_idx % 2 == 0:
+          window[:SAMPLE_BUFFER] = mono_f32
+        else:
+          window[SAMPLE_BUFFER:] = mono_f32
+          unw, _ = calculate_spl(window)
+          weighted, weighted_db = weighted_spl(window)
+          sp_msg = messaging.new_message("soundPressure", valid=True)
+          sp_msg.soundPressure.soundPressure = float(unw)
+          sp_msg.soundPressure.soundPressureWeighted = float(weighted)
+          sp_msg.soundPressure.soundPressureWeightedDb = float(weighted_db)
+          pm.send("soundPressure", sp_msg)
+        frame_idx += 1
     except OSError:
       if not done:
-        cloudlog.exception("micd audiod stream error")
+        cloudlog.exception("micd ALSA capture error")
         time.sleep(1.0)
     finally:
-      if sock is not None:
-        try:
-          sock.close()
-        except OSError:
-          pass
+      if pcm is not None:
+        pcm.close()
 
 
 def main() -> None:
