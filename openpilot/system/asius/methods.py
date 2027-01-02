@@ -310,19 +310,89 @@ def start_stream(sdp: str, cameras: list[str], bridge_services_out: list[str], e
                                                 local_address=local_address))
 
 
+def _upload_shm_dir():
+  from pathlib import Path
+  from openpilot.common.hardware.hw import Paths
+  path = Path(Paths.shm_path()) / f"asius-{os.getuid()}"
+  path.mkdir(mode=0o700, parents=True, exist_ok=True)
+  try:
+    os.chmod(path, 0o700)
+  except OSError:
+    pass
+  return path
+
+
+def _xattr_is_set(path, name: str) -> bool:
+  import errno
+  try:
+    return os.getxattr(path, name, follow_symlinks=False) == b"1"
+  except OSError as error:
+    if error.errno in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+      return False
+    raise
+
+
 @dispatcher.add_method
 def getRouteUploadProgress() -> dict | None:
-  from openpilot.system.loggerd.storage_upload_queue import read_progress
-  return read_progress()
+  import json
+  from pathlib import Path
+  from openpilot.common.hardware.hw import Paths
+  status_path = Path(Paths.shm_path()) / f"asius-{os.getuid()}" / "upload-progress.json"
+  try:
+    value = json.loads(status_path.read_text())
+    return value if 0 <= time.monotonic() - value["updated"] < 180 else None
+  except (OSError, ValueError, KeyError):
+    return None
 
 
 @dispatcher.add_method(paths=list_of(_string))
 def requestRouteUpload(paths: list[str]) -> dict:
+  import errno
+  from pathlib import Path
   from openpilot.common.hardware.hw import Paths
-  from openpilot.system.loggerd.storage_upload_queue import request_uploads
+  from openpilot.common.utils import atomic_write
+  from openpilot.system.loggerd.route_summary import ROUTE_FILES, ROUTE_SEGMENT_RE
   if not Params().get_bool("StorageUploadEnabled"):
     raise ValueError("Device storage uploads are disabled")
-  return request_uploads(Paths.log_root(), paths)
+  if not isinstance(paths, list) or not 0 < len(paths) <= 256:
+    raise ValueError("request between 1 and 256 recording files")
+  root = Path(Paths.log_root()).resolve()
+  validated: dict[str, Path] = {}
+  for relative in paths:
+    if not isinstance(relative, str):
+      raise ValueError("invalid recording path")
+    parts = relative.split("/")
+    if len(parts) != 2 or not ROUTE_SEGMENT_RE.fullmatch(parts[0]) or parts[1] not in ROUTE_FILES:
+      raise ValueError("invalid recording path")
+    path = root.joinpath(*parts)
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+      raise ValueError("recording is unavailable")
+    if any(path.parent.glob("*.lock")):
+      raise ValueError("recording is still being written")
+    if not 0 < path.stat().st_size <= 128 * 1024 * 1024:
+      raise ValueError("recording size is not supported")
+    validated[relative] = path
+  result: dict[str, list[str]] = {"queued": [], "uploaded": []}
+  for relative, path in validated.items():
+    if _xattr_is_set(path, "user.upload"):
+      result["uploaded"].append(relative)
+    else:
+      try:
+        os.removexattr(path, "user.asius_upload_error", follow_symlinks=False)
+      except OSError as error:
+        if error.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+          raise
+      os.setxattr(path, "user.asius_upload_requested", b"1", follow_symlinks=False)
+      result["queued"].append(relative)
+  if result["queued"]:
+    try:
+      stamp = _upload_shm_dir() / "upload-requests.stamp"
+      with atomic_write(str(stamp), mode="wb", overwrite=True) as stream:
+        stream.write(str(time.monotonic_ns()).encode())
+      os.chmod(stamp, 0o600)
+    except OSError:
+      pass
+  return result
 
 
 def _json_safe(value: Any) -> Any:

@@ -17,10 +17,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from openpilot.system.asius.identity import is_identity
 from openpilot.system.asius.session import b64, unb64
 
-AUTHORIZED_APPS = Path(os.environ.get("VAMOS_DATA", "/data/vamos")) / "authorized-apps.json"
 AGENT_SOCKET = os.environ.get("VAMOSD_SOCKET", "/run/vamos/vamosd/vamosd.sock")
 PROTOCOL = 1  # program socket protocol (VamOS docs/vamosd.md)
 CONNECT_TIMEOUT_S = 30.
@@ -29,82 +27,6 @@ REQUEST_TIMEOUT_S = 10.
 
 def wall_time() -> float:
   return time.time()  # noqa: TID251
-
-
-def decode_storage_public_key(value: str):
-  from openpilot.system.asius import xwing
-  if not isinstance(value, str) or len(value) != 1622:
-    raise ValueError('Invalid recording public key')
-  return xwing.PublicKey(unb64(value))
-
-
-_LEGACY_ROLES = {
-  "write": {"storage": True, "read": True, "write": True},
-  "read": {"storage": True, "read": True, "write": False},
-  "storage": {"storage": True, "read": False, "write": False},
-}
-
-
-def _stored_permissions(app: dict[str, Any]) -> dict[str, bool]:
-  raw = app.get("permissions")
-  if isinstance(raw, dict) and set(raw).issubset(("storage", "read", "write")) and all(isinstance(v, bool) for v in raw.values()):
-    write = bool(raw.get("write", False))
-    read = bool(raw.get("read", False)) or write
-    storage = bool(raw.get("storage", False))
-    if storage or read or write:
-      return {"storage": storage, "read": read, "write": write}
-  legacy = app.get("role")
-  return dict(_LEGACY_ROLES.get(legacy, _LEGACY_ROLES["write"]) if isinstance(legacy, str) else _LEGACY_ROLES["write"])
-
-
-# Storage uploads read the paired apps for each file. Validate the stored keys once per file version.
-_cache: tuple[tuple[int, int, int] | None, dict[str, dict[str, Any]]] | None = None
-
-
-def load_authorized_apps() -> dict[str, dict[str, Any]]:
-  global _cache
-  try:
-    stat = AUTHORIZED_APPS.stat()
-    version = (stat.st_ino, stat.st_ctime_ns, stat.st_size)
-  except FileNotFoundError:
-    return {}
-  now = wall_time()
-  if _cache is not None and _cache[0] == version:
-    return {
-      key: {**record, "permissions": dict(record["permissions"])}
-      for key, record in _cache[1].items()
-      if not (isinstance(record.get("expiresAt"), int) and now >= record["expiresAt"])
-    }
-  try:
-    raw = json.loads(AUTHORIZED_APPS.read_bytes())
-  except (OSError, ValueError):
-    return {}
-  apps: dict[str, dict[str, Any]] = {}
-  for public_key, app in (raw.items() if isinstance(raw, dict) else ()):
-    if not is_identity(public_key) or not isinstance(app, dict):
-      continue
-    record: dict[str, Any] = {"publicKey": public_key}
-    if isinstance(app.get("storagePublicKey"), str):
-      try:
-        decode_storage_public_key(app["storagePublicKey"])
-      except ValueError:
-        continue
-      record["storagePublicKey"] = app["storagePublicKey"]
-    if isinstance(app.get("label"), str):
-      record["label"] = app["label"]
-    if isinstance(app.get("createdAt"), (int, float)) and not isinstance(app.get("createdAt"), bool):
-      record["createdAt"] = int(app["createdAt"])
-    raw_expires = app.get("expiresAt")
-    if isinstance(raw_expires, (int, float)) and not isinstance(raw_expires, bool) and int(raw_expires) > 0:
-      record["expiresAt"] = int(raw_expires)
-    record["permissions"] = _stored_permissions(app)
-    apps[public_key] = record
-  _cache = (version, apps)
-  return {
-    key: {**record, "permissions": dict(record["permissions"])}
-    for key, record in apps.items()
-    if not (isinstance(record.get("expiresAt"), int) and now >= record["expiresAt"])
-  }
 
 
 class AgentError(RuntimeError):

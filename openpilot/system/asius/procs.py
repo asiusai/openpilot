@@ -85,7 +85,7 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
   by_name["uploader"].enabled = False
   _insert_after(out, "manage_athenad", PythonProcess("appd", "openpilot.system.asius.appd", registered, enabled=ASIUS_HARDWARE))
   _insert_after(out, "uploader", PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run))
-  _insert_after(out, "route_summaryd", PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload))
+  _insert_after(out, "route_summaryd", NativeProcess("storage_uploader", "openpilot/system/loggerd/storage_uploader", ["./storage_uploader"], storage_upload))
 
   python("webrtcd", "openpilot.system.asius.webrtcd", or_(or_(livestream, notcar), webrtcd_demand) if ASIUS_HARDWARE else always_run)
   python("soundd", "openpilot.selfdrive.v0.soundd" if ASIUS_HARDWARE else None, sound)

@@ -1,4 +1,5 @@
 loggerd
 encoderd
 bootlog
+storage_uploader/storage_uploader
 tests/test_logger
