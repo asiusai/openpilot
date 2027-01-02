@@ -235,7 +235,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   engaged_prev = False
   pwrsave = False
   network_metered_prev: bool | None = None
-  offroad_cycle_count = 0
+  offroad_cycle_count = -int(ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency)
 
   params = Params()
   power_monitor = PowerMonitoring()
