@@ -57,9 +57,9 @@ class Publisher:
       _, msg = result
       gps = msg.gpsLocationExternal
       has_fix = bool(pvt.flags & 1) and pvt.fix_type == 3 and not pvt.flags3 & 1
-      # Without a fix, the time can be our own assistance. Report UTC only after satellites confirm date, time, and leap seconds.
-      confirmed = has_fix or pvt.flags2 & 0xc0 == 0xc0
-      time_valid = pvt.valid & 7 == 7 and gps.unixTimestampMillis > 0 and confirmed
+      # On a 3D fix, M10 already applies its built-in 18 s GPS-UTC offset without waiting for fullyResolved.
+      # Without a fix, require satellite-confirmed date, time, and leap seconds.
+      time_valid = ((has_fix and pvt.valid & 3 == 3) or (pvt.valid & 7 == 7 and pvt.flags2 & 0xc0 == 0xc0)) and gps.unixTimestampMillis > 0
       msg.valid = has_fix or time_valid
       gps.hasFix = has_fix
       if not time_valid:

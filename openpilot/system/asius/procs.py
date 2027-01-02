@@ -106,7 +106,6 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
     python("dmonitoringd", should_run=driverview)
     python("dmonitoringmodeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.dmonitoringmodeld", driverview)
     python("modeld", f"openpilot.selfdrive.{NPU_OR_MODELD}.modeld")
-    python("timed", "openpilot.selfdrive.v0.timed")
     python("micd", "openpilot.selfdrive.v0.micd")
     python("sensord", "openpilot.selfdrive.v0.sensord")
     python("mapsd", "openpilot.selfdrive.v0.mapsd")
