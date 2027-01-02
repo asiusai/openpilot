@@ -8,7 +8,6 @@ from openpilot.common.params import Params
 from openpilot.system.asius.registration import UNREGISTERED_DONGLE_ID
 from openpilot.system.manager.process import ManagerProcess, NativeProcess, PythonProcess
 
-FAKE = os.getenv("FAKE_HARDWARE") == "1" or os.path.exists(os.getenv("ASIUS_FAKE_FLAG", "/data/fake_hardware"))
 # A Dragon runs the stock loops of modeld and dmonitoringmodeld with its models on the NPU
 NPU_OR_MODELD = "npu" if ASIUS_HARDWARE else "modeld"
 
@@ -111,7 +110,4 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
     python("mapsd", "openpilot.selfdrive.v0.mapsd")
     python("ui", enabled=False)
 
-  if FAKE:
-    from openpilot.system.fake.state import apply_fake_procs
-    out = apply_fake_procs(out)
   return out
