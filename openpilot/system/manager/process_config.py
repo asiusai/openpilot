@@ -123,4 +123,7 @@ procs = [
   PythonProcess("joystick", "openpilot.tools.joystick.joystick_control", and_(joystick, iscar)),
 ]
 
+from openpilot.system.asius.procs import apply_asius_procs
+procs = apply_asius_procs(procs)
+
 managed_processes = {p.name: p for p in procs}

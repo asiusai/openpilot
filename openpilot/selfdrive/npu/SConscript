@@ -1,0 +1,49 @@
+import glob
+import os
+import sys
+from SCons.Script import Action, Value
+from openpilot.common.transformations.camera import _os_fisheye
+
+Import('env', 'arch')
+
+lenv = env.Clone()
+lenv.PrependENVPath('PYTHONPATH', Dir('#tinygrad_repo').abspath)
+
+# Fast native NV12 6-channel gather for CameraSampler (single-pass interleaved with prefetch).
+sampler_env = env.Clone()
+sampler_env.Append(CFLAGS=['-O3'])
+sampler_env.SharedLibrary('camera_sampler', ['camera_sampler.c'])
+
+root = env.Dir('#').abspath
+tg_deps = ['#' + x for p in ('tinygrad_repo/tinygrad/**', 'tinygrad_repo/examples/openpilot/*.py')
+           for x in glob.glob(p, recursive=True, root_dir=root)
+           if '__pycache__' not in x and os.path.isfile(os.path.join(root, x))]
+taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
+
+# big_tinygrad.safetensors is pre-compiled in LFS (like upstream's big_driving_tinygrad.safetensors).
+# Warm dsp_runtime.so into the tinygrad disk cache at build time so modeld runs zero clang calls at startup.
+rt_dst = File('dsp_runtime.so').abspath
+rt_deps = [
+  File('#tinygrad_repo/tinygrad/runtime/ops_dsp.py'),
+  File('#tinygrad_repo/tinygrad/runtime/support/dsp_runtime.py'),
+  File('#tinygrad_repo/tinygrad/runtime/support/dsp_elf.py'),
+]
+rt_cmd = (f'{taskset}"{sys.executable}" -c '
+          f'"from pathlib import Path; from tinygrad.runtime.ops_dsp import DSPCompiler; '
+          f'Path({rt_dst!r}).write_bytes(DSPCompiler(arch=\'v68\').compile_runtime())"')
+rt_target = lenv.Command(rt_dst, rt_deps + [Value(rt_cmd)], Action(rt_cmd, '  [DSP] $TARGET'))
+lenv.NoCache(rt_target)
+
+# Compile upstream dmonitoring_model.onnx fused with NV12 luma warp for the Dragon Adreno GPU (QCOM:IR3).
+dm_src = File('#openpilot/selfdrive/modeld/models/dmonitoring_model.onnx').abspath
+dm_dst = File(f'#openpilot/selfdrive/modeld/models/dmonitoring_gpu_{_os_fisheye.width}x{_os_fisheye.height}_tinygrad.safetensors').abspath
+dm_deps = tg_deps + [
+  File('#openpilot/selfdrive/v0/dmonitoringmodeld.py'),
+  File('#openpilot/system/camerad/cameras/nv12_info.py'),
+  dm_src,
+  Value(os.path.exists('/dev/kgsl-3d0')),
+]
+dm_cmd = (f'{taskset}"{sys.executable}" -m openpilot.selfdrive.v0.dmonitoringmodeld '
+          f'--compile "{dm_src}" "{dm_dst}" --cam-w {_os_fisheye.width} --cam-h {_os_fisheye.height} --benchmark-runs 1')
+dm_target = lenv.Command(dm_dst, dm_deps + [Value(dm_cmd)], Action(dm_cmd, '  [GPU] $TARGET'))
+lenv.NoCache(dm_target)

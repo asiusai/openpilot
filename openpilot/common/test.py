@@ -7,7 +7,7 @@ import unittest
 from collections.abc import Callable
 from unittest import mock
 
-from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE
+from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.system.manager import manager
 
@@ -63,7 +63,7 @@ class OpenpilotTestCase(unittest.TestCase):
   def run(self, result=None):
     # This boundary cannot live in setUp/tearDown: existing unittest classes
     # are allowed to override those hooks without calling super().
-    if (self.COMMA_HARDWARE_TEST and not COMMA_HARDWARE) or getattr(type(self), "__unittest_skip__", False):
+    if (self.COMMA_HARDWARE_TEST and PC) or getattr(type(self), "__unittest_skip__", False):
       return super().run(result)
     test_env = clean_env()
     test_env.__enter__()
@@ -82,7 +82,7 @@ class OpenpilotTestCase(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
-    if cls.COMMA_HARDWARE_TEST and not COMMA_HARDWARE:
+    if cls.COMMA_HARDWARE_TEST and PC:
       raise unittest.SkipTest("Skipping comma hardware test on PC")
     cls._class_env = clean_env()
     cls._class_env.__enter__()
@@ -102,7 +102,7 @@ class OpenpilotTestCase(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
-    if self.COMMA_HARDWARE_TEST and not COMMA_HARDWARE:
+    if self.COMMA_HARDWARE_TEST and PC:
       self.skipTest("Skipping comma hardware test on PC")
 
     if self.COMMA_HARDWARE_TEST:

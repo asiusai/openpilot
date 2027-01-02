@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from collections import OrderedDict
 
 import numpy as np
+from openpilot.tools.lib.annexb import annexb_path
 from openpilot.tools.lib.filereader import FileReader, resolve_name
 from openpilot.tools.lib.exceptions import DataUnreadableError
 from openpilot.tools.lib.vidindex import hevc_index
@@ -102,7 +103,7 @@ def get_video_index(fn):
 class FfmpegDecoder:
   def __init__(self, fn: str, index_data: dict|None = None,
                pix_fmt: str = "rgb24", hwaccel="auto", loglevel="quiet"):
-    self.fn = fn
+    self.fn = fn = annexb_path(fn)
     self.index, self.prefix, self.w, self.h = get_index_data(fn, index_data)
     self.frame_count = len(self.index) - 1          # sentinel row at the end
     self.iframes = np.where(self.index[:, 0] == HEVC_SLICE_I)[0]

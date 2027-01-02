@@ -201,7 +201,7 @@ EOF
   # (pandacan, opendbc, msgq, ...) live in the submodule checkouts.
   echo "Getting git submodules..."
   st="$(date +%s)"
-  if ! retry 3 git submodule update --jobs 4 --init --recursive; then
+  if ! retry 3 git submodule update --jobs 4 --init --recursive --depth=1; then
     echo -e " ↳ [${RED}✗${NC}] Getting git submodules failed!"
     return 1
   fi
@@ -404,7 +404,7 @@ function op_switch() {
   git submodule deinit --all --force
   "${git_nolfs[@]}" reset --hard "${REMOTE}/${BRANCH}"
   git clean -df
-  git submodule update --init --recursive
+  git submodule update --init --recursive --depth=1
   git submodule foreach git reset --hard
   git submodule foreach git clean -df
 
@@ -500,11 +500,14 @@ function op_default() {
 
 function _op() {
   # parse Options
-  case $1 in
-    -d | --dir )       shift 1; OPENPILOT_ROOT="$1"; shift 1 ;;
-    --dry )            shift 1; DRY="1" ;;
-    -n | --no-verify ) shift 1; NO_VERIFY="1" ;;
-  esac
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -d | --dir )       shift 1; OPENPILOT_ROOT="$1"; shift 1 ;;
+      --dry )            shift 1; DRY="1" ;;
+      -n | --no-verify ) shift 1; NO_VERIFY="1" ;;
+      * )                break ;;
+    esac
+  done
 
   # parse Commands
   case $1 in
@@ -525,7 +528,7 @@ function _op() {
     switch )        shift 1; op_switch "$@" ;;
     start )         shift 1; op_start "$@" ;;
     stop )          shift 1; op_stop "$@" ;;
-    restart )       shift 1; op_restart "$@" ;;
+    restart )       shift 1; op_start "$@" ;;
     post-commit )   shift 1; op_install_post_commit "$@" ;;
     adb )           shift 1; op_adb "$@" ;;
     ssh )           shift 1; op_ssh "$@" ;;
@@ -533,5 +536,7 @@ function _op() {
     * ) op_default "$@" ;;
   esac
 }
+
+[[ -f /ASIUS ]] && source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)/../openpilot/system/asius/op.sh"
 
 _op "$@"

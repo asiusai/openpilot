@@ -8,11 +8,15 @@
 #include "system/loggerd/clip_encoder.h"
 #endif
 #include "system/loggerd/loggerd.h"
+#include "system/loggerd/live_controls.h"
 #include "system/loggerd/encoder/jpeg_encoder.h"
 
 #ifdef __COMMA_HARDWARE__
 #include "system/loggerd/encoder/v4l_encoder.h"
 #define Encoder V4LEncoder
+#elif defined(__ASIUS_HARDWARE__)
+#include "system/loggerd/encoder/venus_encoder.h"
+#define Encoder VenusEncoder
 #else
 #include "system/loggerd/encoder/ffmpeg_encoder.h"
 #define Encoder FfmpegEncoder
@@ -49,20 +53,6 @@ bool sync_encoders(EncoderdState *s, VisionStreamType cam_type, uint32_t frame_i
     if (!synced) LOGD("camera %d waiting for frame %d, cur %d", cam_type, (int)s->start_frame_id, frame_id);
     return synced;
   }
-}
-
-void encoder_set_bitrate(std::unique_ptr<Encoder> &e) {
-  static Params params;
-  std::string val = params.get("LivestreamEncoderBitrate");
-  if (val.empty()) return;
-  int bitrate = std::stoi(val);
-  e->set_bitrate(bitrate);
-}
-
-void encoder_request_keyframe(std::unique_ptr<Encoder> &e) {
-  static Params params;
-  if (!params.getBool("LivestreamRequestKeyframe")) return;
-  e->request_keyframe();
 }
 
 void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
@@ -106,6 +96,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
     while (!do_exit) {
       VisionIpcBufExtra extra;
       VisionBuf* buf = vipc_client.recv(&extra);
+      if (encoder_frame_timeout(vipc_client, buf, cam_info.thread_name)) break;
       if (buf == nullptr) continue;
 
       // detect loop around and drop the frames
@@ -224,7 +215,13 @@ int main(int argc, char* argv[]) {
     int ret;
     ret = util::set_realtime_priority(52);
     assert(ret == 0);
+#ifdef __ASIUS_HARDWARE__
+    // Avoid SPI/pandad on core 3 and controls/cameras/models on cores 4/6/7.
+    // Core 5 provides onroad capacity; core 2 stays online during offroad power save.
+    ret = util::set_core_affinity({2, 5});
+#else
     ret = util::set_core_affinity({3});
+#endif
     assert(ret == 0);
   }
   if (argc > 1) {

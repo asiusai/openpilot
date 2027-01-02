@@ -1,0 +1,6 @@
+Import('env')
+
+lenv = env.Clone()
+lenv['LIBS'] = []
+lenv['RPATH'] = []
+lenv.Program('build_check', ['build_check.c'])

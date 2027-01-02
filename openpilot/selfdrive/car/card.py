@@ -98,7 +98,13 @@ class Car:
         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
           cached_params = _cached_params
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+      prev_params = None
+      prev_params_raw = self.params.get("CarParamsPersistent")
+      if prev_params_raw is not None:
+        with car.CarParams.from_bytes(prev_params_raw) as _prev_params:
+          prev_params = _prev_params
+
+      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params, prev_params)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
 

@@ -1,6 +1,9 @@
 import os
 from pathlib import Path
 
+from openpilot.common.hardware import ASIUS_HARDWARE
+from openpilot.common.hardware.asius.hardware import is_external_usb_device
+
 CHESTNUT_FW_VERSION = "8516b768"
 CHESTNUT_USB_IDS = ((0xADD1, 0x0001), (0x3801, 0x0001))
 CHESTNUT_ROM_USB_IDS = ((0x174C, 0x2464), (0x174C, 0x2463))
@@ -38,7 +41,7 @@ def read_int(path: Path, base: int = 10) -> int:
 
 
 def cable_connected() -> bool:
-  return read_int(TYPEC_CC_ORIENTATION_PATH) != 0
+  return not ASIUS_HARDWARE and read_int(TYPEC_CC_ORIENTATION_PATH) != 0
 
 
 def usb_host_connected() -> bool:
@@ -60,7 +63,7 @@ def usb_devices() -> list[Path]:
 
 def controller(device: Path) -> Path | None:
   try:
-    return next((parent for parent in device.resolve().parents if parent.name.endswith(".ssusb")), None)
+    return next((parent for parent in device.resolve().parents if parent.name.endswith((".ssusb", ".usb"))), None)
   except OSError:
     return None
 
@@ -80,6 +83,7 @@ def get_usb_state() -> list[dict]:
       "speedMbps": read_int(device / "speed"),
       "manufacturer": read(device / "manufacturer") or "",
       "product": read(device / "product") or "",
+      "external": is_external_usb_device(device, ctrl, ASIUS_HARDWARE, USB_DEVICES_PATH),
       "linkErrorCount": read_int(ctrl / "portli", 0) & 0xFFFF if ctrl is not None else 0,
       "usb3Lane": {1: "a", 2: "b"}.get(typec_orientation, "unknown") if ctrl is not None and ctrl.name == PRIMARY_USB_CONTROLLER else "unknown",
     })
@@ -105,4 +109,4 @@ def set_usb_state(device_state, devices: list[dict]) -> None:
       chestnut_present = True
 
   device_state.chestnutPresent = chestnut_present
-  device_state.usbState.connected = cable_connected()
+  device_state.usbState.connected = cable_connected() or any(d.get('external', False) for d in devices)

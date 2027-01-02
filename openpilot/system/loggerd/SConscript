@@ -1,11 +1,14 @@
-Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs')
+Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs', 'ASIUS_HARDWARE')
 
 libs = [common, messaging, visionipc] + ffmpeg_libs + ['pthread', 'm', 'zstd']
 frameworks = []
 
 src = ['logger.cc', 'zstd_writer.cc', 'video_writer.cc', 'encoder/encoder.cc', 'encoder/jpeg_encoder.cc']
 if arch == "comma_arm64":
-  src += ['clip_encoder.cc', 'encoder/v4l_encoder.cc', 'encoder/v4l_decoder.cc']
+  if ASIUS_HARDWARE:
+    src += ['encoder/venus_encoder.cc']
+  else:
+    src += ['clip_encoder.cc', 'encoder/v4l_encoder.cc', 'encoder/v4l_decoder.cc']
 else:
   src += ['encoder/ffmpeg_encoder.cc']
   if arch == "Darwin":
@@ -17,3 +20,14 @@ libs.insert(0, logger_lib)
 env.Program('loggerd', ['loggerd.cc'], LIBS=libs, FRAMEWORKS=frameworks)
 env.Program('encoderd', ['encoderd.cc'], LIBS=libs, FRAMEWORKS=frameworks)
 env.Program('bootlog.cc', LIBS=libs, FRAMEWORKS=frameworks)
+
+if arch != "Darwin":
+  env.Program('storage_uploader/storage_uploader', [
+    'storage_uploader/main.cc',
+    'storage_uploader/crypto.cc',
+    'storage_uploader/http_client.cc',
+    'storage_uploader/vamos_keys.cc',
+    'storage_uploader/queue.cc',
+    'storage_uploader/mp4_cenc.cc',
+    'storage_uploader/storage_api.cc',
+  ], LIBS=[common, messaging, 'zstd', 'dl', 'pthread', 'm'])

@@ -26,7 +26,6 @@ from openpilot.system.loggerd.config import get_available_percent
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.fan_controller import FanController
-from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
 from openpilot.common.version import terms_version, training_version
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
@@ -236,7 +235,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   engaged_prev = False
   pwrsave = False
   network_metered_prev: bool | None = None
-  offroad_cycle_count = 0
+  offroad_cycle_count = -int(ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency)
 
   params = Params()
   power_monitor = PowerMonitoring()
@@ -401,7 +400,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       except Exception:
         pass
 
-    should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
+    should_pwrsave = not (onroad_conditions["ignition"] or not startup_conditions["not_driver_view"] or params.get_bool("IsLiveStreaming")) and \
+                     msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
     pwrsave = should_pwrsave
@@ -502,6 +502,7 @@ def main():
   ]
 
   if COMMA_HARDWARE:
+    from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
     threads.append(threading.Thread(target=touch_thread, args=(end_event,)))
     threads.append(threading.Thread(target=chestnut_state_thread, args=(end_event,)))
 

@@ -98,6 +98,10 @@ std::optional<std::vector<uint8_t>> Panda::get_firmware_version() {
 
 
 bool Panda::up_to_date() {
+#ifdef __ASIUS_HARDWARE__
+  // VamOS owns Core Panda firmware and panda_dev.cc hot-updates safety.bin on connect.
+  return true;
+#else
   if (auto fw_sig = get_firmware_version()) {
     for (auto fn : { "panda.bin.signed", "panda_h7.bin.signed" }) {
       auto content = util::read_file(std::string("../../../panda/board/obj/") + fn);
@@ -108,6 +112,7 @@ bool Panda::up_to_date() {
     }
   }
   return false;
+#endif
 }
 
 void Panda::set_power_saving(bool power_saving) {
@@ -190,9 +195,9 @@ bool Panda::can_receive(std::vector<can_frame>& out_vec) {
 
   int recv = handle->bulk_read(0x81, &receive_buffer[receive_buffer_size], RECV_SIZE);
 
-  if (PANDAD_MAXOUT) {
+  if (PANDAD_MAXOUT && recv < (int)RECV_SIZE) {
     static uint8_t junk[RECV_SIZE];
-    handle->bulk_read(0xab, junk, RECV_SIZE - recv);
+    handle->bulk_read(0xab, junk, RECV_SIZE - std::max(recv, 0));
   }
 
   bool ret = true;
@@ -208,14 +213,14 @@ void Panda::can_reset_communications() {
 }
 
 bool Panda::unpack_can_buffer(uint8_t *data, uint32_t &size, std::vector<can_frame> &out_vec) {
-  int pos = 0;
+  uint32_t pos = 0;
 
-  while (pos <= size - sizeof(can_header)) {
+  while (size - pos >= sizeof(can_header)) {
     can_header header;
     memcpy(&header, &data[pos], sizeof(can_header));
 
     const uint8_t data_len = dlc_to_len[header.data_len_code];
-    if (pos + sizeof(can_header) + data_len > size) {
+    if (size - pos < sizeof(can_header) + data_len) {
       // we don't have all the data for this message yet
       break;
     }

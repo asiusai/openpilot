@@ -4,6 +4,7 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -13,7 +14,7 @@ from tqdm import trange
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.common.params import Params
 from openpilot.common.timeout import Timeout
-from openpilot.common.hardware import COMMA_HARDWARE
+from openpilot.common.hardware import ASIUS_HARDWARE, COMMA_HARDWARE
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.tools.lib.logreader import LogReader
 from openpilot.common.hardware.hw import Paths
@@ -22,10 +23,10 @@ SEGMENT_LENGTH = 2
 FULL_SIZE = 2507572
 def hevc_size(w): return FULL_SIZE // 2 if w <= 1344 else FULL_SIZE
 CAMERAS = [
-  ("fcamera.hevc", 20, hevc_size, "narrowRoadEncodeIdx"),
-  ("dcamera.hevc", 20, hevc_size, "cabinEncodeIdx"),
-  ("ecamera.hevc", 20, hevc_size, "wideRoadEncodeIdx"),
-  ("qcamera.ts", 20, lambda x: 130000, None),
+  ("fcamera.mp4", 20, hevc_size, "narrowRoadEncodeIdx"),
+  ("dcamera.mp4", 20, hevc_size, "cabinEncodeIdx"),
+  ("ecamera.mp4", 20, hevc_size, "wideRoadEncodeIdx"),
+  ("qcamera.mp4", 20, lambda x: 256000 * SEGMENT_LENGTH // 8, None),
 ]
 
 # we check frame count, so we don't have to be too strict on size
@@ -36,6 +37,10 @@ class TestEncoder(OpenpilotTestCase):
   COMMA_HARDWARE_TEST = True
 
   def setup_method(self):
+    # Hardware log_root() otherwise points at the device's real recordings.
+    log_dir = tempfile.TemporaryDirectory(prefix="encoder-test-", dir="/data" if ASIUS_HARDWARE or COMMA_HARDWARE else None)
+    self.addCleanup(log_dir.cleanup)
+    os.environ["LOG_ROOT"] = log_dir.name
     self._clear_logs()
     os.environ["LOGGERD_TEST"] = "1"
     os.environ["LOGGERD_SEGMENT_LENGTH"] = str(SEGMENT_LENGTH)

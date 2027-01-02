@@ -14,6 +14,7 @@ import SCons.Errors
 from SCons.Defaults import _stripixes
 
 COMMA_HARDWARE = os.path.isfile('/AGNOS')
+ASIUS_HARDWARE = os.path.isfile('/ASIUS')
 
 SCons.Warnings.warningAsException(True)
 
@@ -28,7 +29,7 @@ release = not os.path.exists(File('#.gitmodules').abspath) # file absent on rele
 AddOption('--minimal',
           action='store_false',
           dest='extras',
-          default=(not COMMA_HARDWARE and not release),
+          default=(not (COMMA_HARDWARE or ASIUS_HARDWARE) and not release),
           help='the minimum build to run openpilot. no tests, tools, etc.')
 
 submodule_python_paths = [
@@ -50,7 +51,7 @@ if external_pythonpath := os.environ.get("PYTHONPATH"):
 arch = subprocess.check_output(["uname", "-m"], encoding='utf8').rstrip()
 if platform.system() == "Darwin":
   arch = "Darwin"
-elif arch == "aarch64" and COMMA_HARDWARE:
+elif arch == "aarch64" and (COMMA_HARDWARE or ASIUS_HARDWARE):
   arch = "comma_arm64"
 assert arch in [
   "comma_arm64",  # linux comma hardware (AGNOS) arm64
@@ -172,7 +173,8 @@ if arch == "comma_arm64":
   env.Append(LIBPATH=[
     "/usr/lib/aarch64-linux-gnu",
   ])
-  arch_flags = ["-D__COMMA_HARDWARE__", "-mcpu=cortex-a57"]
+  arch_flags = (["-D__ASIUS_HARDWARE__", "-march=armv8.2-a+crc+crypto+fp16+dotprod+rcpc", "-mtune=cortex-a78"]
+                if ASIUS_HARDWARE else ["-D__COMMA_HARDWARE__", "-mcpu=cortex-a57"])
   env.Append(CCFLAGS=arch_flags)
   env.Append(CXXFLAGS=arch_flags)
 elif arch == "Darwin":
@@ -235,7 +237,7 @@ else:
   envNanobind["LINKFLAGS"] = ["-pthread", "-shared"]
 Export('envNanobind')
 
-Export('env', 'arch', 'acados', 'ffmpeg_libs')
+Export('env', 'arch', 'acados', 'ffmpeg_libs', 'ASIUS_HARDWARE')
 
 # Setup cache dir
 cache_dir = '/data/scons_cache' if arch == "comma_arm64" else '/tmp/scons_cache'
@@ -270,8 +272,9 @@ messaging = [socketmaster, msgq, capnp]
 Export('messaging')
 
 
-# Build other submodules
-SConscript(['panda/SConscript'])
+# Build other submodules (VamOS builds and ships Panda firmware on Dragon)
+if not ASIUS_HARDWARE:
+  SConscript(['panda/SConscript'])
 
 # Build rednose library
 SConscript(['rednose_repo/rednose/SConscript'])
@@ -280,6 +283,8 @@ SConscript(['rednose_repo/rednose/SConscript'])
 SConscript([
   'openpilot/system/loggerd/SConscript',
 ])
+if ASIUS_HARDWARE:
+  SConscript(['openpilot/system/manager/SConscript'])
 
 if arch == "comma_arm64":
   SConscript(['openpilot/system/camerad/SConscript'])
@@ -289,7 +294,7 @@ SConscript([
   'openpilot/selfdrive/pandad/SConscript',
   'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/SConscript',
   'openpilot/selfdrive/locationd/SConscript',
-  'openpilot/selfdrive/modeld/SConscript',
+  'openpilot/selfdrive/npu/SConscript' if ASIUS_HARDWARE else 'openpilot/selfdrive/modeld/SConscript',      # Asius: a Dragon runs modeld on NPU and DM on GPU
   'openpilot/selfdrive/ui/SConscript',
 ])
 
@@ -337,3 +342,7 @@ def progress_function(node):
 
 Progress(progress_function)
 AddPostAction(BUILD_TARGETS or [Dir('.')], prune_cache_dir)
+
+if ASIUS_HARDWARE:
+  from openpilot.system.manager.build_stamp import register_build_stamp
+  register_build_stamp(env, False)
