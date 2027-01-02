@@ -1,4 +1,5 @@
 """Asius v0 alert and voice sound client backed by VamOS audiod (/run/vamos/audiod.sock)."""
+import json
 import struct
 import time
 from pathlib import Path
@@ -19,74 +20,83 @@ from openpilot.selfdrive.ui.soundd import (
   critical_max_sounds,
   sound_list,
 )
-from openpilot.selfdrive.ui.voice_alerts import (
-  MESSAGES,
-  OFFROAD_VOICES,
-  RETRIGGER_SECONDS,
-  SPEECH_GAP_SECONDS,
-  VOICE_DIR,
-  alert_voice,
-)
 
 AUDIOD_SOCKET = "/run/vamos/audiod.sock"
-OP_PLAY_WAV = 0x0001
-OP_STOP = 0x0003
-OP_GET_SPL = 0x0004
-OP_SET_VOL = 0x0007
+OP_PLAY_WAV, OP_STOP, OP_GET_SPL, OP_SET_VOL = 0x0001, 0x0003, 0x0004, 0x0007
 STOP_AT_LOOP_END = 0x0100
-
-PRIO_SPEECH = 1
-PRIO_ALERT = 2
-PRIO_CRITICAL = 3
-
-SHAPE_SPEECH = 1
-SHAPE_CHIME = 2
-
+PRIO_SPEECH, PRIO_ALERT, PRIO_CRITICAL = 1, 2, 3
+SHAPE_SPEECH, SHAPE_CHIME = 1, 2
 OFFROAD_SPEECH_VOLUME = 0.8
 AUTO_VOLUME = -1.0  # Tells audiod to apply its internal A-weighted SPL auto-volume curve.
+
 SOUNDS_DIR = Path(BASEDIR) / "openpilot/selfdrive/assets/sounds"
+VOICE_DIR = SOUNDS_DIR / "voice"
+MESSAGES = json.loads((VOICE_DIR / "messages.json").read_text())
+EVENT_VOICES = {event: key for key, item in MESSAGES.items() for event in item.get("events", ())}
+NO_ENTRY_VOICES = {event: key for key, item in MESSAGES.items() for event in item.get("no_entry", ())}
+OFFROAD_VOICES = {param: key for key, item in MESSAGES.items() for param in item.get("offroad", ())}
+PROCESS_VOICES = {"modeld": "model_error", "camerad": "camera_error"}
+RETRIGGER_SECONDS = 30.0
+SPEECH_GAP_SECONDS = 2.0
 
 _PLAY_WAV_PREFIX = struct.Struct("<BBBf")
 _SPL = struct.Struct("<QffffBB6s")
 assert _SPL.size == 32
 
 
+def alert_voice(state) -> str | None:
+  # Empty engagement/disengagement alerts must not speak their event's no-entry reason.
+  if state is None or state.alertSize == 0:
+    return None
+  event, _, alert_type = state.alertType.partition("/")
+  if alert_type in ("enable", "userDisable"):
+    return None
+  if alert_type == "noEntry" and event in NO_ENTRY_VOICES:
+    return NO_ENTRY_VOICES[event]
+  if event == "processNotRunning":
+    for process in state.alertText2.split(", "):
+      if process in PROCESS_VOICES:
+        return PROCESS_VOICES[process]
+  return EVENT_VOICES.get(event)
+
+
+def _wav_duration(path: Path, default: float) -> float:
+  try:
+    # 48 kHz mono 16-bit PCM = 96000 bytes/sec (44-byte WAV header)
+    return max(0, path.stat().st_size - 44) / 96000.0
+  except OSError:
+    return default
+
+
 class AudiodClient(VamosRpcClient):
   def __init__(self, path: str = AUDIOD_SOCKET) -> None:
     super().__init__(path, timeout=1.0)
 
-  def play_wav(self, path: str, *, prio: int, shape: int, looping: bool, volume: float) -> int:
-    payload = _PLAY_WAV_PREFIX.pack(prio, shape, 1 if looping else 0, float(volume)) + path.encode("utf-8")
+  def _try_rpc(self, op: int, payload: bytes = b"", flags: int = 0) -> bytes:
     try:
-      reply = self.rpc(OP_PLAY_WAV, payload)
-      return struct.unpack_from("<I", reply, 0)[0] if len(reply) >= 4 else 0
+      return self.rpc(op, payload, flags=flags)
     except OSError:
-      return 0
+      return b""
+
+  def play_wav(self, path: str, *, prio: int, shape: int, looping: bool, volume: float) -> int:
+    payload = _PLAY_WAV_PREFIX.pack(prio, shape, int(looping), float(volume)) + path.encode("utf-8")
+    reply = self._try_rpc(OP_PLAY_WAV, payload)
+    return struct.unpack_from("<I", reply, 0)[0] if len(reply) >= 4 else 0
 
   def stop(self, stream_id: int = 0, *, max_prio: int = 0, finish_loop: bool = False) -> None:
     flags = (max_prio & 0xFF) | (STOP_AT_LOOP_END if finish_loop else 0)
-    try:
-      self.rpc(OP_STOP, struct.pack("<I", stream_id), flags=flags)
-    except OSError:
-      pass
+    self._try_rpc(OP_STOP, struct.pack("<I", stream_id), flags=flags)
 
   def set_volume(self, stream_id: int, volume: float) -> None:
-    if stream_id == 0:
-      return
-    try:
-      self.rpc(OP_SET_VOL, struct.pack("<If", stream_id, float(volume)))
-    except OSError:
-      pass
+    if stream_id != 0:
+      self._try_rpc(OP_SET_VOL, struct.pack("<If", stream_id, float(volume)))
 
   def get_auto_volume(self) -> float:
-    try:
-      reply = self.rpc(OP_GET_SPL)
-      if len(reply) >= _SPL.size:
-        vol = float(_SPL.unpack_from(reply, 0)[4])
-        if MIN_VOLUME <= vol <= MAX_VOLUME:
-          return vol
-    except OSError:
-      pass
+    reply = self._try_rpc(OP_GET_SPL)
+    if len(reply) >= _SPL.size:
+      vol = float(_SPL.unpack_from(reply, 0)[4])
+      if MIN_VOLUME <= vol <= MAX_VOLUME:
+        return vol
     return 0.5
 
 
@@ -105,17 +115,6 @@ class VoiceScheduler:
     self.active_stream_id = 0
     self.active_until = 0.0
     self._durations: dict[str, float] = {}
-
-  def _clip_duration(self, key: str) -> float:
-    if key not in self._durations:
-      path = VOICE_DIR / f"{key}.wav"
-      try:
-        # 48 kHz mono 16-bit PCM = 96000 bytes/sec (44-byte WAV header)
-        size = max(0, path.stat().st_size - 44)
-        self._durations[key] = size / 96000.0
-      except OSError:
-        self._durations[key] = 2.0
-    return self._durations[key]
 
   def playing(self, now: float) -> bool:
     return self.active_stream_id != 0 and now < self.active_until
@@ -150,7 +149,7 @@ class VoiceScheduler:
         vol = AUTO_VOLUME if onroad else OFFROAD_SPEECH_VOLUME
         sid = self.audio.play_wav(str(path), prio=PRIO_SPEECH, shape=SHAPE_SPEECH, looping=False, volume=vol)
         if sid != 0:
-          duration = self._clip_duration(candidate)
+          duration = self._durations.setdefault(candidate, _wav_duration(path, 2.0))
           self.active_stream_id = sid
           self.active_until = now + duration
           self.announced.add(candidate)
@@ -176,47 +175,30 @@ class Soundd:
     self.prev_lane_change_state = log.LaneChangeState.off
     self._sound_durations: dict[int, float] = {}
 
-  def _sound_path(self, sound_key: int) -> Path:
-    filename = sound_list[sound_key][0]
-    return SOUNDS_DIR / filename
-
-  def _sound_duration(self, sound_key: int) -> float:
-    if sound_key not in self._sound_durations:
-      try:
-        size = max(0, self._sound_path(sound_key).stat().st_size - 44)
-        self._sound_durations[sound_key] = size / 96000.0
-      except OSError:
-        self._sound_durations[sound_key] = 0.5
-    return self._sound_durations[sound_key]
+  def _clear_alert(self) -> None:
+    self.current_alert = AudibleAlert.none
+    self.current_sound = AudibleAlert.none
+    self.alert_stream_id = 0
 
   def _play_alert(self, sound_key: int, *, looping: bool, critical: bool, now: float) -> None:
-    path = self._sound_path(sound_key)
+    path = SOUNDS_DIR / sound_list[sound_key][0]
     prio = PRIO_CRITICAL if critical else PRIO_ALERT
     vol = self.ramp_start_volume if critical else AUTO_VOLUME
-    sid = self.audio.play_wav(str(path), prio=prio, shape=SHAPE_CHIME, looping=looping, volume=vol)
-    self.alert_stream_id = sid
+    self.alert_stream_id = self.audio.play_wav(str(path), prio=prio, shape=SHAPE_CHIME, looping=looping, volume=vol)
     self.alert_started_at = now
-    self.alert_duration = self._sound_duration(sound_key)
+    self.alert_duration = self._sound_durations.setdefault(sound_key, _wav_duration(path, 0.5))
     self.last_ramp_vol = vol if critical else -1.0
 
   def update_alert(self, new_alert: int, now: float | None = None) -> None:
     now = time.monotonic() if now is None else now
-    played_once = (self.current_alert == AudibleAlert.none or
-                   now - self.alert_started_at >= self.alert_duration)
+    played_once = self.current_alert == AudibleAlert.none or now - self.alert_started_at >= self.alert_duration
 
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none:
-      is_looping = sound_list[self.current_alert][1] is None
-      if is_looping:
+      if sound_list[self.current_alert][1] is None:
         self.audio.stop(self.alert_stream_id, finish_loop=played_once)
-        self.current_alert = AudibleAlert.none
-        self.current_sound = AudibleAlert.none
-        self.alert_stream_id = 0
-        return
-      if not played_once:
-        return
-      self.current_alert = AudibleAlert.none
-      self.current_sound = AudibleAlert.none
-      self.alert_stream_id = 0
+        self._clear_alert()
+      elif played_once:
+        self._clear_alert()
       return
 
     if self.current_alert != new_alert and (new_alert != AudibleAlert.none or played_once):
@@ -227,8 +209,7 @@ class Soundd:
       self.current_alert = new_alert
       self.current_sound = new_alert
       if new_alert != AudibleAlert.none:
-        looping = sound_list[new_alert][1] is None
-        self._play_alert(new_alert, looping=looping, critical=critical, now=now)
+        self._play_alert(new_alert, looping=sound_list[new_alert][1] is None, critical=critical, now=now)
 
   def get_audible_alert(self, sm, now: float) -> None:
     if sm.seen['deviceState'] and not sm['deviceState'].started:
@@ -237,9 +218,8 @@ class Soundd:
       return
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
-      if self.current_alert == AudibleAlert.prompt and new_alert == AudibleAlert.none:
-        if now - self.alert_started_at < self.alert_duration:
-          return
+      if self.current_alert == AudibleAlert.prompt and new_alert == AudibleAlert.none and now - self.alert_started_at < self.alert_duration:
+        return
       self.update_alert(new_alert, now)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem, now)
@@ -255,9 +235,7 @@ class Soundd:
     if (self.current_alert != AudibleAlert.none and
         sound_list[self.current_alert][1] is not None and
         now - self.alert_started_at >= self.alert_duration):
-      self.current_alert = AudibleAlert.none
-      self.current_sound = AudibleAlert.none
-      self.alert_stream_id = 0
+      self._clear_alert()
 
     onroad = sm['deviceState'].started if sm.seen['deviceState'] else not self.params.get_bool("IsOffroad")
     state = (sm['selfdriveState']

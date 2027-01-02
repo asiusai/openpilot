@@ -64,16 +64,8 @@ def _get_proxy_requests():
   return _proxy_requests
 
 
-def peer_methods(sender: str, role: str = "write") -> dict:
-  from openpilot.system.asius.local_video import methods as local_video_methods
-  return methods.dispatcher | local_video_methods(sender) | _get_proxy_requests().methods(sender) | {
-    "startStream": methods.stream_method(sender, role),
-  }
-
-
 def method_names() -> list[str]:
-  names = set(methods.dispatcher) | set(peer_methods(""))
-  return sorted(names)
+  return sorted(set(methods.dispatcher) | _LOCAL_VIDEO_METHODS | _HTTP_PROXY_METHODS | {"startStream"})
 
 
 def busy_reason(sm: messaging.SubMaster) -> str | None:

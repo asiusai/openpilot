@@ -13,14 +13,14 @@ import time
 from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
-from openpilot.common.hardware import AGNOS, HARDWARE
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.system.updated.updated import (
   FINALIZED, LOCK_FILE, OVERLAY_INIT, OVERLAY_MERGED, OVERLAY_METADATA, OVERLAY_UPPER, STAGING_ROOT,
-  Updater, UserRequest, WaitTimeHelper, handle_agnos_update, run, set_consistent_flag, setup_git_options,
+  Updater, UserRequest, WaitTimeHelper, run, set_consistent_flag, setup_git_options,
   write_time_to_param,
 )
 from openpilot.system.updated.vamos_update import prepare_vamos_update, vamos_update_supported
@@ -206,11 +206,10 @@ class ManualUpdater(Updater):
     # Record the fetched HEAD so /data/launch.sh does not rewrite .git/ on the next boot before swap.
     Path(OVERLAY_MERGED, ".git/vamos-lfs-head").write_text(f"{self.get_commit_hash(OVERLAY_MERGED)}\n")
 
-    vamos_update_pending = False
-    if AGNOS:
-      handle_agnos_update()
-    elif vamos_update_supported():
-      vamos_update_pending = prepare_vamos_update(OVERLAY_MERGED, HARDWARE.get_os_version(), set_consistent_flag)
+    vamos_update_pending = (
+      prepare_vamos_update(OVERLAY_MERGED, HARDWARE.get_os_version(), set_consistent_flag)
+      if vamos_update_supported() else False
+    )
 
     self.params.put("UpdaterState", "finalizing update...", block=True)
     if vamos_update_pending:

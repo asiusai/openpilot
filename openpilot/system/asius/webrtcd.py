@@ -38,11 +38,8 @@ KEYFRAME_REQUEST_PERIOD = 0.25  # s
 
 
 def _close_subscription_socket(sock: messaging.SubSocket | None) -> None:
-  if sock is not None:
-    # Native msgq SubSockets close on destruction. Some test or alternate sockets expose close().
-    close = getattr(sock, "close", None)
-    if close is not None:
-      close()
+  if (close := getattr(sock, "close", None)) is not None:
+    close()
 
 
 @dataclass

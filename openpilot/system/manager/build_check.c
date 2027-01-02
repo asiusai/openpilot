@@ -17,24 +17,20 @@
 #define ST_MTIME_NSEC(st) ((long long)(st).st_mtim.tv_nsec)
 #endif
 
+#define FAIL(...) do { if (verbose) fprintf(stderr, "build_check: " __VA_ARGS__); goto fail; } while (0)
+
 static uint64_t fnv1a_64(const char *s) {
   uint64_t h = 14695981039346656037ULL;
   for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-    h ^= (uint64_t)*p;
-    h *= 1099511628211ULL;
+    h = (h ^ *p) * 1099511628211ULL;
   }
   return h;
 }
 
-static bool should_skip_dir_entry(const char *name) {
-  if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strcmp(name, "__pycache__") == 0) {
-    return true;
-  }
+static bool skip_entry(const char *name) {
   size_t len = strlen(name);
-  if (len >= 4 && strcmp(name + len - 4, ".pyc") == 0) {
-    return true;
-  }
-  return false;
+  return strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+         strcmp(name, "__pycache__") == 0 || (len >= 4 && strcmp(name + len - 4, ".pyc") == 0);
 }
 
 static bool check_dir(const char *path, uint64_t exp_count, uint64_t exp_sum, uint64_t exp_xor, bool verbose) {
@@ -43,28 +39,23 @@ static bool check_dir(const char *path, uint64_t exp_count, uint64_t exp_sum, ui
     if (verbose) fprintf(stderr, "build_check: opendir failed for %s (%s)\n", path, strerror(errno));
     return false;
   }
-  uint64_t count = 0;
-  uint64_t sum = 0;
-  uint64_t x = 0;
+  uint64_t count = 0, sum = 0, x = 0;
   errno = 0;
-  struct dirent *ent;
-  while ((ent = readdir(d)) != NULL) {
-    if (should_skip_dir_entry(ent->d_name)) continue;
+  for (struct dirent *ent; (ent = readdir(d)) != NULL;) {
+    if (skip_entry(ent->d_name)) continue;
     uint64_t h = fnv1a_64(ent->d_name);
     count++;
     sum += h;
     x ^= h;
   }
-  int read_err = errno;
+  int err = errno;
   closedir(d);
-  if (read_err != 0) {
-    if (verbose) fprintf(stderr, "build_check: readdir failed for %s (%s)\n", path, strerror(read_err));
+  if (err != 0) {
+    if (verbose) fprintf(stderr, "build_check: readdir failed for %s (%s)\n", path, strerror(err));
     return false;
   }
   if (count != exp_count || sum != exp_sum || x != exp_xor) {
-    if (verbose) {
-      fprintf(stderr, "build_check: dir changed %s (count %" PRIu64 " vs %" PRIu64 ")\n", path, count, exp_count);
-    }
+    if (verbose) fprintf(stderr, "build_check: dir changed %s (count %" PRIu64 " vs %" PRIu64 ")\n", path, count, exp_count);
     return false;
   }
   return true;
@@ -97,140 +88,80 @@ int main(int argc, char **argv) {
   setvbuf(f, io_buf, _IOFBF, sizeof(io_buf));
 
   struct utsname uts;
-  if (uname(&uts) != 0) {
-    fclose(f);
-    return 1;
-  }
-
   char line[8192];
-  if (!fgets(line, sizeof(line), f) || strcmp(line, "V 1\n") != 0) {
-    if (verbose) fprintf(stderr, "build_check: invalid header\n");
-    fclose(f);
-    return 1;
-  }
-
   uint64_t records = 0;
   bool saw_end = false;
 
+  if (uname(&uts) != 0) FAIL("uname failed\n");
+  if (!fgets(line, sizeof(line), f) || strcmp(line, "V 1\n") != 0) FAIL("invalid header\n");
+
   while (fgets(line, sizeof(line), f)) {
     size_t len = strlen(line);
-    if (len == 0 || line[len - 1] != '\n') {
-      if (verbose) fprintf(stderr, "build_check: truncated or overlong line\n");
-      fclose(f);
-      return 1;
-    }
+    if (len == 0 || line[len - 1] != '\n') FAIL("truncated or overlong line\n");
     line[len - 1] = '\0';
 
     if (strncmp(line, "END ", 4) == 0) {
-      uint64_t expected_records = 0;
-      if (sscanf(line + 4, "%" SCNu64, &expected_records) != 1 || expected_records != records) {
-        if (verbose) fprintf(stderr, "build_check: record count mismatch\n");
-        fclose(f);
-        return 1;
-      }
+      uint64_t exp = 0;
+      if (sscanf(line + 4, "%" SCNu64, &exp) != 1 || exp != records) FAIL("record count mismatch\n");
       saw_end = true;
       break;
     }
-
     records++;
 
     if (strncmp(line, "FILE ", 5) == 0) {
       long long mtime_s = 0, mtime_ns = 0, size = 0;
       unsigned long long ino = 0;
       unsigned int mode = 0;
-      int path_off = 0;
-      if (sscanf(line + 5, "%lld %lld %lld %llu %x %n", &mtime_s, &mtime_ns, &size, &ino, &mode, &path_off) != 5 || path_off <= 0) {
-        if (verbose) fprintf(stderr, "build_check: malformed FILE record\n");
-        fclose(f);
-        return 1;
+      int off = 0;
+      if (sscanf(line + 5, "%lld %lld %lld %llu %x %n", &mtime_s, &mtime_ns, &size, &ino, &mode, &off) != 5 || off <= 0) {
+        FAIL("malformed FILE record\n");
       }
-      const char *path = line + 5 + path_off;
+      const char *path = line + 5 + off;
       struct stat st;
-      if (stat(path, &st) != 0) {
-        if (verbose) fprintf(stderr, "build_check: missing file %s (%s)\n", path, strerror(errno));
-        fclose(f);
-        return 1;
-      }
-      if (ST_MTIME_SEC(st) != mtime_s ||
-          ST_MTIME_NSEC(st) != mtime_ns ||
-          (long long)st.st_size != size ||
-          (unsigned long long)st.st_ino != ino ||
-          (unsigned int)st.st_mode != mode) {
-        if (verbose) fprintf(stderr, "build_check: changed file %s\n", path);
-        fclose(f);
-        return 1;
+      if (stat(path, &st) != 0) FAIL("missing file %s (%s)\n", path, strerror(errno));
+      if (ST_MTIME_SEC(st) != mtime_s || ST_MTIME_NSEC(st) != mtime_ns ||
+          (long long)st.st_size != size || (unsigned long long)st.st_ino != ino || (unsigned int)st.st_mode != mode) {
+        FAIL("changed file %s\n", path);
       }
     } else if (strncmp(line, "ABSENT ", 7) == 0) {
-      const char *path = line + 7;
       struct stat st;
-      if (lstat(path, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) {
-        if (verbose) fprintf(stderr, "build_check: expected absent %s\n", path);
-        fclose(f);
-        return 1;
-      }
+      if (lstat(line + 7, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) FAIL("expected absent %s\n", line + 7);
     } else if (strncmp(line, "DIR ", 4) == 0) {
       uint64_t exp_count = 0, exp_sum = 0, exp_xor = 0;
-      int path_off = 0;
-      if (sscanf(line + 4, "%" SCNu64 " %" SCNx64 " %" SCNx64 " %n", &exp_count, &exp_sum, &exp_xor, &path_off) != 3 || path_off <= 0) {
-        if (verbose) fprintf(stderr, "build_check: malformed DIR record\n");
-        fclose(f);
-        return 1;
+      int off = 0;
+      if (sscanf(line + 4, "%" SCNu64 " %" SCNx64 " %" SCNx64 " %n", &exp_count, &exp_sum, &exp_xor, &off) != 3 || off <= 0) {
+        FAIL("malformed DIR record\n");
       }
-      const char *path = line + 4 + path_off;
-      if (!check_dir(path, exp_count, exp_sum, exp_xor, verbose)) {
-        fclose(f);
-        return 1;
-      }
+      if (!check_dir(line + 4 + off, exp_count, exp_sum, exp_xor, verbose)) goto fail;
     } else if (strncmp(line, "UNAME ", 6) == 0) {
       char sysname[128] = {0}, machine[128] = {0};
       if (sscanf(line + 6, "%127s %127s", sysname, machine) != 2 ||
-          strcmp(sysname, uts.sysname) != 0 ||
-          strcmp(machine, uts.machine) != 0) {
-        if (verbose) fprintf(stderr, "build_check: uname mismatch\n");
-        fclose(f);
-        return 1;
+          strcmp(sysname, uts.sysname) != 0 || strcmp(machine, uts.machine) != 0) {
+        FAIL("uname mismatch\n");
       }
     } else if (strncmp(line, "ENV ", 4) == 0) {
       char key[128] = {0}, state[16] = {0};
-      int val_off = 0;
-      int n = sscanf(line + 4, "%127s %15s%n", key, state, &val_off);
-      if (n != 2) {
-        if (verbose) fprintf(stderr, "build_check: malformed ENV record\n");
-        fclose(f);
-        return 1;
-      }
+      int off = 0;
+      if (sscanf(line + 4, "%127s %15s%n", key, state, &off) != 2) FAIL("malformed ENV record\n");
       const char *cur = getenv(key);
       if (strcmp(state, "UNSET") == 0) {
-        if (cur != NULL) {
-          if (verbose) fprintf(stderr, "build_check: env %s now set\n", key);
-          fclose(f);
-          return 1;
-        }
+        if (cur != NULL) FAIL("env %s now set\n", key);
       } else if (strcmp(state, "SET") == 0) {
-        const char *exp_val = (line[4 + val_off] == ' ') ? (line + 4 + val_off + 1) : "";
-        if (cur == NULL || strcmp(cur, exp_val) != 0) {
-          if (verbose) fprintf(stderr, "build_check: env %s mismatch\n", key);
-          fclose(f);
-          return 1;
-        }
+        const char *exp_val = (line[4 + off] == ' ') ? (line + 4 + off + 1) : "";
+        if (cur == NULL || strcmp(cur, exp_val) != 0) FAIL("env %s mismatch\n", key);
       } else {
-        fclose(f);
-        return 1;
+        goto fail;
       }
     } else {
-      if (verbose) fprintf(stderr, "build_check: unknown record\n");
-      fclose(f);
-      return 1;
+      FAIL("unknown record\n");
     }
   }
 
-  // Ensure no trailing data after END
-  if (!saw_end || fgets(line, sizeof(line), f) != NULL) {
-    if (verbose) fprintf(stderr, "build_check: missing END marker\n");
-    fclose(f);
-    return 1;
-  }
-
+  if (!saw_end || fgets(line, sizeof(line), f) != NULL) FAIL("missing END marker\n");
   fclose(f);
   return 0;
+
+fail:
+  fclose(f);
+  return 1;
 }

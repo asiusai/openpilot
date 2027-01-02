@@ -1,14 +1,14 @@
+import os
 import socket
 import struct
+import subprocess
 import time
 from dataclasses import dataclass
-from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from openpilot.common.hardware.asius.vamos_ipc import VamosRpcClient
-from openpilot.common.hardware.base import NetworkStrength, NetworkType, ThermalConfig
-from openpilot.common.hardware.comma.hardware import HardwareComma, get_default_route_iface
+from openpilot.common.hardware.base import HardwareBase, NetworkStrength, NetworkType, ThermalConfig
 
 POWERD_SOCKET = "/run/vamos/powerd.sock"
 POWERD_OP_GET_STATE = 0x0001
@@ -23,23 +23,11 @@ PROC_NET_WIRELESS_PATH = "/proc/net/wireless"
 SOC_SERIAL_PATH = "/sys/devices/soc0/serial_number"
 
 _NETLINK_GENERIC = 16
-_NLMSG_DONE = 3
-_NLM_F_REQUEST = 0x1
-_NLM_F_DUMP = 0x300
-_GENL_ID_CTRL = 0x10
-_CTRL_CMD_GETFAMILY = 3
-_CTRL_ATTR_FAMILY_ID = 1
-_CTRL_ATTR_FAMILY_NAME = 2
-_NL80211_CMD_GET_STATION = 17
-_NL80211_CMD_GET_SCAN = 32
-_NL80211_ATTR_IFINDEX = 3
-_NL80211_ATTR_MAC = 6
-_NL80211_ATTR_STA_INFO = 21
-_NL80211_ATTR_BSS = 47
-_NL80211_STA_INFO_SIGNAL = 7
-_NL80211_BSS_BSSID = 1
-_NL80211_BSS_SIGNAL_MBM = 7
-_NL80211_BSS_STATUS = 9
+_NLMSG_DONE, _NLM_F_REQUEST, _NLM_F_DUMP, _GENL_ID_CTRL = 3, 0x1, 0x300, 0x10
+_CTRL_CMD_GETFAMILY, _CTRL_ATTR_FAMILY_ID, _CTRL_ATTR_FAMILY_NAME = 3, 1, 2
+_NL80211_CMD_GET_STATION, _NL80211_CMD_GET_SCAN = 17, 32
+_NL80211_ATTR_IFINDEX, _NL80211_ATTR_MAC, _NL80211_ATTR_STA_INFO, _NL80211_ATTR_BSS = 3, 6, 21, 47
+_NL80211_STA_INFO_SIGNAL, _NL80211_BSS_BSSID, _NL80211_BSS_SIGNAL_MBM, _NL80211_BSS_STATUS = 7, 1, 7, 9
 _NL80211_BSS_STATUS_ASSOCIATED = 1
 
 
@@ -55,10 +43,13 @@ def _parse_nl_attrs(buf: bytes, start: int, end: int) -> dict[int, bytes]:
   return attrs
 
 
-def _pack_nl_attr(attr_type: int, payload: bytes) -> bytes:
+def _nl_attr(attr_type: int, payload: bytes) -> bytes:
   attr_len = 4 + len(payload)
-  pad = (4 - (attr_len % 4)) % 4
-  return struct.pack("HH", attr_len, attr_type) + payload + (b"\x00" * pad)
+  return struct.pack("HH", attr_len, attr_type) + payload + b"\x00" * (-attr_len % 4)
+
+
+def _genl_msg(mtype: int, cmd: int, flags: int, seq: int, payload: bytes) -> bytes:
+  return struct.pack("IHHII", 20 + len(payload), mtype, flags, seq, 0) + struct.pack("BBH", cmd, 1, 0) + payload
 
 
 def _nl80211_signal_dbm(iface: str, family_id: int | None = None) -> tuple[int | None, int | None]:
@@ -66,82 +57,75 @@ def _nl80211_signal_dbm(iface: str, family_id: int | None = None) -> tuple[int |
     return None, family_id
   try:
     ifidx = socket.if_nametoindex(iface)
-  except OSError:
-    return None, family_id
-
-  try:
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_GENERIC) as sock:
       sock.settimeout(0.5)
       sock.bind((0, 0))
       if family_id is None:
-        nla = _pack_nl_attr(_CTRL_ATTR_FAMILY_NAME, b"nl80211\x00")
-        msg = struct.pack("IHHII", 20 + len(nla), _GENL_ID_CTRL, _NLM_F_REQUEST, 1, 0) + struct.pack("BBH", _CTRL_CMD_GETFAMILY, 1, 0) + nla
-        sock.send(msg)
+        sock.send(_genl_msg(_GENL_ID_CTRL, _CTRL_CMD_GETFAMILY, _NLM_F_REQUEST, 1, _nl_attr(_CTRL_ATTR_FAMILY_NAME, b"nl80211\x00")))
         resp = sock.recv(4096)
-        if len(resp) < 20:
-          return None, None
-        mlen, mtype = struct.unpack_from("IH", resp, 0)
-        if mtype != _GENL_ID_CTRL or mlen > len(resp):
-          return None, None
-        ctrl_attrs = _parse_nl_attrs(resp, 20, mlen)
-        fam_raw = ctrl_attrs.get(_CTRL_ATTR_FAMILY_ID)
-        if fam_raw is None or len(fam_raw) < 2:
+        mlen, mtype = struct.unpack_from("IH", resp, 0) if len(resp) >= 20 else (0, 0)
+        fam_raw = _parse_nl_attrs(resp, 20, mlen).get(_CTRL_ATTR_FAMILY_ID) if mtype == _GENL_ID_CTRL and mlen <= len(resp) else None
+        if not fam_raw or len(fam_raw) < 2:
           return None, None
         family_id = struct.unpack_from("H", fam_raw, 0)[0]
 
-      nla_if = _pack_nl_attr(_NL80211_ATTR_IFINDEX, struct.pack("I", ifidx))
-      scan_hdr = struct.pack("IHHII", 20 + len(nla_if), family_id, _NLM_F_REQUEST | _NLM_F_DUMP, 2, 0)
-      sock.send(scan_hdr + struct.pack("BBH", _NL80211_CMD_GET_SCAN, 1, 0) + nla_if)
+      nla_if = _nl_attr(_NL80211_ATTR_IFINDEX, struct.pack("I", ifidx))
+      sock.send(_genl_msg(family_id, _NL80211_CMD_GET_SCAN, _NLM_F_REQUEST | _NLM_F_DUMP, 2, nla_if))
       bssid: bytes | None = None
       scan_dbm: int | None = None
-      while True:
-        chunk = sock.recv(16384)
-        if not chunk:
-          break
+      done = False
+      while not done and (chunk := sock.recv(16384)):
         pos = 0
-        done = False
         while pos + 16 <= len(chunk):
-          ml, mt, _, _, _ = struct.unpack_from("IHHII", chunk, pos)
-          if ml < 16 or pos + ml > len(chunk):
+          ml, mt = struct.unpack_from("IH", chunk, pos)
+          if ml < 16 or pos + ml > len(chunk) or mt == _NLMSG_DONE or mt < 16:
             done = True
             break
-          if mt == _NLMSG_DONE or mt < 16:
-            done = True
-            break
-          if mt == family_id:
-            attrs = _parse_nl_attrs(chunk, pos + 20, pos + ml)
-            bss_raw = attrs.get(_NL80211_ATTR_BSS)
-            if bss_raw:
-              bss = _parse_nl_attrs(bss_raw, 0, len(bss_raw))
-              status_raw = bss.get(_NL80211_BSS_STATUS)
-              if status_raw and len(status_raw) >= 4 and struct.unpack_from("I", status_raw, 0)[0] == _NL80211_BSS_STATUS_ASSOCIATED:
-                bssid = bss.get(_NL80211_BSS_BSSID)
-                sig_raw = bss.get(_NL80211_BSS_SIGNAL_MBM)
-                if sig_raw and len(sig_raw) >= 4:
-                  scan_dbm = round(struct.unpack_from("i", sig_raw, 0)[0] / 100.0)
+          if mt == family_id and (bss_raw := _parse_nl_attrs(chunk, pos + 20, pos + ml).get(_NL80211_ATTR_BSS)):
+            bss = _parse_nl_attrs(bss_raw, 0, len(bss_raw))
+            status_raw = bss.get(_NL80211_BSS_STATUS)
+            if status_raw and len(status_raw) >= 4 and struct.unpack_from("I", status_raw, 0)[0] == _NL80211_BSS_STATUS_ASSOCIATED:
+              bssid = bss.get(_NL80211_BSS_BSSID)
+              sig_raw = bss.get(_NL80211_BSS_SIGNAL_MBM)
+              if sig_raw and len(sig_raw) >= 4:
+                scan_dbm = round(struct.unpack_from("i", sig_raw, 0)[0] / 100.0)
           pos += (ml + 3) & ~3
-        if done:
-          break
 
       if bssid:
-        nla_sta = nla_if + _pack_nl_attr(_NL80211_ATTR_MAC, bssid)
-        sta_msg = struct.pack("IHHII", 20 + len(nla_sta), family_id, _NLM_F_REQUEST, 3, 0) + struct.pack("BBH", _NL80211_CMD_GET_STATION, 1, 0) + nla_sta
-        sock.send(sta_msg)
+        sock.send(_genl_msg(family_id, _NL80211_CMD_GET_STATION, _NLM_F_REQUEST, 3, nla_if + _nl_attr(_NL80211_ATTR_MAC, bssid)))
         resp_sta = sock.recv(8192)
-        if len(resp_sta) >= 20:
-          ml_sta, mt_sta = struct.unpack_from("IH", resp_sta, 0)
-          if mt_sta == family_id and ml_sta <= len(resp_sta):
-            sta_attrs = _parse_nl_attrs(resp_sta, 20, ml_sta)
-            sinfo_raw = sta_attrs.get(_NL80211_ATTR_STA_INFO)
-            if sinfo_raw:
-              sinfo = _parse_nl_attrs(sinfo_raw, 0, len(sinfo_raw))
-              sig_sta = sinfo.get(_NL80211_STA_INFO_SIGNAL)
-              if sig_sta and len(sig_sta) >= 1:
-                return struct.unpack_from("b", sig_sta, 0)[0], family_id
+        ml_sta, mt_sta = struct.unpack_from("IH", resp_sta, 0) if len(resp_sta) >= 20 else (0, 0)
+        if mt_sta == family_id and ml_sta <= len(resp_sta):
+          if sinfo_raw := _parse_nl_attrs(resp_sta, 20, ml_sta).get(_NL80211_ATTR_STA_INFO):
+            if (sig_sta := _parse_nl_attrs(sinfo_raw, 0, len(sinfo_raw)).get(_NL80211_STA_INFO_SIGNAL)):
+              return struct.unpack_from("b", sig_sta, 0)[0], family_id
 
       return scan_dbm, family_id
   except OSError:
     return None, family_id
+
+
+def _proc_wireless_dbm(default_iface: str | None) -> int | None:
+  try:
+    lines = Path(PROC_NET_WIRELESS_PATH).read_text().splitlines()[2:]
+  except OSError:
+    return None
+  for line in lines:
+    if ":" not in line:
+      continue
+    iface, rest = line.split(":", 1)
+    iface, parts = iface.strip(), rest.split()
+    if len(parts) < 3 or (default_iface and default_iface.startswith(("wlan", "wl")) and iface != default_iface):
+      continue
+    try:
+      level = int(float(parts[2]))
+    except ValueError:
+      continue
+    if level > 63:
+      level -= 256
+    if -110 <= level < 0:
+      return level
+  return None
 
 
 def is_external_usb_device(device: Path, ctrl: Path | None, asius_hardware: bool,
@@ -154,13 +138,11 @@ def is_external_usb_device(device: Path, ctrl: Path | None, asius_hardware: bool
     # Dragon's second port shares the onboard hub. Port 4 is the fixed radio.
     hub = usb_devices_path / device.name.split(".")[0]
     try:
-      vid = int((hub / "idVendor").read_text(), 16)
-      pid = int((hub / "idProduct").read_text(), 16)
+      vid, pid = int((hub / "idVendor").read_text(), 16), int((hub / "idProduct").read_text(), 16)
     except (OSError, ValueError):
       vid, pid = 0, 0
-    onboard_hub = (vid, pid) == (0x1A40, 0x0101)
     radio = f"{hub.name}.4"
-    return onboard_hub and device != hub and device.name != radio and not device.name.startswith(f"{radio}.")
+    return (vid, pid) == (0x1A40, 0x0101) and device != hub and device.name != radio and not device.name.startswith(f"{radio}.")
   return False
 
 
@@ -183,14 +165,9 @@ class _PowerdClient(VamosRpcClient):
     if len(raw) < _POWERD_STATE.size:
       raise OSError(f"short powerd reply: {len(raw)}")
     fields = _POWERD_STATE.unpack_from(raw, 0)
-    cpu_c = [float(x) for x in fields[1:9]]
-    gpu_c = [float(x) for x in fields[9:11]]
-    dsp_c = float(fields[11])
-    ddr_c = float(fields[12])
-    max_temp_c = float(fields[13])
-    serial_len = min(int(fields[23]), 23)
-    serial = fields[24][:serial_len].decode("utf-8", errors="ignore").strip()
-    return PowerdState(cpu_c=cpu_c, gpu_c=gpu_c, dsp_c=dsp_c, ddr_c=ddr_c, max_temp_c=max_temp_c, serial=serial)
+    serial = fields[24][:min(int(fields[23]), 23)].decode("utf-8", errors="ignore").strip()
+    return PowerdState([float(x) for x in fields[1:9]], [float(x) for x in fields[9:11]],
+                       float(fields[11]), float(fields[12]), float(fields[13]), serial)
 
   def set_profile(self, profile: int) -> None:
     self.rpc(POWERD_OP_SET_PROFILE, bytes([profile & 0xFF]))
@@ -204,21 +181,14 @@ class _PowerdThermalConfig(ThermalConfig):
 
   def get_msg(self):
     try:
-      state = self._client.get_state()
-      self._last_msg = {
-        "cpuTempC": state.cpu_c,
-        "gpuTempC": state.gpu_c,
-        "dspTempC": state.dsp_c,
-        "memoryTempC": state.ddr_c,
-      }
+      s = self._client.get_state()
+      self._last_msg = {"cpuTempC": s.cpu_c, "gpuTempC": s.gpu_c, "dspTempC": s.dsp_c, "memoryTempC": s.ddr_c}
       return self._last_msg
     except OSError:
-      if self._last_msg is not None:
-        return self._last_msg
-      return {"cpuTempC": [0.0] * 8, "gpuTempC": [0.0, 0.0], "dspTempC": 0.0, "memoryTempC": 0.0}
+      return self._last_msg or {"cpuTempC": [0.0] * 8, "gpuTempC": [0.0, 0.0], "dspTempC": 0.0, "memoryTempC": 0.0}
 
 
-class HardwareAsius(HardwareComma):
+class HardwareAsius(HardwareBase):
   def __init__(self, powerd_socket: str | None = None):
     super().__init__()
     self._powerd = _PowerdClient(powerd_socket or POWERD_SOCKET)
@@ -232,109 +202,66 @@ class HardwareAsius(HardwareComma):
     if now - self._route_iface_ts < 0.5:
       return self._route_iface
     try:
-      iface = get_default_route_iface()
+      with open("/proc/net/route") as f:
+        routes = [(int(r[6]), r[0]) for line in f.readlines()[1:] if (r := line.split())[1] == "00000000" and int(r[3], 16) & 0x1]
+      self._route_iface = min(routes)[1] if routes else None
     except Exception:
-      iface = None
-    self._route_iface = iface
+      self._route_iface = None
     self._route_iface_ts = now
-    return iface
+    return self._route_iface
 
-  @cached_property
-  def amplifier(self):
-    return None
+  def get_os_version(self):
+    return Path("/VERSION").read_text().strip()
 
   def get_device_type(self):
     return "v0"
 
-  def get_screen_brightness(self):
-    return 0
+  def reboot(self, reason=None):
+    subprocess.check_output(["sudo", "reboot"])
 
-  def get_current_power_draw(self):
-    return 0
+  def shutdown(self):
+    subprocess.run("sudo poweroff", shell=True)
 
-  def get_som_power_draw(self):
-    return 0
-
-  def get_modem_state(self) -> dict:
-    return {}
-
-  def get_modem_temperatures(self):
-    return []
-
-  def get_modem_data_usage(self):
-    return -1, -1
-
-  def get_network_info(self):
-    return None
-
-  def get_network_metered(self, network_type) -> bool:
-    return network_type not in (NetworkType.none, NetworkType.wifi, NetworkType.ethernet)
+  def uninstall(self):
+    Path("/data/__system_reset__").touch()
+    os.sync()
+    self.reboot()
 
   def get_network_type(self):
-    if (iface := self._default_route_iface()):
-      if iface.startswith(('wlan', 'wl')):
+    if iface := self._default_route_iface():
+      if iface.startswith(("wlan", "wl")):
         return NetworkType.wifi
-      if iface.startswith(('eth', 'en')):
+      if iface.startswith(("eth", "en")):
         return NetworkType.ethernet
     return NetworkType.none
 
   def get_network_strength(self, network_type):
-    if network_type == NetworkType.none:
-      return NetworkStrength.unknown
     if network_type == NetworkType.ethernet:
       return NetworkStrength.great
     if network_type != NetworkType.wifi:
       return NetworkStrength.unknown
-
-    default_iface = self._default_route_iface()
+    iface = self._default_route_iface()
     dbm: int | None = None
-    if default_iface is not None and default_iface.startswith(("wlan", "wl")):
-      nl_dbm, self._nl80211_family_id = _nl80211_signal_dbm(default_iface, self._nl80211_family_id)
+    if iface and iface.startswith(("wlan", "wl")):
+      nl_dbm, self._nl80211_family_id = _nl80211_signal_dbm(iface, self._nl80211_family_id)
       if nl_dbm is not None and -110 <= nl_dbm < 0:
         dbm = nl_dbm
-
     if dbm is None:
-      try:
-        with open(PROC_NET_WIRELESS_PATH) as f:
-          lines = f.readlines()[2:]
-      except OSError:
-        lines = []
-
-      for line in lines:
-        if ":" not in line:
-          continue
-        iface, rest = line.split(":", 1)
-        iface = iface.strip()
-        parts = rest.split()
-        if len(parts) < 3:
-          continue
-        if default_iface is not None and default_iface.startswith(("wlan", "wl")) and iface != default_iface:
-          continue
-        try:
-          level = int(float(parts[2]))
-        except ValueError:
-          continue
-        if level > 63:
-          level -= 256
-        if -110 <= level < 0:
-          dbm = level
-          break
-
+      dbm = _proc_wireless_dbm(iface)
     if dbm is None:
       return NetworkStrength.unknown
-    return self.parse_strength(120 + max(-100, min(-20, dbm)))
+    pct = 120 + max(-100, min(-20, dbm))
+    return (NetworkStrength.poor if pct < 25 else NetworkStrength.moderate if pct < 50
+            else NetworkStrength.good if pct < 75 else NetworkStrength.great)
 
   def get_serial(self):
     if self._serial is None:
       try:
-        serial = self._powerd.get_state().serial
-        if serial:
-          self._serial = serial
+        self._serial = self._powerd.get_state().serial or None
       except OSError:
         pass
       if self._serial is None:
-        with open(SOC_SERIAL_PATH) as serial_file:
-          self._serial = serial_file.read().strip()
+        self._serial = Path(SOC_SERIAL_PATH).read_text().strip()
     return self._serial
 
   def get_thermal_config(self):
@@ -345,15 +272,3 @@ class HardwareAsius(HardwareComma):
 
   def set_power_save(self, powersave_enabled):
     self.set_power_profile(POWERD_PROFILE_IDLE if powersave_enabled else POWERD_PROFILE_ACTIVE)
-
-  def initialize_hardware(self):
-    # VamOS powerd --init applies Dragon boot hardware configuration in /etc/runit/1.
-    pass
-
-  def reset_internal_panda(self):
-    # VamOS mcud owns Panda reset.
-    pass
-
-  def recover_internal_panda(self):
-    # VamOS mcud owns Panda firmware recovery.
-    pass

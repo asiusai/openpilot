@@ -547,7 +547,7 @@ def main() -> None:
         # The kernel trigger animates the LEDs until openpilot takes over.
         rk.keep_time()
         continue
-    # lightd enforces RGB thermal derating and CN1 current caps natively.
+    # lightd enforces RGB thermal derating natively.
     brightness = camera_led_brightness(sm)
     channels = automatic_led_channels(sm, brightness, now, setup_complete, offroad_asleep, steer)
     lightd.set_colors(channels)
