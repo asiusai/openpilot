@@ -8,6 +8,7 @@ from opendbc.car.structs import car
 from openpilot.common.hardware import ASIUS_HARDWARE, PC
 from openpilot.common.params import Params
 from openpilot.system.asius.registration import UNREGISTERED_DONGLE_ID
+from openpilot.system.asius.vamos import webrtcd_demand_active
 from openpilot.system.manager.process import ManagerProcess, NativeProcess, PythonProcess
 
 # A Dragon runs the stock loops of modeld on the NPU and dmonitoringmodeld on the GPU
@@ -29,6 +30,10 @@ def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
 
 def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("IsLiveStreaming") and (started or offroad_camera_ready())
+
+def webrtcd_demand(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return webrtcd_demand_active()
+
 
 def sound(started: bool, params: Params, CP: car.CarParams) -> bool:
   return driverview(started, params, CP) or params.get_bool("VoiceAlertsEnabled")
@@ -82,7 +87,7 @@ def apply_asius_procs(procs: Sequence[ManagerProcess]) -> list[ManagerProcess]:
   _insert_after(out, "uploader", PythonProcess("route_summaryd", "openpilot.system.loggerd.route_summary", always_run))
   _insert_after(out, "route_summaryd", PythonProcess("storage_uploader", "openpilot.system.loggerd.storage_uploader", storage_upload))
 
-  python("webrtcd", "openpilot.system.asius.webrtcd", always_run)
+  python("webrtcd", "openpilot.system.asius.webrtcd", or_(or_(livestream, notcar), webrtcd_demand) if ASIUS_HARDWARE else always_run)
   python("soundd", "openpilot.selfdrive.v0.soundd" if ASIUS_HARDWARE else None, sound)
   python("navd", "openpilot.selfdrive.v0.navd" if ASIUS_HARDWARE else None, navd)
   python("updated", "openpilot.system.updated.manual" if ASIUS_HARDWARE else None, always_run)

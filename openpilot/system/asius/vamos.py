@@ -224,6 +224,29 @@ def device_keys() -> DeviceKeys:
   return DeviceKeys()
 
 
+WEBRTCD_DEMAND_PATH = Path(os.environ.get("ASIUS_WEBRTCD_DEMAND_PATH", "/dev/shm/asius_webrtc_demand"))
+WEBRTCD_DEMAND_TTL_S = 90.0
+WEBRTCD_IDLE_GRACE_S = 45.0
+
+
+def touch_webrtcd_demand(ttl_s: float = WEBRTCD_DEMAND_TTL_S, path: Path | None = None) -> None:
+  target = WEBRTCD_DEMAND_PATH if path is None else path
+  tmp = target.with_suffix(".tmp")
+  try:
+    tmp.write_text(f"{time.monotonic() + ttl_s:.3f}\n")
+    os.replace(tmp, target)
+  except OSError:
+    pass
+
+
+def webrtcd_demand_active(path: Path | None = None) -> bool:
+  target = WEBRTCD_DEMAND_PATH if path is None else path
+  try:
+    return time.monotonic() < float(target.read_text().strip())
+  except (OSError, ValueError):
+    return False
+
+
 def vamos_request(method: str, params: dict, *, timeout: float = REQUEST_TIMEOUT_S,
                   on_progress: Callable[[dict], None] | None = None,
                   path: str | None = None) -> dict:

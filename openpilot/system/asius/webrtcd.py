@@ -18,6 +18,7 @@ from openpilot.common.hardware import ASIUS_HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
+from openpilot.system.asius.vamos import WEBRTCD_IDLE_GRACE_S, touch_webrtcd_demand, webrtcd_demand_active
 from openpilot.system.webrtc.device.bitrate import LivestreamBitrateController
 from openpilot.system.webrtc.device.messaging import CerealIncomingMessageProxy, CerealOutgoingMessageProxy
 from openpilot.system.webrtc.device.video import EncodedVideoFrame, V4L2_BUF_FLAG_KEYFRAME
@@ -31,7 +32,7 @@ from openpilot.system.webrtc.webrtcd import WebrtcdHandler as UpstreamWebrtcdHan
 
 __all__ = ["LiveStreamVideoStreamTrack", "ServerState", "StreamRequestBody", "StreamSession", "WebrtcdHandler",
            "handle_get_schema", "handle_get_stream", "handle_post_notify", "on_shutdown", "post_stream_request",
-           "wait_for_webrtcd"]
+           "touch_webrtcd_demand", "wait_for_webrtcd", "webrtcd_demand_active"]
 
 READ_TIMEOUT_MS = 100  # the reader thread checks for stop, disable, and camera switches this often
 KEYFRAME_REQUEST_PERIOD = 0.25  # s
@@ -63,6 +64,7 @@ def post_stream_request(body: StreamRequestBody) -> dict:
 
 
 def wait_for_webrtcd(max_retries: float = 150, poll_interval: float = 0.1) -> None:
+  touch_webrtcd_demand()
   attempts = 0
   while attempts < max_retries:
     try:
@@ -391,6 +393,7 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
       stream_dict.pop(sid, None)
 
     # camerad and stream_encoderd run only while a stream with video exists
+    touch_webrtcd_demand()
     Params().put_bool("IsLiveStreaming", bool(body.cameras))
     schedule_teardown(state)
     session = StreamSession(body)
@@ -414,6 +417,8 @@ async def handle_get_stream(state: ServerState, raw_body: bytes, content_type: s
 
     def remove_finished_session(_: asyncio.Task) -> None:
       stream_dict.pop(session.identifier, None)
+      if not stream_dict:
+        touch_webrtcd_demand(WEBRTCD_IDLE_GRACE_S)
       schedule_teardown(state)
 
     assert session.run_task is not None
@@ -436,6 +441,13 @@ class WebrtcdHandler(UpstreamWebrtcdHandler):
     self._send(*result)
 
 
+async def _refresh_demand_loop(state: ServerState) -> None:
+  while True:
+    await asyncio.sleep(15.0)
+    if state.streams:
+      touch_webrtcd_demand()
+
+
 def webrtcd_thread(host: str, port: int):
   logging.basicConfig(level=logging.INFO, handlers=[logging.StreamHandler()])
   from teleoprtc.builder import WebRTCAnswerBuilder
@@ -446,6 +458,7 @@ def webrtcd_thread(host: str, port: int):
   state = ServerState()
   Params().put_bool("IsLiveStreaming", False)
   loop.call_soon(schedule_teardown, state, 30.0)
+  demand_task = loop.create_task(_refresh_demand_loop(state))
 
   server = WebrtcdHTTPServer((host, port), WebrtcdHandler)
   server.state = state
@@ -456,6 +469,7 @@ def webrtcd_thread(host: str, port: int):
 
   def request_shutdown() -> None:
     if not shutdown_tasks:
+      demand_task.cancel()
       shutdown_tasks.append(loop.create_task(_shutdown(server, state, loop)))
 
   for sig in (signal.SIGINT, signal.SIGTERM):

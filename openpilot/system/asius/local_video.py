@@ -1,5 +1,5 @@
 """Live video over the device hotspot, for when the device has no internet. VamOS owns the access point."""
-from openpilot.system.asius.vamos import AgentError, vamos_request
+from openpilot.system.asius.vamos import AgentError, touch_webrtcd_demand, vamos_request
 from openpilot.system.athena.rpc import Dispatcher, regex
 
 LEASE = regex(r'[0-9a-f]{48}')
@@ -18,6 +18,7 @@ def methods(owner: str) -> Dispatcher:
 
   @local.add_method
   def startLocalVideo() -> dict:
+    touch_webrtcd_demand()
     return wifi(owner, 'start')
 
   @local.add_method(lease=LEASE)
