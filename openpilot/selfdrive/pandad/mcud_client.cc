@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/swaglog.h"
+#include "common/util.h"
 #include "selfdrive/pandad/panda_comms.h"
 
 namespace {
@@ -167,6 +168,7 @@ void PandaSpiHandle::cleanup() {
 
 int PandaSpiHandle::control_write(uint8_t request, uint16_t param1, uint16_t param2, unsigned int timeout) {
   std::lock_guard lk(hw_lock);
+  if (spi_fd < 0) spi_fd = connect_mcud();
   if (spi_fd < 0) return -1;
   uint8_t req[9];
   req[0] = request;
@@ -176,7 +178,10 @@ int PandaSpiHandle::control_write(uint8_t request, uint16_t param1, uint16_t par
   memcpy(req + 5, &tmo, 4);
   const uint8_t *resp = nullptr;
   size_t resp_len = 0;
-  if (!rpc_call(spi_fd, OP_CONTROL_WRITE, req, sizeof(req), &resp, &resp_len) || resp_len < 4) return -1;
+  if (!rpc_call(spi_fd, OP_CONTROL_WRITE, req, sizeof(req), &resp, &resp_len) || resp_len < 4) {
+    cleanup();
+    return -1;
+  }
   int32_t rc = -1;
   memcpy(&rc, resp, 4);
   return rc;
@@ -184,6 +189,7 @@ int PandaSpiHandle::control_write(uint8_t request, uint16_t param1, uint16_t par
 
 int PandaSpiHandle::control_read(uint8_t request, uint16_t param1, uint16_t param2, unsigned char *data, uint16_t length, unsigned int timeout) {
   std::lock_guard lk(hw_lock);
+  if (spi_fd < 0) spi_fd = connect_mcud();
   if (spi_fd < 0) return -1;
   uint8_t req[11];
   req[0] = request;
@@ -194,7 +200,10 @@ int PandaSpiHandle::control_read(uint8_t request, uint16_t param1, uint16_t para
   memcpy(req + 7, &tmo, 4);
   const uint8_t *resp = nullptr;
   size_t resp_len = 0;
-  if (!rpc_call(spi_fd, OP_CONTROL_READ, req, sizeof(req), &resp, &resp_len) || resp_len < 4) return -1;
+  if (!rpc_call(spi_fd, OP_CONTROL_READ, req, sizeof(req), &resp, &resp_len) || resp_len < 4) {
+    cleanup();
+    return -1;
+  }
   int32_t rc = -1;
   memcpy(&rc, resp, 4);
   if (rc > 0 && data != nullptr) {
@@ -207,6 +216,7 @@ int PandaSpiHandle::control_read(uint8_t request, uint16_t param1, uint16_t para
 
 int PandaSpiHandle::bulk_write(unsigned char endpoint, unsigned char *data, int length, unsigned int timeout) {
   std::lock_guard lk(hw_lock);
+  if (spi_fd < 0) spi_fd = connect_mcud();
   if (spi_fd < 0 || length < 0) return -1;
   uint8_t prefix[5];
   prefix[0] = endpoint;
@@ -223,7 +233,10 @@ int PandaSpiHandle::bulk_write(unsigned char endpoint, unsigned char *data, int 
   }
   const uint8_t *resp = nullptr;
   size_t resp_len = 0;
-  if (!rpc_call_iov(spi_fd, OP_BULK_WRITE, iov, cnt, total, &resp, &resp_len) || resp_len < 4) return -1;
+  if (!rpc_call_iov(spi_fd, OP_BULK_WRITE, iov, cnt, total, &resp, &resp_len) || resp_len < 4) {
+    cleanup();
+    return -1;
+  }
   int32_t rc = -1;
   memcpy(&rc, resp, 4);
   return rc;
@@ -231,6 +244,7 @@ int PandaSpiHandle::bulk_write(unsigned char endpoint, unsigned char *data, int 
 
 int PandaSpiHandle::bulk_read(unsigned char endpoint, unsigned char *data, int length, unsigned int timeout) {
   std::lock_guard lk(hw_lock);
+  if (spi_fd < 0) spi_fd = connect_mcud();
   if (spi_fd < 0 || length < 0) return -1;
   uint8_t req[7];
   req[0] = endpoint;
@@ -240,7 +254,10 @@ int PandaSpiHandle::bulk_read(unsigned char endpoint, unsigned char *data, int l
   memcpy(req + 3, &tmo, 4);
   const uint8_t *resp = nullptr;
   size_t resp_len = 0;
-  if (!rpc_call(spi_fd, OP_BULK_READ, req, sizeof(req), &resp, &resp_len) || resp_len < 4) return -1;
+  if (!rpc_call(spi_fd, OP_BULK_READ, req, sizeof(req), &resp, &resp_len) || resp_len < 4) {
+    cleanup();
+    return -1;
+  }
   int32_t rc = -1;
   memcpy(&rc, resp, 4);
   if (rc > 0 && data != nullptr) {
@@ -252,10 +269,15 @@ int PandaSpiHandle::bulk_read(unsigned char endpoint, unsigned char *data, int l
 }
 
 std::vector<std::string> PandaSpiHandle::list() {
-  try {
-    PandaSpiHandle h("");
-    return {h.hw_serial};
-  } catch (std::exception &) {
-    return {};
+  // mcud starts in parallel with stack at boot and may take ~1-20 s to wake
+  // Panda or flash bundled firmware before binding /run/vamos/mcud.sock.
+  while (ExitHandler::signal.load() == 0) {
+    try {
+      PandaSpiHandle h("");
+      return {h.hw_serial};
+    } catch (std::exception &) {
+      util::sleep_for(100);
+    }
   }
+  return {};
 }
